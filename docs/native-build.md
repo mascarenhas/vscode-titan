@@ -117,13 +117,13 @@ Top-level `make -j` would overlap `package` (which stages `dist/` and temporaril
 
 `make package` temporarily places `SERVER` at `bin/titan-language-server` while `vsce` builds the VSIX and restores the previous file in its exit trap. `make clean` removes `BUILD_ROOT`, `SERVER`, `dist`, and `dist-test`.
 
-`npm run compile` (invoked by `extension` and `package`) runs [`scripts/stage-lua-modules.mjs`](../scripts/stage-lua-modules.mjs) to copy five SDK trees under `dist/titan/` and verify them byte for byte:
+`npm run compile` (invoked by `extension` and `package`) runs [`scripts/stage-lua-modules.mjs`](../scripts/stage-lua-modules.mjs) to copy the reviewed SDK trees under `dist/titan/` and verify them byte for byte:
 
 - `share/lua/5.5` and `lib/lua/5.5`, restricted to `EXPECTED_SHARE_ROOT` and `nativeRootInventory` (the compiler and its pinned LuaRocks dependencies including `luv`, omitting LuaRocks itself and unrelated packages);
 - `include`;
 - `src/lua-5.5.1`;
-- `lib/titan-browser/0.6`, limited to `analysis-target`, `absent-modules`, and `titan.a`.
-
+- `lib/titan-browser/0.6`, limited to `analysis-target`, `absent-modules`, and `titan.a`;
+- `lib/browser/include` (when installed by `titan-browser`), limited to regular `.h` Lua headers matching `analysis-target`.
 Staging accepts a compiler release in the `0.6` library series with Titan ABI
 `2`, Lua `5.5` and language-server API `1`; it does not pin the patch number.
 

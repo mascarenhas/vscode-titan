@@ -151,6 +151,8 @@ test("Windows package inspection resolves SDK payload inventory after checking i
     ...notices.map((name) => [`extension/dist/notices/titan/${name}`, ""]),
     ...["absent-modules", "analysis-target", "titan.a"].map((name) =>
       [`extension/dist/titan/lib/titan-browser/0.6/${name}`, ""]),
+    ...["lauxlib.h", "lobject.h", "lua.h", "luaconf.h", "lualib.h"].map((name) =>
+      [`extension/dist/titan/lib/browser/include/${name}`, ""]),
     ...packageImages.map((name) => [`extension/${name}`, ""])
   ];
   await writeFile(vsix, minimalStoredZip(entries));

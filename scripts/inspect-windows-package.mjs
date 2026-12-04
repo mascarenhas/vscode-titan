@@ -160,6 +160,7 @@ export async function inspectPackage(filename, sdk, readobj, repository, { dllto
       await writeFile(destination, files.get(payloadPrefix + relative));
     }
     const root = path.join(scratch, "dist/titan");
+    await verifyInstalledBrowserPack(sdk, root);
     const share = path.join(root, "share/lua/5.5");
     const smoke = spawnSync(process.execPath, [
       path.join(repository, "scripts/test-multi-root.mjs"),

@@ -44,6 +44,34 @@ assert(strategy:read_file(accepted.directory .. "/absent-modules", 64 * 1024) ==
     "absent-modules: not the canonical browser absent-module inventory")
 local descriptor = assert(target.decode_analysis(options,
     assert(strategy:read_file(accepted.directory .. "/analysis-target", 64 * 1024))))
+local browser_headers = driver.installed_paths(sdk, "browser").lua_source
+local native_headers = driver.installed_paths(sdk).lua_source
+local selected_headers
+if strategy:lstat(browser_headers) then
+    selected_headers = browser_headers
+elseif strategy:lstat(native_headers) then
+    selected_headers = native_headers
+end
+if selected_headers then
+    local sha256 = require "titan-compiler.sha256"
+    local names, list_err = strategy:list(selected_headers)
+    assert(names, selected_headers .. ": cannot list Lua headers: " .. tostring(list_err))
+    local headers = {}
+    for _, name in ipairs(names) do
+        if name:match("^[^/\\]+[.]h$") then headers[#headers + 1] = name end
+    end
+    table.sort(headers)
+    assert(#headers > 0, selected_headers .. ": no installed Lua headers")
+    local lines = {}
+    for _, name in ipairs(headers) do
+        local bytes, read_err = strategy:read_file(selected_headers .. "/" .. name)
+        assert(bytes, selected_headers .. "/" .. name .. ": " .. tostring(read_err))
+        lines[#lines + 1] = name .. " " .. sha256.hex_via(adapter.sha256_binary, bytes) .. "\n"
+    end
+    local digest = sha256.hex_via(adapter.sha256_binary, table.concat(lines))
+    assert(digest == descriptor.lua.headers_sha256,
+        selected_headers .. ": matching SDK Lua headers are required (digest disagrees with analysis-target)")
+end
 if release then
     assert(driver.TITAN_VERSION == release, "SDK compiler release differs from companion")
     assert(descriptor.release == release, "browser descriptor release differs from companion")

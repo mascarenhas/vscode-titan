@@ -151,6 +151,20 @@ test("the full provider is valid in a prefix containing only the semantic files"
   await verifyInstalledBrowserPack(sdk, target);
 });
 
+test("browser pack verification prefers lib/browser/include over mismatched src/lua-5.5.1 and rejects stale headers",
+  { skip: noFullSdk }, async (context) => {
+    const { target } = await copyPack(context, sdk);
+    const nativeHeaders = path.join(target, "src/lua-5.5.1");
+    await cp(path.join(sdk, "src/lua-5.5.1"), nativeHeaders, { recursive: true, dereference: true });
+    // Simulate native Lua v5.5.1-1 whose luaconf.h differs from titan-browser's analysis-target.
+    await writeFile(path.join(nativeHeaders, "luaconf.h"), "/* stale v5.5.1-1 luaconf.h */\n");
+    await assert.rejects(verifyInstalledBrowserPack(sdk, target),
+      /matching SDK Lua headers are required \(digest disagrees with analysis-target\)/);
+    // Staging lib/browser/include from the browser SDK satisfies analysis-target even with older native Lua.
+    const browserHeaders = path.join(sdk, "lib/browser/include");
+    await cp(browserHeaders, path.join(target, "lib/browser/include"), { recursive: true, dereference: true });
+    await verifyInstalledBrowserPack(sdk, target);
+  });
 test("a missing, changed or native archive is not a semantic pack", { skip: noFullSdk }, async (context) => {
   const { target, directory } = await copyPack(context, sdk);
   const archive = path.join(directory, "titan.a");

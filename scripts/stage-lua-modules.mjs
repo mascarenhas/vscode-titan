@@ -9,6 +9,8 @@ import { semanticDirectory, semanticFiles } from "./browser-semantic-pack.mjs";
 
 const LUA_VERSION = "5.5";
 const LUA_SOURCE_VERSION = "5.5.1";
+export const browserIncludeDirectory = "lib/browser/include";
+const REQUIRED_BROWSER_HEADERS = ["lauxlib.h", "lobject.h", "lua.h", "luaconf.h", "lualib.h"];
 const EXPECTED_COMPILER_VERSION = {
   LUA_VERSION,
   TITAN_ABI_VERSION: "2"
@@ -47,6 +49,26 @@ export const requiredShareFiles = [
   "titan-compiler/types.lua",
   "titan-compiler/version.lua"
 ];
+export function validateBrowserIncludeInventory(entries) {
+  const sorted = [...entries].sort();
+  const invalid = sorted.filter((entry) => !/^[^/\\]+[.]h:file$/.test(entry));
+  if (invalid.length > 0) {
+    throw new Error(
+      `browser Lua header tree inventory changed: unexpected entries ${JSON.stringify(invalid)}`
+    );
+  }
+  const present = new Set(sorted);
+  const missing = REQUIRED_BROWSER_HEADERS
+    .map((name) => `${name}:file`)
+    .filter((entry) => !present.has(entry));
+  if (missing.length > 0) {
+    throw new Error(
+      `browser Lua header tree inventory changed: missing required headers ${JSON.stringify(missing)}`
+    );
+  }
+  return sorted;
+}
+
 export async function sdkPayloadTrees(sdk, { platform = process.platform } = {}) {
   const trees = [
     {
@@ -75,6 +97,31 @@ export async function sdkPayloadTrees(sdk, { platform = process.platform } = {})
       expectedRoot: semanticFiles.map((name) => `${name}:file`)
     }
   ];
+  let hasBrowserInclude = true;
+  let browserIncludeDir = sdk;
+  for (const member of browserIncludeDirectory.split("/")) {
+    browserIncludeDir = path.join(browserIncludeDir, member);
+    let metadata;
+    try {
+      metadata = await lstat(browserIncludeDir);
+    } catch (error) {
+      if (error.code === "ENOENT") {
+        hasBrowserInclude = false;
+        break;
+      }
+      throw error;
+    }
+    if (!metadata.isDirectory()) {
+      throw new Error(`browser Lua header directory is not a real directory: ${browserIncludeDir}`);
+    }
+  }
+  if (hasBrowserInclude) {
+    trees.push({
+      description: "browser Lua header tree",
+      relative: browserIncludeDirectory,
+      validateInventory: validateBrowserIncludeInventory
+    });
+  }
   for (const tree of trees) {
     if (tree.relative === semanticDirectory) {
       let directory = sdk;
@@ -280,10 +327,15 @@ export async function validateStagedLuaModules(sdk, destination, options) {
   const expected = (await sdkPayloadInventory(sdk, options)).filter((entry) => entry.type === "file");
   const entries = await inventory(destination);
   const browserTree = path.posix.dirname(semanticDirectory);
+  const browserIncludeParent = path.posix.dirname(browserIncludeDirectory);
   for (const entry of entries) {
     if (entry.type === "directory" && entry.path !== semanticDirectory &&
         entry.path.startsWith(`${browserTree}/`)) {
       throw new Error(`unexpected staged browser semantic directory: ${entry.path}`);
+    }
+    if (entry.type === "directory" && entry.path !== browserIncludeDirectory &&
+        entry.path.startsWith(`${browserIncludeParent}/`)) {
+      throw new Error(`unexpected staged browser Lua header directory: ${entry.path}`);
     }
   }
   const actual = entries.filter((entry) => entry.type === "file");

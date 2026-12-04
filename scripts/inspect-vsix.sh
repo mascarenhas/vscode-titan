@@ -95,6 +95,16 @@ for required in \
   fi
 done
 
+if [[ -d "$titan_prefix/lib/browser/include" ]]; then
+  for header in lua.h luaconf.h lobject.h; do
+    required="extension/dist/titan/lib/browser/include/$header"
+    if ! grep -Fxq "$required" <<<"$contents"; then
+      echo "VSIX is missing $required" >&2
+      exit 1
+    fi
+  done
+fi
+
 if [[ "$bundled_openssl" == 1 ]]; then
   for header in ssl.h crypto.h opensslv.h; do
     required="extension/dist/titan/include/openssl/$header"
@@ -150,6 +160,7 @@ unexpected_titan_payload=$(
     grep -Ev \
       '^extension/dist/titan/?$|^extension/dist/titan/(share|lib|src)/?$|^extension/dist/titan/(share|lib)/lua/?$|^extension/dist/titan/(share|lib)/lua/5[.]5(/.*)?$|^extension/dist/titan/include(/.*)?$|^extension/dist/titan/src/lua-5[.]5[.]1(/.*)?$' \
     | grep -Ev '^extension/dist/titan/lib/titan-browser(/0[.]6)?/?$|^extension/dist/titan/lib/titan-browser/0[.]6/(absent-modules|analysis-target|titan[.]a)$' \
+    | grep -Ev '^extension/dist/titan/lib/browser(/include)?/?$|^extension/dist/titan/lib/browser/include/[^/]+[.]h$' \
     || true
 )
 if [[ -n "$unexpected_titan_payload" ]]; then
