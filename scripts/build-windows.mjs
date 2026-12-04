@@ -6,10 +6,48 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { childEnvironment, resolveTitanSdk, titanCompilerCommand } from "./titan-sdk.mjs";
 
-export const runtimeDlls = [
-  "lua55.dll", "libuv-1.dll", "libllhttp-9.4.dll", "libsqlite3-0.dll",
-  "libssl-3-x64.dll", "libcrypto-3-x64.dll"
+export const coreRuntimeDlls = [
+  "lua55.dll", "libuv-1.dll", "libllhttp-9.4.dll", "libsqlite3-0.dll"
 ];
+export const windowsOpenSslDllPairs = [
+  ["libssl-4-x64.dll", "libcrypto-4-x64.dll"],
+  ["libssl-3-x64.dll", "libcrypto-3-x64.dll"]
+];
+export function runtimeDllsForOpenSsl(opensslDlls = windowsOpenSslDllPairs[0]) {
+  assert(
+    windowsOpenSslDllPairs.some(([ssl, crypto]) =>
+      Array.isArray(opensslDlls) && opensslDlls.length === 2 &&
+      opensslDlls[0] === ssl && opensslDlls[1] === crypto),
+    `unreviewed Windows OpenSSL DLL pair: ${JSON.stringify(opensslDlls)}`
+  );
+  return [...coreRuntimeDlls, ...opensslDlls];
+}
+export const runtimeDlls = runtimeDllsForOpenSsl();
+
+export async function resolveWindowsRuntimeDlls(sdk, {
+  dlltool,
+  run = (command, args) => spawnSync(command, args, { encoding: "utf8", shell: false, windowsHide: true })
+} = {}) {
+  assert(dlltool, "llvm-dlltool executable path is required to identify Windows OpenSSL DLLs");
+  const identified = [];
+  for (const family of ["libssl", "libcrypto"]) {
+    const archive = path.join(sdk, "lib", `${family}.dll.a`);
+    const result = run(dlltool, ["--identify-strict", "-I", archive]);
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, `cannot identify ${archive}: ${result.stderr || result.status}`);
+    const lines = result.stdout.replace(/\r\n/g, "\n").split("\n").filter((line) => line.length > 0);
+    assert.equal(lines.length, 1, `expected a single import target in ${archive}, found ${JSON.stringify(lines)}`);
+    identified.push(lines[0]);
+  }
+  const pair = windowsOpenSslDllPairs.find(([ssl, crypto]) =>
+    identified[0].toLowerCase() === ssl && identified[1].toLowerCase() === crypto);
+  assert(pair, `unreviewed or mismatched Windows OpenSSL DLL pair: ${identified.join(", ")}`);
+  for (const name of pair) {
+    const runtimePath = path.join(sdk, "bin", name);
+    assert((await lstat(runtimePath)).isFile(), `missing selected Windows OpenSSL runtime: ${runtimePath}`);
+  }
+  return runtimeDllsForOpenSsl(pair);
+}
 const repository = fileURLToPath(new URL("..", import.meta.url));
 const forward = (value) => value.replaceAll("\\", "/");
 const hash = (value) => createHash("sha256").update(value).digest("hex");
@@ -228,15 +266,21 @@ export async function buildWindows(target, {
         entry: "router_worker_fixture", executable: "router_worker_fixture.exe"
       }), repository);
     }
+    const selectedRuntimeDlls = await resolveWindowsRuntimeDlls(sdk, {
+      dlltool: path.join(path.dirname(clang), "llvm-dlltool.exe")
+    });
+    const staleOpenSslDlls = windowsOpenSslDllPairs.flat().filter((name) => !selectedRuntimeDlls.includes(name));
     compile(windowsApplicationArguments({ sourceRoot, directory, embeddedSource, sdk, test }), repository);
     for (const destination of test ? [directory, routerFixtureDirectory] : [directory]) {
-      for (const name of runtimeDlls) await copyChanged(path.join(sdk, "bin", name), path.join(destination, "bin", name));
+      for (const stale of staleOpenSslDlls) await rm(path.join(destination, "bin", stale), { force: true });
+      for (const name of selectedRuntimeDlls) await copyChanged(path.join(sdk, "bin", name), path.join(destination, "bin", name));
       await copyChanged(path.join(sdk, "lib/titan/0.6/titan.dll"), path.join(destination, "lib/titan/0.6/titan.dll"));
     }
     if (test) return;
     // The extension's bin is the launcher's installation bin; DLL providers are
     // siblings under lib/titan/0.6, preserving Titan's normal runtime lookup.
-    for (const name of [...runtimeDlls, "titan-language-server.exe"]) {
+    for (const stale of staleOpenSslDlls) await rm(path.join(repository, "bin", stale), { force: true });
+    for (const name of [...selectedRuntimeDlls, "titan-language-server.exe"]) {
       await copyChanged(path.join(directory, "bin", name), path.join(repository, "bin", name));
     }
     for (const name of ["titan.dll", "titan_language_server.dll"]) {

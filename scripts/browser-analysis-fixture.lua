@@ -142,8 +142,8 @@ local expected = assert(strategy:realpath(path.join(providers, "browser_external
 assert(path.normalize(actual) == path.normalize(expected),
     "explicit browser provider path mismatch: " .. actual .. " != " .. expected)
 assert(external.type.members.explicit_archive)
-local missing, failure = driver.find_dependency_interface(providers, "titan.fs", context)
+local missing, failure = driver.find_dependency_interface(providers, "titan.net", context)
 assert(missing == nil and failure == nil)
-assert(driver.missing_module_message(context, "titan.fs"):find("requires a filesystem", 1, true))
+assert(driver.missing_module_message(context, "titan.net"):find("requires native sockets", 1, true))
 assert(driver.close_resolver_context(context))
 print("validated browser semantic fixture")

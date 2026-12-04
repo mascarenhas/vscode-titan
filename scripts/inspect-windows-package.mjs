@@ -8,18 +8,21 @@ import { fileURLToPath } from "node:url";
 import yauzl from "yauzl";
 import { semanticDirectory, semanticFiles, semanticNotices, verifyBrowserNotices,
   verifyInstalledBrowserPack } from "./browser-semantic-pack.mjs";
-import { runtimeDlls } from "./build-windows.mjs";
+import { resolveWindowsRuntimeDlls, runtimeDlls } from "./build-windows.mjs";
 import { verifyCompilerRocks } from "./compiler-rocks.mjs";
 import { validateSdkIncludeInventory } from "./sdk-include-inventory.mjs";
 import { sdkPayloadInventory } from "./stage-lua-modules.mjs";
 import { compilerDiscoveryEnvironment } from "./titan-sdk.mjs";
 
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
-export const packageImages = [
-  ...runtimeDlls.map((name) => `bin/${name}`), "bin/titan-language-server.exe",
-  "lib/titan/0.6/titan.dll", "lib/titan/0.6/titan_language_server.dll",
-  "dist/titan/lib/lua/5.5/lfs.dll", "dist/titan/lib/lua/5.5/lpeglabel.dll", "dist/titan/lib/lua/5.5/luv.dll"
-].sort();
+export function packageImagesForRuntimeDlls(selectedRuntimeDlls = runtimeDlls) {
+  return [
+    ...selectedRuntimeDlls.map((name) => `bin/${name}`), "bin/titan-language-server.exe",
+    "lib/titan/0.6/titan.dll", "lib/titan/0.6/titan_language_server.dll",
+    "dist/titan/lib/lua/5.5/lfs.dll", "dist/titan/lib/lua/5.5/lpeglabel.dll", "dist/titan/lib/lua/5.5/luv.dll"
+  ].sort();
+}
+export const packageImages = packageImagesForRuntimeDlls();
 // libuv 1.53 links Synchronization.lib; Windows resolves WaitOnAddress through
 // this documented API-set contract. Keep the core API-set allowance exact.
 const systemDlls = new Set(["advapi32.dll", "api-ms-win-core-synch-l1-2-0.dll",
@@ -27,12 +30,12 @@ const systemDlls = new Set(["advapi32.dll", "api-ms-win-core-synch-l1-2-0.dll",
   "kernel32.dll", "kernelbase.dll", "normaliz.dll", "ntdll.dll", "ole32.dll", "psapi.dll", "rpcrt4.dll",
   "secur32.dll", "shell32.dll", "shlwapi.dll", "ucrtbase.dll", "user32.dll", "userenv.dll", "version.dll",
   "winmm.dll", "ws2_32.dll"]);
-export function validateImports(image, output) {
+export function validateImports(image, output, allowedRuntimeDlls = runtimeDlls) {
   assert(output.includes("Format: COFF-x86-64") && output.includes("Arch: x86_64"), `wrong PE architecture: ${image}`);
   const imports = [...output.matchAll(/^\s*Name: ([^\r\n]+)$/gm)].map((match) => match[1].toLowerCase());
   assert(imports.length > 0, `no import table observed: ${image}`);
   for (const name of imports) {
-    assert(runtimeDlls.includes(name) || systemDlls.has(name) || /^api-ms-win-crt-[a-z0-9-]+[.]dll$/.test(name),
+    assert(allowedRuntimeDlls.includes(name) || systemDlls.has(name) || /^api-ms-win-crt-[a-z0-9-]+[.]dll$/.test(name),
       `unreviewed runtime dependency ${name} in ${image}`);
   }
   return imports;
@@ -86,28 +89,33 @@ async function tree(root, relative = "") {
   return result.sort();
 }
 
-export async function inspectPackage(filename, sdk, readobj, repository) {
+export async function inspectPackage(filename, sdk, readobj, repository, { dlltoolRun } = {}) {
   const includeEntries = await readdir(path.join(sdk, "include"), { withFileTypes: true });
   validateSdkIncludeInventory(includeEntries.map((entry) => `${entry.name}:${
     entry.isDirectory() ? "directory" : entry.isFile() ? "file" :
       entry.isSymbolicLink() ? "symbolic link" : "unsupported"}`), "win32");
   const { files, modes } = await readPackage(filename);
+  const selectedRuntimeDlls = await resolveWindowsRuntimeDlls(sdk, {
+    dlltool: path.join(path.dirname(readobj), "llvm-dlltool.exe"),
+    ...(dlltoolRun ? { run: dlltoolRun } : {})
+  });
+  const expectedPackageImages = packageImagesForRuntimeDlls(selectedRuntimeDlls);
   const required = ["dist/extension.js", "package.json", "readme.md", "LICENSE.txt", "language-configuration.json",
     "syntaxes/titan.tmLanguage.json", "dist/notices/README.md",
     ...semanticNotices.map((name) => `dist/notices/titan/${name}`),
     ...semanticFiles.map((name) => `dist/titan/${semanticDirectory}/${name}`),
-    ...packageImages];
+    ...expectedPackageImages];
   for (const name of required) assert(files.has(`extension/${name}`), `missing VSIX file ${name}`);
   const manifest = files.get("extension.vsixmanifest")?.toString("utf8") ?? "";
   assert(manifest.includes('TargetPlatform="win32-x64"'), "VSIX lacks Windows x64 target");
   for (const name of files.keys()) {
-    assert(!/^extension\/(?:\.agents|\.build|\.git|\.titan(?:-validation)?|node_modules|plugins|scripts|src|test)\//.test(name), `development payload ${name}`);
+    assert(!/^extension\/(?:\.agents|\.build|\.git|\.titan(?:-(?:validation|production))?|\.wasi-sdk|\.binaryen|node_modules|plugins|scripts|src|test)\//.test(name), `development payload ${name}`);
     assert(!/(?:^|\/)\.titan-ls(?:\/|$)|[.](?:map|so)(?:[.]|$)/.test(name) &&
       (!/[.]a(?:[.]|$)/.test(name) || name === `extension/dist/titan/${semanticDirectory}/titan.a`),
       `unexpected cache/native payload ${name}`);
   }
   const actualImages = [...files.keys()].filter((name) => /[.](dll|exe)$/i.test(name)).map((name) => name.replace(/^extension\//, "")).sort();
-  assert.deepEqual(actualImages, packageImages, "VSIX executable/DLL inventory differs");
+  assert.deepEqual(actualImages, expectedPackageImages, "VSIX executable/DLL inventory differs");
   const payload = (await sdkPayloadInventory(sdk, { platform: "win32" })).filter((entry) => entry.type === "file");
   const payloadPrefix = "extension/dist/titan/";
   assert.deepEqual([...files.keys()].filter((name) => name.startsWith(payloadPrefix))
@@ -136,7 +144,7 @@ export async function inspectPackage(filename, sdk, readobj, repository) {
   const scratch = await mkdtemp(path.join(tmpdir(), "titan-vsix-pe-"));
   try {
     const report = [];
-    for (const name of packageImages) {
+    for (const name of expectedPackageImages) {
       const bytes = files.get(`extension/${name}`), input = path.join(scratch, name);
       assert.equal(hash(bytes), hash(await readFile(path.join(repository, name))), `VSIX image differs from staged bytes: ${name}`);
       await mkdir(path.dirname(input), { recursive: true });
@@ -144,7 +152,7 @@ export async function inspectPackage(filename, sdk, readobj, repository) {
       const result = spawnSync(readobj, ["--coff-imports", input], { encoding: "utf8", shell: false, windowsHide: true });
       if (result.error) throw result.error;
       assert.equal(result.status, 0, `PE inspection failed: ${result.stderr}`);
-      report.push({ path: name, sha256: hash(bytes), imports: validateImports(name, result.stdout) });
+      report.push({ path: name, sha256: hash(bytes), imports: validateImports(name, result.stdout, selectedRuntimeDlls) });
     }
     for (const { path: relative } of payload) {
       const destination = path.join(scratch, "dist/titan", relative);
@@ -152,6 +160,7 @@ export async function inspectPackage(filename, sdk, readobj, repository) {
       await writeFile(destination, files.get(payloadPrefix + relative));
     }
     const root = path.join(scratch, "dist/titan");
+    await verifyInstalledBrowserPack(sdk, root);
     const share = path.join(root, "share/lua/5.5");
     const smoke = spawnSync(process.execPath, [
       path.join(repository, "scripts/test-multi-root.mjs"),
@@ -162,6 +171,7 @@ export async function inspectPackage(filename, sdk, readobj, repository) {
         ...compilerDiscoveryEnvironment(),
         TITAN_ROOT: root,
         TITAN_TEST_HOST_SDK: sdk,
+        TITAN_TEST_HOST_CC: path.join(path.dirname(readobj), "clang.exe"),
         TITAN_LS_LUA_PATH: `${share}/?.lua;${share}/?/init.lua`,
         TITAN_LS_LUA_CPATH: `${path.join(root, "lib/lua/5.5")}/?.dll`
       },

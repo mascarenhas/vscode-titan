@@ -97,7 +97,7 @@ Before VS Code launches, [`.vscode-test.js`](../.vscode-test.js) calls `prepareE
 
 Router lifecycle tests spawn [`test/fixtures/router_worker_fixture.titan`](../test/fixtures/router_worker_fixture.titan), a framed peer built with the server's `framing` and `wire` modules via `--tree 'src;test/fixtures' --source-first --incremental` into `BUILD_ROOT/router-worker` with executable `BUILD_ROOT/native/router_worker_fixture`. Native, protocol, and coverage builds supply its path in `TITAN_ROUTER_WORKER_FIXTURE`; the peer always imports this checkout's server sources regardless of `SOURCE_ROOT`. The final path component of `--root` selects its test scenario — accepting or rejecting `initialize`, exiting before or during lifecycle transitions, withholding indexing or shutdown, failing or exiting during overlay replay, keeping alive past EOF, advancing counted passes via hover barriers (`progress-controlled`), or holding a pull diagnostic until an outer-root hover (`refresh-blocked`). Passing `--router` serves the production router against this fixture. The fixture is strictly a test build artifact and is never installed or packaged.
 
-The protocol suite also verifies the [browser analysis fixture](../test/fixtures/browser-analysis/README.md), validating genuine Wasm interface metadata in a disposable SDK directory without Emscripten; this fixture is excluded from VSIX packages.
+The protocol suite also verifies the [browser analysis fixture](../test/fixtures/browser-analysis/README.md), validating genuine Wasm interface metadata in a disposable SDK directory without `wasi-sdk`; this fixture is excluded from VSIX packages.
 
 ## Rebuild behavior
 
@@ -117,42 +117,56 @@ Top-level `make -j` would overlap `package` (which stages `dist/` and temporaril
 
 `make package` temporarily places `SERVER` at `bin/titan-language-server` while `vsce` builds the VSIX and restores the previous file in its exit trap. `make clean` removes `BUILD_ROOT`, `SERVER`, `dist`, and `dist-test`.
 
-`npm run compile` (invoked by `extension` and `package`) runs [`scripts/stage-lua-modules.mjs`](../scripts/stage-lua-modules.mjs) to copy five SDK trees under `dist/titan/` and verify them byte for byte:
+`npm run compile` (invoked by `extension` and `package`) runs [`scripts/stage-lua-modules.mjs`](../scripts/stage-lua-modules.mjs) to copy the reviewed SDK trees under `dist/titan/` and verify them byte for byte:
 
 - `share/lua/5.5` and `lib/lua/5.5`, restricted to `EXPECTED_SHARE_ROOT` and `nativeRootInventory` (the compiler and its pinned LuaRocks dependencies including `luv`, omitting LuaRocks itself and unrelated packages);
 - `include`;
 - `src/lua-5.5.1`;
-- `lib/titan-browser/0.6`, limited to `analysis-target`, `absent-modules`, and `titan.a`.
-
+- `lib/titan-browser/0.6`, limited to `analysis-target`, `absent-modules`, and `titan.a`;
+- `lib/browser/include` (when installed by `titan-browser`), limited to regular `.h` Lua headers matching `analysis-target`.
 Staging accepts a compiler release in the `0.6` library series with Titan ABI
 `2`, Lua `5.5` and language-server API `1`; it does not pin the patch number.
 
-No native `lib/titan` archive, `share/lua/5.5/titan` source tree, Wasm runtime, or Emscripten tool is staged. [`scripts/stage-notices.mjs`](../scripts/stage-notices.mjs) bundles browser provider licenses and rock notices verified through [`scripts/compiler-rocks.mjs`](../scripts/compiler-rocks.mjs). [`scripts/inspect-vsix.sh`](../scripts/inspect-vsix.sh) and [`scripts/inspect-server.sh`](../scripts/inspect-server.sh) validate package contents, browser provider metadata, offline extracted-server execution, and native linkage: rejecting dynamic language/runtime dependencies, allowing dynamic OpenSSL 3/4 only for system-OpenSSL SDKs, and enforcing `TITAN_MAX_GLIBC_VERSION` when set.
+No native `lib/titan` archive, `share/lua/5.5/titan` source tree, Wasm runtime, or `wasi-sdk` tool is staged. [`scripts/stage-notices.mjs`](../scripts/stage-notices.mjs) bundles browser provider licenses and rock notices verified through [`scripts/compiler-rocks.mjs`](../scripts/compiler-rocks.mjs). [`scripts/inspect-vsix.sh`](../scripts/inspect-vsix.sh) and [`scripts/inspect-server.sh`](../scripts/inspect-server.sh) validate package contents, browser provider metadata, target architecture (`readelf -h` on Linux, `lipo -archs` on macOS), offline extracted-server execution, and native linkage: rejecting dynamic language/runtime dependencies, rejecting non-system Homebrew libraries on bundled-OpenSSL macOS builds, allowing dynamic OpenSSL 3/4 only for system-OpenSSL SDKs, and enforcing `TITAN_MAX_GLIBC_VERSION` when set.
 
 ### Paired browser semantic pack
 
-Pair the Titan source rock with `titan-<release>-1-browser-semantics.tar.gz`
-from the same exact release. Provision a native-only SDK with the release tag,
-the companion's recorded Git commit and the two asset SHA-256 digests before
-packaging:
+The standard way to provision a complete native and browser SDK is via LuaRocks
+with `wasi-sdk` 34 (`WASI_SDK_PATH`), Binaryen `version_133` (`BINARYEN_ROOT`),
+and Node.js 26+ (`TITAN_NODE`):
+
+```sh
+luarocks install titan
+luarocks install titan-browser
+```
+
+When provisioning a native-only SDK offline without `wasi-sdk`, you can also
+pair a Titan source rock with `titan-<release>-1-browser-semantics.tar.gz` from
+the same exact GitHub release:
 
 ```sh
 TITAN_RELEASE="$TAG" node scripts/browser-semantic-pack.mjs --install "$TITAN_PREFIX" "$PACK" \
   "$PACK_SHA256" "$ROCK_SHA256" "$TITAN_COMMIT" production
 ```
 
-`TAG` is the GitHub release tag (for example `v0.6.1`), not the SDK library
+`TAG` is the GitHub release tag (for example `v0.6.3`), not the SDK library
 series. Pass `validation` for a deliberately built validation companion.
 The offline installer verifies the archive digest, exact regular members,
-manifest pairing, SDK compiler and descriptor release, rock notices, and
-complete Wasm interface inventory. It atomically moves only the three semantic
-files into place, refusing partial or conflicting installations. Ordinary
-package checks validate the installed files through the selected compiler and
-do not require a separate `TITAN_RELEASE`. `make package` never downloads or
-repairs inputs.
-
-The checked-in smaller browser fixture serves only source-tree protocol tests. To exercise live foreign C work against an extracted package, activate Emscripten 6.0.13 and set `TITAN_LS_TEST_BROWSER_LIVE=1` before running `inspect-vsix`.
-
+manifest pairing (`wasi_sdk_version: "34"`), SDK compiler and descriptor
+release, rock notices, destination Lua headers against `analysis-target`, and
+complete 24-module Wasm interface inventory (with the 3 native-only absent
+modules `titan.net`, `titan.ssl`, and `titan.uv`) before atomically moving only
+the three semantic files into place, refusing partial or conflicting
+installations. If the native SDK was bootstrapped from an older `lua-5.5.1` tag
+such as `v5.5.1-1` whose `luaconf.h` predates the browser target's Lua headers,
+copy the matching `lua-5.5.1/src/*.h` headers from the release's verified
+`titan-<release>-1.src.rock` into `$TITAN_PREFIX/lib/browser/include/` (no
+`wasi-sdk` required) before running `--install`; staging copies
+`lib/browser/include/*.h` into `dist/titan/lib/browser/include/` when present.
+Ordinary package checks validate the installed files through the selected
+compiler and do not require a separate `TITAN_RELEASE`. `make package` never
+downloads or repairs inputs.
+The checked-in smaller browser fixture serves only source-tree protocol tests. To exercise live foreign C work against an extracted package, set `WASI_SDK_PATH` to `wasi-sdk` 34 and set `TITAN_LS_TEST_BROWSER_LIVE=1` before running `inspect-vsix`.
 ## Build regressions
 
 `make incremental-build-test` ([`scripts/test-incremental-build.mjs`](../scripts/test-incremental-build.mjs)) smoke-tests this Makefile in an isolated source/output tree, verifying initial build and run, unchanged reuse, and object preservation across an implementation-only leaf edit, keeping verbose logs under `.build/incremental-smoke-*`. Exhaustive compiler certification contracts live in Titan's own test suite.
@@ -176,19 +190,41 @@ the POSIX shard launcher and uses PE/DLL and extracted-VSIX inspection in
 place of `install-server-test`, `inspect-vsix` and `inspect-server`. The
 Makefile-driven incremental smoke and GCC coverage gate do not run on Windows.
 
-[`scripts/ci-titan-sdk.sh`](../scripts/ci-titan-sdk.sh) pins `TITAN_RELEASE`
-for all three. It resolves the exact source rock and companion asset IDs,
-SHA-256 digests and release commit. A cache miss installs the validation SDK
-and the exact bundled LuaRocks dependencies; Windows unpacks the same source
-rock and uses its `Makefile.win` recipes. Each platform caches the installed
-SDK with an exact key covering the release inputs, toolchain, absolute prefix
-and installation layout. Every run downloads and verifies the production
-browser semantic companion, even after a cache hit.
+[`scripts/ci-titan-sdk.sh`](../scripts/ci-titan-sdk.sh) provisions the SDK for
+all CI and release workflows without downloading Titan releases directly from
+`mascarenhas/titan`. It queries LuaRocks `manifest-5.5` for the latest matching
+`0.6.x` `titan` and `titan-browser` pair, provisions checksum-verified
+`wasi-sdk` 34.0 and Binaryen `version_133` plus Node.js 26 (`TITAN_NODE`), and
+on a cache miss bootstraps Lua `v5.5.1-1` and LuaRocks `3.13.0` (on Windows,
+building `lua55.dll` with the UTF-8 manifest and configuring standalone
+`luarocks.exe` to match Titan's `Makefile.win` and `install_windows_luarocks.sh`),
+installs the pinned `compiler-rocks`, and runs `luarocks install titan` and
+`luarocks install titan-browser`. Both `TITAN_BUILD_PROFILE=validation` (PR/push
+CI) and `TITAN_BUILD_PROFILE=production` (release builds) are supported across
+`x86_64` and `arm64`. Each platform caches the browser tools and the installed
+SDK under exact keys covering the resolved LuaRocks versions, profile, OpenSSL
+mode, tool digests, toolchain, and absolute prefix, and validates both native
+and browser semantics on every run.
 
-CI requires no Titan checkout or deploy key. It builds disposable packages for
-inspection but publishes no binaries or VSIX packages. Linux uploads coverage
-reports and logs for 7 days. Release publishing belongs in a dedicated
-`main`-only job that uses a separate production SDK.
+PR and push CI workflows require no Titan checkout or deploy key; they build
+disposable `validation` packages for inspection and publish no VSIX binaries.
+Linux uploads coverage reports and logs for 7 days.
+
+### Release workflow
+
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on
+version tag pushes (`v*`, asserting the tag matches `package.json` and
+`package-lock.json`) and manual dispatch (`workflow_dispatch`). It provisions a
+separate `production` Titan SDK on each platform, builds and inspects
+`production` VSIXs across all five targets (`linux-x64` on `ubuntu-24.04` with
+system OpenSSL and `TITAN_MAX_GLIBC_VERSION=2.39`, `linux-arm64` on
+`ubuntu-24.04-arm` with system OpenSSL and `TITAN_MAX_GLIBC_VERSION=2.39`,
+`darwin-arm64` on `macos-15` with bundled OpenSSL, `darwin-x64` on
+`macos-15-intel` with bundled OpenSSL, and `win32-x64` on `windows-2025-vs2026`
+with bundled OpenSSL), and runs a final `publish` job (`permissions: contents:
+write`) that verifies the exact 5-VSIX inventory, generates `SHA256SUMS`,
+uploads the bundle artifact, and creates or updates the GitHub Release on tag
+pushes.
 
 ## Experimental Windows build
 
@@ -213,7 +249,7 @@ Each compiler invocation launches `bin/titanc.exe` directly without a shell (`wi
 
 `titanc` runs once per target with `--tree`, `--output`, `--source-first`, `--incremental`, and `--exe` (omitting `--static`), taking the clock helper and generated Windows embedding profile as `--c-source` inputs. Titan owns module discovery, certification, scheduling, and output locks; `build.lock` protects generator, fixture, and packaging steps outside `titanc`. Compiler probes stay under the build root, and test runs set `TITAN_PROBE_CACHE_DISABLE=1` so independent fixtures can reuse header names.
 
-The Windows application ships `bin/titan-language-server.exe` (renameable within `bin`), `lib/titan/0.6/titan_language_server.dll`, `lib/titan/0.6/titan.dll`, `lua55.dll`, and five runtime DLLs (`libuv-1.dll`, `libllhttp-9.4.dll`, `libsqlite3-0.dll`, `libssl-3-x64.dll`, `libcrypto-3-x64.dll`) in `bin`, plus `lfs.dll`, `lpeglabel.dll`, and `luv.dll` in `dist/titan/lib/lua/5.5`. The launcher statically links `luaopen_titan` from `libtitan.a`, omitting `lib/lua/5.5/titan.dll` and native static archives while shipping the same Wasm browser semantic pack as Unix. Staging and inspection accept `backtrace.h` and `backtrace-supported.h` (`windowsBacktraceHeaders` in [`scripts/sdk-include-inventory.mjs`](../scripts/sdk-include-inventory.mjs)) only as a complete regular-file pair or both absent.
+The Windows application ships `bin/titan-language-server.exe` (renameable within `bin`), `lib/titan/0.6/titan_language_server.dll`, `lib/titan/0.6/titan.dll`, `lua55.dll`, and five runtime DLLs (`libuv-1.dll`, `libllhttp-9.4.dll`, `libsqlite3-0.dll`, plus the SDK's matched OpenSSL DLL pair — `libssl-4-x64.dll` and `libcrypto-4-x64.dll` on Titan 0.6.3's OpenSSL 4.1.0, or `libssl-3-x64.dll` and `libcrypto-3-x64.dll` on OpenSSL 3.x, identified via `llvm-dlltool --identify-strict`) in `bin`, plus `lfs.dll`, `lpeglabel.dll`, and `luv.dll` in `dist/titan/lib/lua/5.5`. The launcher statically links `luaopen_titan` from `libtitan.a`, omitting `lib/lua/5.5/titan.dll` and native static archives while shipping the same Wasm browser semantic pack as Unix. Staging and inspection accept `backtrace.h` and `backtrace-supported.h` (`windowsBacktraceHeaders` in [`scripts/sdk-include-inventory.mjs`](../scripts/sdk-include-inventory.mjs)) only as a complete regular-file pair or both absent.
 
 ### Windows CompilerIO
 
@@ -229,7 +265,7 @@ On Windows, `--windows-profile` generates the build C type profile and the selec
 
 ### Windows packaging
 
-Dependency notices come from installed rockspecs, `rock_manifest` checksums, and SDK license files (`compilerRocks` in [`scripts/compiler-rocks.mjs`](../scripts/compiler-rocks.mjs)); Windows `luv` 1.52.1-0 bundles Apache 2.0 and Titan's four `libuv` license files.
+Dependency notices come from installed rockspecs, `rock_manifest` checksums, and SDK license files (`compilerRocks` in [`scripts/compiler-rocks.mjs`](../scripts/compiler-rocks.mjs)); Windows `luv` 1.53.0-1 bundles Apache 2.0 and Titan's four `libuv` license files.
 
 [`scripts/inspect-windows-package.mjs`](../scripts/inspect-windows-package.mjs) validates the `win32-x64` VSIX target, exact EXE/DLL/compiler/SDK/browser-pack inventories, PE imports against `systemDlls` (including libuv's `api-ms-win-core-synch-l1-2-0.dll` per [Microsoft's WaitOnAddress reference](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitonaddress)), and an extracted-ZIP browser analysis smoke. Signing and publishing remain separate steps.
 

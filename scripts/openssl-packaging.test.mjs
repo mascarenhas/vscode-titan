@@ -39,7 +39,7 @@ async function compilerSDK(context) {
     await result.put(`sdk/share/lua/5.5/${member}`);
   }
   await result.put("sdk/share/lua/5.5/titan-compiler/driver.lua", "driver.LANGUAGE_SERVER_API_VERSION = 1\n");
-  await result.put("sdk/share/lua/5.5/titan-compiler/version.lua", 'LUA_VERSION = "5.5"\nTITAN_ABI_VERSION = "2"\nTITAN_VERSION = "0.6.1"\n');
+  await result.put("sdk/share/lua/5.5/titan-compiler/version.lua", 'LUA_VERSION = "5.5"\nTITAN_ABI_VERSION = "2"\nTITAN_VERSION = "0.6.3"\n');
   const extension = process.platform === "win32" ? "dll" : "so";
   for (const member of ["lfs", "lpeglabel", "luv"]) await result.put(`sdk/lib/lua/5.5/${member}.${extension}`);
   for (const header of ["lauxlib.h", "llhttp.h", "luaconf.h", "lua.h", "lua.hpp", "lualib.h", "minicoro.h", "sqlite3.h", "titan.h", "transfer.h", "uv.h"]) {
@@ -122,7 +122,7 @@ test("system SDK staging omits unrelated headers and rejects symlinked OpenSSL",
 const unixInspectionOnly = process.platform === "win32" ? "Windows uses PE/DLL inspection instead of inspect-server.sh" : false;
 const unixMakeOnly = process.platform === "win32" ? "Windows uses build-windows.mjs instead of the Unix Makefile" : false;
 
-async function nativeInspection(context, host, bundled, irregular) {
+async function nativeInspection(context, host, bundled, irregular, options = {}) {
   const state = await fixture(context);
   await mkdir(path.join(state.sdk, "include", ...(bundled ? ["openssl"] : [])), { recursive: true });
   if (irregular === "file") await state.put("sdk/include/openssl");
@@ -131,9 +131,14 @@ async function nativeInspection(context, host, bundled, irregular) {
     await symlink(path.join(state.root, "host-openssl"), path.join(state.sdk, "include/openssl"), "dir");
   }
   const server = await state.put("server", "fixture\n", true);
+  const arch = options.arch ?? (host === "Darwin" ? "arm64" : "x86_64");
+  const elfMachine = options.elfMachine ?? (arch === "aarch64" || arch === "arm64" ? "AArch64" : "Advanced Micro Devices X86-64");
+  const machoArch = options.machoArch ?? arch;
   const oracles = {
-    uname: 'printf "%s\\n" "$MOCK_OS"',
+    uname: 'if [[ "${1:-}" == "-m" ]]; then printf "%s\\n" "$MOCK_ARCH"; else printf "%s\\n" "$MOCK_OS"; fi',
     file: 'printf "fixture executable\\n"',
+    readelf: 'printf "  Machine:                           %s\\n" "$MOCK_ELF_MACHINE"',
+    lipo: 'printf "%s\\n" "$MOCK_MACHO_ARCH"',
     ldd: 'printf "%s\\n" "$MOCK_DEPENDENCIES"',
     otool: 'printf "%s\\n" "$MOCK_DEPENDENCIES"',
     objdump: 'printf "0000 DF .text 0000 (GLIBC_2.17) memcpy\\n"',
@@ -143,6 +148,7 @@ async function nativeInspection(context, host, bundled, irregular) {
   return (dependencies) => spawnSync("bash", [path.join(scripts, "inspect-server.sh"), server], {
     cwd: state.root, encoding: "utf8", env: {
       ...process.env, TITAN_PREFIX: state.sdk, TITAN_MAX_GLIBC_VERSION: "2.39", MOCK_OS: host,
+      MOCK_ARCH: arch, MOCK_ELF_MACHINE: elfMachine, MOCK_MACHO_ARCH: machoArch,
       MOCK_DEPENDENCIES: dependencies, PATH: `${path.join(state.root, "tools")}${path.delimiter}${process.env.PATH}`
     }
   });
@@ -195,6 +201,31 @@ for (const layout of ["file", "link"]) {
     assert.match(result.stderr, /OpenSSL headers must be a regular directory/);
   });
 }
+
+test("Linux arm64 and Darwin x64 server inspection checks exact host architecture", { skip: unixInspectionOnly }, async (context) => {
+  const armLinux = await nativeInspection(context, "Linux", true, undefined, { arch: "aarch64", elfMachine: "AArch64" });
+  assert.equal(armLinux("\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000)\n").status, 0);
+  const wrongLinux = await nativeInspection(context, "Linux", true, undefined, { arch: "aarch64", elfMachine: "Advanced Micro Devices X86-64" });
+  const wrongLinuxResult = wrongLinux("\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000)\n");
+  assert.notEqual(wrongLinuxResult.status, 0);
+  assert.match(wrongLinuxResult.stderr, /ELF architecture mismatch/);
+
+  const intelMac = await nativeInspection(context, "Darwin", true, undefined, { arch: "x86_64", machoArch: "x86_64" });
+  assert.equal(intelMac("/usr/local/bin/titan-language-server:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n").status, 0);
+  const wrongMac = await nativeInspection(context, "Darwin", true, undefined, { arch: "x86_64", machoArch: "arm64" });
+  const wrongMacResult = wrongMac("server:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n");
+  assert.notEqual(wrongMacResult.status, 0);
+  assert.match(wrongMacResult.stderr, /Mach-O architecture mismatch/);
+});
+
+test("Darwin bundled server inspection rejects Homebrew dynamic dependencies", { skip: unixInspectionOnly }, async (context) => {
+  for (const [arch, prefix] of [["arm64", "/opt/homebrew"], ["x86_64", "/usr/local"]]) {
+    const inspect = await nativeInspection(context, "Darwin", true, undefined, { arch, machoArch: arch });
+    const result = inspect(`server:\n\t${prefix}/opt/readline/lib/libreadline.8.dylib (compatibility version 8.0.0)\n`);
+    assert.notEqual(result.status, 0, `${arch} allowed ${prefix}`);
+    assert.match(result.stderr, /non-system Homebrew dynamic dependency/);
+  }
+});
 
 for (const mode of ["system", "bundled"]) {
   test(`${mode} installed SDK uses explicit OpenSSL switches and child-only SDK selection`,

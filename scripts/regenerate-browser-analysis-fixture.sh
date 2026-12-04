@@ -9,8 +9,16 @@ rock=$(realpath "$2")
 pack=$(realpath "$3")
 ar=$(realpath "$4")
 objcopy="$(dirname "$ar")/llvm-objcopy"
-emsdk=$(realpath "${EMSDK:?activate Emscripten 6.0.13 before regenerating}")
-test "$ar" = "$emsdk/upstream/bin/llvm-ar"
+wasi_sdk=$(realpath "${WASI_SDK_PATH:?set WASI_SDK_PATH to wasi-sdk 34 before regenerating}")
+test "$ar" = "$wasi_sdk/bin/llvm-ar"
+if [[ -n "${WASM_OPT:-}" ]]; then
+  wasm_opt=$(realpath "$WASM_OPT")
+elif [[ -n "${BINARYEN_ROOT:-}" ]]; then
+  wasm_opt=$(realpath "$BINARYEN_ROOT/bin/wasm-opt")
+else
+  wasm_opt=$(realpath "$(command -v wasm-opt)")
+fi
+test -x "$wasm_opt"
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 fixture="$repo/test/fixtures/browser-analysis"
 scratch=/tmp/titan-browser-fixture
@@ -48,7 +56,7 @@ const semantics = ["absent-modules", "analysis-target", "titan.a"].map((name) =>
 });
 const provenance = {
   titan_commit: source.titan_commit,
-  emscripten_version: source.emscripten_version,
+  wasi_sdk_version: source.wasi_sdk_version,
   build_profile: source.build_profile,
   source_rock: source.source_rock,
   semantic_pack: { name: basename(pack), sha256: digest(readFileSync(pack)) },
@@ -57,8 +65,8 @@ const provenance = {
     neutral_root: scratch,
     stdlib: "lua src/titan/titanc -j1 --target browser --source-first -c --tree src/titan --output work/stdlib --c-parts 4 titan.browser titan.gc",
     external: "lua src/titan/titanc -j1 --target browser -c --tree src/fixture --output work/provider browser_external",
-    strip: "Emscripten's llvm-objcopy --strip-debug",
-    archive: "Emscripten's llvm-ar rcsD",
+    strip: "wasi-sdk's llvm-objcopy --strip-debug",
+    archive: "wasi-sdk's llvm-ar rcsD",
     reproducibility: "Exact public metadata, Wasm fingerprints and linker-visible symbols. Independent recompiles may change source certificates and their adjacent pre-link data relocations; checked-in hashes cover exact fixture bytes."
   }
 };
@@ -66,18 +74,23 @@ writeFileSync(join(output, "provenance.json"), JSON.stringify(provenance, null, 
 NODE
 
 cp -a "$sdk" "$scratch/prefix"
-mkdir "$scratch/emsdk"
-cp -a "$emsdk/.emscripten" "$emsdk/upstream" "$emsdk/node" "$scratch/emsdk/"
+cp -a "$wasi_sdk" "$scratch/wasi-sdk"
+mkdir -p "$scratch/binaryen/bin"
+cp -a "$wasm_opt" "$scratch/binaryen/bin/wasm-opt"
+if [[ -d "$(dirname "$wasm_opt")/../lib" ]]; then
+  cp -a "$(dirname "$wasm_opt")/../lib" "$scratch/binaryen/lib"
+fi
 unzip -q "$rock" -d "$scratch/src"
 cp "$fixture/source/browser_external.titan" "$scratch/src/fixture/"
 unset TITAN_PATH_0_6 TITAN_PATH TITAN_SOURCE_PATH TITAN_TARGET TITAN_PREFIX
 unset TITAN_EXTRA_CPPFLAGS TITAN_EXTRA_CFLAGS TITAN_EXTRA_LDFLAGS TITAN_NO_LINE_DIRECTIVES
-unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH EM_CACHE EMCC_CFLAGS
-unset LUA_PATH LUA_CPATH LUA_INIT LUA_INIT_5_5
+unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH LIBRARY_PATH COMPILER_PATH CCC_OVERRIDE_OPTIONS
+unset LUA_PATH LUA_CPATH LUA_INIT LUA_INIT_5_5 WASM_OPT
 mkdir "$work/tmp"
 export TMPDIR="$work/tmp"
-export EMSDK="$scratch/emsdk" EM_CONFIG="$scratch/emsdk/.emscripten"
-export PATH="$scratch/prefix/bin:$EMSDK/upstream/emscripten:$PATH"
+export WASI_SDK_PATH="$scratch/wasi-sdk"
+export BINARYEN_ROOT="$scratch/binaryen"
+export PATH="$scratch/prefix/bin:$WASI_SDK_PATH/bin:$BINARYEN_ROOT/bin:$PATH"
 export TITAN_ROOT="$scratch/prefix" TITAN_PROBE_CACHE_DISABLE=1
 export LUA_PATH_5_5="$TITAN_ROOT/share/lua/5.5/?.lua;$TITAN_ROOT/share/lua/5.5/?/init.lua"
 export LUA_CPATH_5_5="$TITAN_ROOT/lib/lua/5.5/?.so"

@@ -109,6 +109,43 @@ int main(int argc, char **argv) {
       return 2;
     return 0;
   }
+  if (is_command(argv[1], "env-check") && argc == 3) {
+#ifdef _WIN32
+    wchar_t value[2];
+    DWORD length;
+    SetLastError(0);
+    length = GetEnvironmentVariableW(
+        argv[2], value, (DWORD)(sizeof(value) / sizeof(value[0])));
+    if (length == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+      if (fputs("MISSING", stdout) == EOF || fflush(stdout) != 0)
+        return 2;
+      return 0;
+    }
+    if (length == 0) {
+      if (fputs("EMPTY", stdout) == EOF || fflush(stdout) != 0)
+        return 2;
+      return 0;
+    }
+    if (fputs("SET", stdout) == EOF || fflush(stdout) != 0)
+      return 2;
+    return 0;
+#else
+    const char *value = getenv(argv[2]);
+    if (value == NULL) {
+      if (fputs("MISSING", stdout) == EOF || fflush(stdout) != 0)
+        return 2;
+      return 0;
+    }
+    if (value[0] == '\0') {
+      if (fputs("EMPTY", stdout) == EOF || fflush(stdout) != 0)
+        return 2;
+      return 0;
+    }
+    if (fputs("SET", stdout) == EOF || fflush(stdout) != 0)
+      return 2;
+    return 0;
+#endif
+  }
   if (is_command(argv[1], "exit") && argc == 3) {
     if (fputs("rejected", stdout) == EOF || fflush(stdout) != 0)
       return 2;

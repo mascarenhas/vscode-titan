@@ -11,7 +11,8 @@ export const semanticDirectory = `lib/titan-browser/${titanLibrarySeries}`;
 export const semanticFiles = ["absent-modules", "analysis-target", "titan.a"];
 export const semanticNotices = ["LICENSE", "LICENSES/go-LICENSE", "LICENSES/lpeg-LICENSE",
   "LICENSES/lpeg-patterns-LICENSE", "LICENSES/lpeglabel-LICENSE", "LICENSES/lua-LICENSE",
-  "LICENSES/ta-regex-LICENSE", "THIRD_PARTY_NOTICES.md"];
+  "LICENSES/sqlite3-LICENSE", "LICENSES/ta-regex-LICENSE", "LICENSES/uwasi-LICENSE",
+  "THIRD_PARTY_NOTICES.md"];
 const semanticPaths = semanticFiles.map((name) => `${semanticDirectory}/${name}`);
 const noticePaths = semanticNotices.map((name) => `share/titan/${name}`);
 const payloadPaths = [...semanticPaths, ...noticePaths];
@@ -88,7 +89,6 @@ export function verifyBrowserCompanion(bytes, { tag, packSha256, rockSha256, com
   const manifest = {
     abi: "2",
     build_profile: profile,
-    emscripten_version: "6.0.13",
     files,
     language_server_api: 1,
     library_version: titanLibrarySeries,
@@ -96,7 +96,8 @@ export function verifyBrowserCompanion(bytes, { tag, packSha256, rockSha256, com
     sdk_digests: files.slice(0, semanticFiles.length).map(({ path, sha256 }) => ({ path, sha256 })),
     source_rock: { name: `titan-${release}-1.src.rock`, sha256: rockSha256 },
     tag,
-    titan_commit: commit
+    titan_commit: commit,
+    wasi_sdk_version: "34"
   };
   assert(members.get("manifest.json").equals(Buffer.from(`${JSON.stringify(manifest)}\n`)),
     "browser companion manifest disagrees with the exact release pair, SDK inventory or build profile");
@@ -119,11 +120,12 @@ export async function verifyBrowserNotices(sdk, readNotice) {
   }
 }
 
-export async function verifyInstalledBrowserPack(compiler, assets = compiler, { release, profile } = {}) {
+export async function verifyInstalledBrowserPack(compiler, assets = compiler, { release, profile, headerRoot } = {}) {
   const lua = path.join(compiler, "bin", process.platform === "win32" ? "lua.exe" : "lua");
   const script = fileURLToPath(new URL("./verify-browser-semantics.lua", import.meta.url));
   const args = [script, compiler, assets];
-  if (release !== undefined) args.push(release);
+  if (release !== undefined || headerRoot !== undefined) args.push(release ?? "");
+  if (headerRoot !== undefined) args.push(headerRoot);
   const probe = spawnSync(lua, args, {
     env: { ...compilerDiscoveryEnvironment(), TITAN_ROOT: compiler },
     encoding: "utf8", shell: false, windowsHide: true
@@ -181,7 +183,7 @@ export async function installBrowserCompanion(sdk, archive, expected) {
       await writeFile(path.join(scratch, name), members.get(`${semanticDirectory}/${name}`),
         { flag: "wx", mode: 0o644 });
     }
-    await verifyInstalledBrowserPack(sdk, staging, provenance);
+    await verifyInstalledBrowserPack(sdk, staging, { ...provenance, headerRoot: sdk });
     await rename(scratch, destination);
   } finally {
     await rm(staging, { recursive: true, force: true });

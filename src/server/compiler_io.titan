@@ -12,6 +12,7 @@ local math = import "math"
 local system = import "os"
 local strings = import "string"
 local paths = import "path"
+local uv = import "uv"
 local content_identity = import "server.content_identity"
 foreign import "compiler_io_clock.h"
 foreign import "compiler_io_platform.h"
@@ -901,38 +902,479 @@ catch
     failure_message(error), true)
 end
 
+local record CommandEnvPlan
+  const program: string
+  const arguments: {string}
+  const set_env: {string: string}
+  const unset_env: {string: boolean}
+  const has_unsets: boolean
+  const has_custom_env: boolean
+end
+
+local function env_name_key(name: string, case_insensitive: boolean): string
+  if case_insensitive then return strings.upper(name) end
+  return name
+end
+
+local function valid_env_name(name: string): boolean
+  if #name == 0 then return false end
+  local equals? = strings.find(name, "=")
+  return equals == nil
+end
+
+local function parse_command_env(argv: {string},
+                                 case_insensitive: boolean): CommandEnvPlan
+  local set_env: {string: string} = { ["LANG"] = "C", ["LC_ALL"] = "C" }
+  local set_keys: {string: string} = {
+    [env_name_key("LANG", case_insensitive)] = "LANG",
+    [env_name_key("LC_ALL", case_insensitive)] = "LC_ALL",
+  }
+  local unset_env: {string: boolean} = {}
+  local has_unsets = false
+  local has_custom_env = false
+
+  local start = 1
+  if #argv >= 2 and argv[1] == "env" then
+    local index = 2
+    local parsed_ok = true
+    while index <= #argv do
+      local word = argv[index]
+      if word == "--" then
+        index = index + 1
+        break
+      elseif word == "-u" then
+        if index + 1 > #argv or not valid_env_name(argv[index + 1]) then
+          parsed_ok = false
+          break
+        end
+        local key = env_name_key(argv[index + 1], case_insensitive)
+        local prev? = set_keys[key]
+        if prev ~= nil then
+          set_env[prev] = nil
+          set_keys[key] = nil
+        end
+        unset_env[key] = true
+        has_unsets = true
+        index = index + 2
+      elseif strings.sub(word, 1, 8) == "--unset=" then
+        local name = strings.sub(word, 9)
+        if not valid_env_name(name) then
+          parsed_ok = false
+          break
+        end
+        local key = env_name_key(name, case_insensitive)
+        local prev? = set_keys[key]
+        if prev ~= nil then
+          set_env[prev] = nil
+          set_keys[key] = nil
+        end
+        unset_env[key] = true
+        has_unsets = true
+        index = index + 1
+      elseif strings.sub(word, 1, 2) == "-u" and #word > 2 then
+        local name = strings.sub(word, 3)
+        if not valid_env_name(name) then
+          parsed_ok = false
+          break
+        end
+        local key = env_name_key(name, case_insensitive)
+        local prev? = set_keys[key]
+        if prev ~= nil then
+          set_env[prev] = nil
+          set_keys[key] = nil
+        end
+        unset_env[key] = true
+        has_unsets = true
+        index = index + 1
+      elseif strings.sub(word, 1, 1) == "-" then
+        parsed_ok = false
+        break
+      else
+        local eq? = strings.find(word, "=")
+        if eq ~= nil and eq > 1 then
+          local name = strings.sub(word, 1, eq - 1)
+          local val = strings.sub(word, eq + 1)
+          local key = env_name_key(name, case_insensitive)
+          local prev? = set_keys[key]
+          if prev ~= nil and prev ~= name then set_env[prev] = nil end
+          set_env[name] = val
+          set_keys[key] = name
+          unset_env[key] = nil
+          has_custom_env = true
+          index = index + 1
+        else
+          break
+        end
+      end
+    end
+    if parsed_ok and index <= #argv then
+      start = index
+    else
+      set_env = { ["LANG"] = "C", ["LC_ALL"] = "C" }
+      unset_env = {}
+      has_unsets = false
+      has_custom_env = false
+    end
+  end
+
+  local arguments: {string} = {}
+  for index = start + 1, #argv do
+    arguments[#arguments + 1] = argv[index]
+  end
+  return CommandEnvPlan {
+    program = argv[start],
+    arguments = arguments,
+    set_env = set_env,
+    unset_env = unset_env,
+    has_unsets = has_unsets,
+    has_custom_env = has_custom_env,
+  }
+end
+
+local function build_child_environment(
+    plan: CommandEnvPlan, case_insensitive: boolean): {string}
+  local status, entries?, count = uv.os_environ()
+  if status < 0 or entries == nil then
+    raise "cannot read process environment: " .. uv.strerror(status)
+  end
+  local set_by_key: {string: boolean} = {}
+  for name, _ in iteration.pairs(plan.set_env) do
+    set_by_key[env_name_key(name, case_insensitive)] = true
+  end
+  local result: {string} = {}
+  for index = 1, count do
+    local entry = entries[index]
+    local key = env_name_key(entry.name, case_insensitive)
+    if not plan.unset_env[key] and not set_by_key[key] then
+      result[#result + 1] = entry.name .. "=" .. entry.value
+    end
+  end
+  for name, val in iteration.pairs(plan.set_env) do
+    result[#result + 1] = name .. "=" .. val
+  end
+  return result
+end
+
+local function required_uv_constant(candidate: integer?, name: string): integer
+  if candidate == nil then raise "missing libuv constant " .. name end
+  return candidate
+end
+
+local function close_raw_fd(fd: integer)
+  if fd < 0 then return end
+  local req = uv.fs_t()
+  uv.fs_close(nil, req, fd, nil)
+  uv.fs_req_cleanup(req)
+end
+
+-- Spawn directly with an explicit child environment array (supporting
+-- child-only variable removal without mutating the parent process or emitting
+-- empty assignments) while retaining direct child ownership for cancellation.
+local function spawn_and_capture_with_env(
+    program: string, arguments: {string}, env_entries: {string},
+    command: string, merged: boolean): {string: value}
+  local started = false
+  do
+    local current_task = async.running()
+    if async.is_closing() then
+      raise "cannot spawn a Process while async Runtime is shutting down"
+    end
+    local loop = async.current_loop()
+    local ignore_flag = required_uv_constant(uv.IGNORE, "IGNORE")
+    local create_pipe_flag = required_uv_constant(uv.CREATE_PIPE, "CREATE_PIPE")
+    local writable_pipe_flag = required_uv_constant(uv.WRITABLE_PIPE, "WRITABLE_PIPE")
+    local inherit_fd_flag = required_uv_constant(uv.INHERIT_FD, "INHERIT_FD")
+    local inherit_stream_flag = required_uv_constant(uv.INHERIT_STREAM, "INHERIT_STREAM")
+    local eof_code = required_uv_constant(uv.EOF, "EOF")
+    local kill_signal = required_uv_constant(uv.SIGKILL, "SIGKILL")
+
+    local parent_pipe = uv.pipe_t()
+    local child_pipe: uv.pipe_t? = nil
+    local proc = uv.process_t()
+    local fd0 = -1
+    local fd1 = -1
+
+    local exited = false
+    local read_done = false
+  local exit_code = 0
+  local exit_signal = 0
+  local read_error: string? = nil
+  local output = strings.writer()
+  defer output:close()
+
+  local pending_closes = 0
+  local waiter_task: async.Task<|value, value|>? = nil
+  local waiter_token: async.ResumeToken? = nil
+  local cleanup_done: async.Completion<|uv.process_t, nil, string|>? = nil
+  local cleanup_number = 0
+
+  local maybe_wake = function ()
+    local proc_h = proc:as_handle_t()
+    local parent_h = parent_pipe:as_handle_t()
+    local child_closed = child_pipe == nil or
+      not (child_pipe as uv.pipe_t):as_handle_t():is_initialized()
+    if cleanup_done ~= nil then
+      if pending_closes == 0 and not proc_h:is_initialized() and
+         not parent_h:is_initialized() and child_closed then
+        local done = cleanup_done as async.Completion<|uv.process_t, nil, string|>
+        local number = cleanup_number
+        cleanup_done = nil
+        do done:resolve(number, nil)
+        catch done:fatal(number, error, traceback); raise end
+      end
+      return
+    end
+    if waiter_task ~= nil and waiter_token ~= nil and exited and read_done then
+      local task = waiter_task as async.Task<|value, value|>
+      local token = waiter_token as async.ResumeToken
+      waiter_task = nil
+      waiter_token = nil
+      task:resume(token)
+    end
+  end
+
+  local close_tracked = function (handle: uv.handle_t)
+    if not handle:is_initialized() or uv.is_closing(handle) then return end
+    pending_closes = pending_closes + 1
+    uv.close(handle, function (_: uv.handle_t)
+      pending_closes = pending_closes - 1
+      maybe_wake()
+    end)
+  end
+
+  local kill_child = function ()
+    local proc_h = proc:as_handle_t()
+    if proc_h:is_initialized() and not exited and
+       not uv.is_closing(proc_h) and uv.is_active(proc_h) then
+      uv.process_kill(proc, kill_signal)
+    end
+  end
+
+  local cleanup_handles = function ()
+    close_raw_fd(fd0); fd0 = -1
+    close_raw_fd(fd1); fd1 = -1
+    kill_child()
+    if child_pipe ~= nil then
+      close_tracked((child_pipe as uv.pipe_t):as_handle_t())
+    end
+    local parent_h = parent_pipe:as_handle_t()
+    if parent_h:is_initialized() and not uv.is_closing(parent_h) then
+      do uv.read_stop(parent_pipe:as_stream_t()) catch end
+      close_tracked(parent_h)
+    end
+    local proc_h = proc:as_handle_t()
+    local awaiting_exit = proc_h:is_initialized() and not exited and
+      not uv.is_closing(proc_h) and uv.is_active(proc_h)
+    if not awaiting_exit then
+      close_tracked(proc_h)
+    end
+    local child_closed = child_pipe == nil or
+      not (child_pipe as uv.pipe_t):as_handle_t():is_initialized()
+    if pending_closes == 0 and not proc_h:is_initialized() and
+       not parent_h:is_initialized() and child_closed then
+      return
+    end
+    local register = function (
+        done: async.Completion<|uv.process_t, nil, string|>,
+        number: integer): uv.req_t?
+      cleanup_done = done
+      cleanup_number = number
+      maybe_wake()
+      return nil
+    end
+    case async.await_cleanup_with<|uv.process_t, nil, string|>(proc, register)
+    when success() then
+    when error(msg) then raise msg
+    end
+  end
+  defer cleanup_handles()
+
+  local stdio: {uv.stdio_container_t} = {}
+  if merged then
+    local pipe_status = 0
+    pipe_status, fd0, fd1 = uv.pipe(uv.NONBLOCK_PIPE, 0)
+    if pipe_status < 0 then
+      raise "pipe creation failed: " .. uv.strerror(pipe_status)
+    end
+    local status = uv.pipe_init(loop, parent_pipe, 0)
+    if status < 0 then raise "pipe init failed: " .. uv.strerror(status) end
+    status = uv.pipe_open(parent_pipe, fd0)
+    if status < 0 then raise "pipe open failed: " .. uv.strerror(status) end
+    fd0 = -1
+    local writer_pipe = uv.pipe_t()
+    child_pipe = writer_pipe
+    status = uv.pipe_init(loop, writer_pipe, 0)
+    if status < 0 then raise "child pipe init failed: " .. uv.strerror(status) end
+    status = uv.pipe_open(writer_pipe, fd1)
+    if status < 0 then raise "child pipe open failed: " .. uv.strerror(status) end
+    fd1 = -1
+    status = uv.stream_set_blocking(writer_pipe:as_stream_t(), 1)
+    if status < 0 then raise "child pipe blocking failed: " .. uv.strerror(status) end
+    stdio = {
+      uv.stdio_container_t(ignore_flag, uv.stdio_data_t.fd(-1)),
+      uv.stdio_container_t(inherit_stream_flag,
+        uv.stdio_data_t.stream(writer_pipe:as_stream_t())),
+      uv.stdio_container_t(inherit_stream_flag,
+        uv.stdio_data_t.stream(writer_pipe:as_stream_t())),
+    }
+  else
+    local status = uv.pipe_init(loop, parent_pipe, 0)
+    if status < 0 then raise "pipe init failed: " .. uv.strerror(status) end
+    stdio = {
+      uv.stdio_container_t(ignore_flag, uv.stdio_data_t.fd(-1)),
+      uv.stdio_container_t(create_pipe_flag | writable_pipe_flag,
+        uv.stdio_data_t.stream(parent_pipe:as_stream_t())),
+      uv.stdio_container_t(inherit_fd_flag, uv.stdio_data_t.fd(2)),
+    }
+  end
+
+  local full_args: {string} = {program}
+  for index = 1, #arguments do
+    full_args[#full_args + 1] = arguments[index]
+  end
+  local options = uv.process_options_t(program, full_args)
+  options.env = env_entries
+  options.stdio = stdio
+  options.exit_cb = function (owner: uv.process_t, code: integer, signum: integer)
+    exit_code = code
+    exit_signal = signum
+    exited = true
+    close_tracked(owner:as_handle_t())
+    maybe_wake()
+  end
+
+  local spawn_status = uv.spawn(loop, proc, options)
+  if spawn_status < 0 then
+    local proc_h = proc:as_handle_t()
+    if exited or (proc_h:is_initialized() and uv.is_active(proc_h)) then
+      started = true
+    end
+    raise uv.strerror(spawn_status)
+  end
+  started = true
+  if child_pipe ~= nil then
+    close_tracked((child_pipe as uv.pipe_t):as_handle_t())
+  end
+
+  local read_status = uv.read_start(
+    parent_pipe:as_stream_t(),
+    function (_handle: uv.handle_t, _suggested: integer): uv.buf_t
+      return uv.buf_t.allocate(65536)
+    end,
+    function (stream: uv.stream_t, count: integer, bytes: uv.buf_t?)
+      if count == eof_code then
+        read_done = true
+        uv.read_stop(stream)
+        close_tracked(parent_pipe:as_handle_t())
+        maybe_wake()
+      elseif count < 0 then
+        read_error = uv.strerror(count)
+        read_done = true
+        uv.read_stop(stream)
+        close_tracked(parent_pipe:as_handle_t())
+        maybe_wake()
+      elseif count > 0 and bytes ~= nil then
+        output:write(bytes:to_string(count))
+      end
+    end)
+  if read_status < 0 then
+    raise "read_start failed: " .. uv.strerror(read_status)
+  end
+
+  while not (exited and read_done) do
+    local token = async.ResumeToken("compiler_io.spawn_env")
+    waiter_task = current_task
+    waiter_token = token
+    local detach = function ()
+      if waiter_token == token then
+        waiter_task = nil
+        waiter_token = nil
+      end
+      kill_child()
+    end
+    async.suspend(token, detach)
+  end
+
+  if read_error ~= nil then
+    return capture_failure(
+      command, "could not capture command output: " .. (read_error as string),
+      true)
+  end
+  local captured = output:drain()
+  local signal?: integer = nil
+  if exit_signal > 0 then signal = exit_signal end
+  local interrupted = signal ~= nil
+  local why = "exit"
+  local normalized_status = exit_code
+  local shell_status?: integer = nil
+  if signal ~= nil then
+    why = "signal"
+    normalized_status = signal
+    if normalized_status >= 1 and normalized_status <= 64 then
+      shell_status = 128 + normalized_status
+    end
+  end
+  local succeeded = exit_code == 0 and not interrupted
+  local result: {string: value} = {
+    ["started"] = true,
+    ["ok"] = succeeded,
+    ["status"] = normalized_status,
+    ["interrupted"] = interrupted,
+    ["command"] = command,
+    ["diagnostic"] = captured,
+    ["output"] = captured,
+  }
+  if signal ~= nil then result["signal"] = signal end
+  if shell_status ~= nil then result["shell_status"] = shell_status end
+  result["why"] = why
+  return result
+  catch
+    if error is async.CancellationReason then raise end
+    if started then
+      return capture_failure(
+        command, "could not capture started command: " ..
+        failure_message(error), true)
+    end
+    return capture_failure(
+      command, "could not start captured command: " .. failure_message(error),
+      false)
+  end
+end
+
+local function run_direct_env_for_test(
+    argv: {string}, merged: boolean,
+    case_insensitive: boolean): {string: value}
+  local plan = parse_command_env(argv, case_insensitive)
+  local child_env = build_child_environment(plan, case_insensitive)
+  local command = command_label(argv, merged)
+  return spawn_and_capture_with_env(
+    plan.program, plan.arguments, child_env, command, merged)
+end
+
 local function spawn_and_capture_untimed(
-    env_arguments: {string}, command: string,
+    argv: {string}, command: string,
     merged: boolean): {string: value}
   if ffi.VSCODE_TITAN_WINDOWS ~= 0 then
-    local first = 3
-    local clear_emcc_flags = env_arguments[3] == "env" and
-      env_arguments[4] == "EMCC_CFLAGS=" and #env_arguments >= 5
-    if clear_emcc_flags then first = 5 end
-    local arguments: {string} = {}
-    for index = first + 1, #env_arguments do
-      arguments[#arguments + 1] = env_arguments[index]
+    local plan = parse_command_env(argv, true)
+    if plan.has_unsets or plan.has_custom_env then
+      local child_env = build_child_environment(plan, true)
+      return spawn_and_capture_with_env(
+        plan.program, plan.arguments, child_env, command, merged)
     end
     local output_option = system.with_parent_stderr
     if merged then output_option = system.with_merged_output end
-    local program = env_arguments[first]
-    local process: system.Process? = nil
-    if clear_emcc_flags then
-      -- The browser compiler prefixes argv with this fixed env assignment.
-      -- Keep the real compiler child under the existing cancellation owner.
-      process = system.spawn(program, arguments,
-        system.with_env("LANG", "C"), system.with_env("LC_ALL", "C"),
-        system.with_env("EMCC_CFLAGS", ""), output_option)
-    else
-      process = system.spawn(program, arguments,
-        system.with_env("LANG", "C"), system.with_env("LC_ALL", "C"),
-        output_option)
-    end
+    local process = system.spawn(plan.program, plan.arguments,
+      system.with_env("LANG", "C"), system.with_env("LC_ALL", "C"),
+      output_option)
     local result = capture_spawned_process(process, command)
     -- A directly launched program can legitimately exit with 126 or 127.
     -- There is no env wrapper whose exit status means executable lookup failed.
     result["started"] = true
     return result
+  end
+  local env_arguments: {string} = {"LANG=C", "LC_ALL=C"}
+  for index = 1, #argv do
+    env_arguments[#env_arguments + 1] = argv[index]
   end
   if merged then
     local process = system.spawn(
@@ -968,11 +1410,11 @@ local function elapsed_monotonic_ms(started: float,
   return finished - started
 end
 
-local function spawn_and_capture(env_arguments: {string}, command: string,
+local function spawn_and_capture(argv: {string}, command: string,
                                  merged: boolean): {string: value}
   local started = monotonic_ms()
   local result = spawn_and_capture_untimed(
-    env_arguments, command, merged)
+    argv, command, merged)
   local elapsed? = elapsed_monotonic_ms(started, monotonic_ms())
   if elapsed ~= nil then
     result["wall_ms"] = elapsed
@@ -989,12 +1431,7 @@ local function run_checked(argv_value: value,
   if merged == nil then return invalid_run(options_error) end
 
   local command = command_label(argv, merged)
-  local env_arguments: {string} = {"LANG=C", "LC_ALL=C"}
-  for index = 1, #argv do
-    env_arguments[#env_arguments + 1] = argv[index]
-  end
-
-  return spawn_and_capture(env_arguments, command, merged)
+  return spawn_and_capture(argv, command, merged)
 catch
   if error is async.CancellationReason then raise end
   return invalid_run("command must be a dense argument array")

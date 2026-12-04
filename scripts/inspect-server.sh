@@ -31,6 +31,21 @@ file "$server"
 
 case "$(uname -s)" in
   Linux)
+    host_arch=$(uname -m)
+    case "$host_arch" in
+      x86_64) expected_machine='Advanced Micro Devices X86-64' ;;
+      aarch64|arm64) expected_machine='AArch64' ;;
+      armv7l) expected_machine='ARM' ;;
+      *)
+        echo "unsupported Linux host architecture: $host_arch" >&2
+        exit 1
+        ;;
+    esac
+    actual_machine=$(readelf -h "$server" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')
+    if [[ "$actual_machine" != "$expected_machine" ]]; then
+      echo "server ELF architecture mismatch: expected $expected_machine, found ${actual_machine:-unknown}" >&2
+      exit 1
+    fi
     dependencies=$(ldd "$server")
     printf '%s\n' "$dependencies"
     if grep -Fq 'not found' <<<"$dependencies"; then
@@ -78,6 +93,19 @@ case "$(uname -s)" in
     fi
     ;;
   Darwin)
+    host_arch=$(uname -m)
+    case "$host_arch" in
+      arm64|x86_64) ;;
+      *)
+        echo "unsupported Darwin host architecture: $host_arch" >&2
+        exit 1
+        ;;
+    esac
+    actual_archs=$(lipo -archs "$server")
+    if [[ "$actual_archs" != "$host_arch" ]]; then
+      echo "server Mach-O architecture mismatch: expected $host_arch, found ${actual_archs:-unknown}" >&2
+      exit 1
+    fi
     dependencies=$(otool -L "$server")
     printf '%s\n' "$dependencies"
     runtime_dependencies=$dependencies
@@ -87,6 +115,10 @@ case "$(uname -s)" in
     fi
     if grep -Eiq 'lib(lua|uv|ssl|crypto|lpeg|pcre)' <<<"$runtime_dependencies"; then
       echo "server has an unexpected dynamic language/runtime dependency" >&2
+      exit 1
+    fi
+    if [[ "$bundled_openssl" == 1 ]] && grep -Eiq '^[[:space:]]+(/opt/homebrew|/usr/local)/' <<<"$runtime_dependencies"; then
+      echo "server has a non-system Homebrew dynamic dependency" >&2
       exit 1
     fi
     if ! nm -gU "$server" |

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { semanticDirectory, semanticFiles } from "./browser-semantic-pack.mjs";
-import { nativeRootInventory, requiredShareFiles, stageLuaModules, validateStagedLuaModules } from "./stage-lua-modules.mjs";
+import { browserIncludeDirectory, nativeRootInventory, requiredShareFiles, stageLuaModules, validateBrowserIncludeInventory, validateStagedLuaModules } from "./stage-lua-modules.mjs";
 import { validateSdkIncludeInventory } from "./sdk-include-inventory.mjs";
 
 test("Windows SDK headers permit only the complete regular libbacktrace pair", () => {
@@ -181,4 +181,53 @@ test("staging requires and copies the portable compiler path helper", async (con
     }
     await assert.rejects(stageLuaModules({ sdk, destination }), /not a regular file/);
   });
+});
+
+test("staging copies lib/browser/include headers when present and rejects non-header entries", async (context) => {
+  const root = await mkdtemp(path.join(tmpdir(), "titan-staging-browser-headers-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const sdk = path.join(root, "sdk");
+  const put = async (relative, data = "fixture\n") => {
+    const filename = path.join(sdk, relative);
+    await mkdir(path.dirname(filename), { recursive: true });
+    await writeFile(filename, data);
+  };
+  for (const file of requiredShareFiles) await put(`share/lua/5.5/${file}`);
+  await put("share/lua/5.5/titan-compiler/version.lua", 'LUA_VERSION="5.5"\nTITAN_ABI_VERSION="2"\nTITAN_VERSION="0.6.3"\n');
+  await put("share/lua/5.5/titan-compiler/driver.lua", "driver.LANGUAGE_SERVER_API_VERSION = 1\n");
+  await put("share/lua/5.5/argparse.lua");
+  for (const member of nativeRootInventory()) await put(`lib/lua/5.5/${member.split(":")[0]}`);
+  for (const file of ["lauxlib.h", "llhttp.h", "luaconf.h", "lua.h", "lua.hpp", "lualib.h", "minicoro.h",
+    "sqlite3.h", "titan.h", "transfer.h", "uv.h"]) await put(`include/${file}`);
+  for (const directory of ["include/titan", "include/uv", "src/lua-5.5.1"])
+    await mkdir(path.join(sdk, directory), { recursive: true });
+  for (const name of semanticFiles) await put(`${semanticDirectory}/${name}`, `${name}\n`);
+  const browserHeaders = ["lauxlib.h", "lobject.h", "lua.h", "luaconf.h", "lualib.h", "lstate.h"];
+  for (const header of browserHeaders) await put(`${browserIncludeDirectory}/${header}`, `/* browser ${header} */\n`);
+  // Unstaged siblings under lib/browser/ must stay out of dist/titan.
+  await put("lib/browser/liblua.a", "archive\n");
+  await put("lib/browser/liblua-config.txt", "record\n");
+
+  const destination = path.join(root, "staged");
+  await stageLuaModules({ sdk, destination });
+  await validateStagedLuaModules(sdk, destination);
+  assert.equal(
+    await readFile(path.join(destination, browserIncludeDirectory, "luaconf.h"), "utf8"),
+    "/* browser luaconf.h */\n"
+  );
+  await assert.rejects(readFile(path.join(destination, "lib/browser/liblua.a")), { code: "ENOENT" });
+  await assert.rejects(readFile(path.join(destination, "lib/browser/liblua-config.txt")), { code: "ENOENT" });
+
+  // Unexpected staged directory under lib/browser/ fails validation.
+  await mkdir(path.join(destination, "lib/browser/extra"), { recursive: true });
+  await assert.rejects(validateStagedLuaModules(sdk, destination), /unexpected staged browser Lua header directory/);
+  await rm(path.join(destination, "lib/browser/extra"), { recursive: true });
+
+  // Direct inventory validation rejects non-headers, subdirectories, symlinks, and missing required headers.
+  assert.throws(() => validateBrowserIncludeInventory([...browserHeaders.map((h) => `${h}:file`), "liblua.a:file"]),
+    /browser Lua header tree inventory changed: unexpected entries/);
+  assert.throws(() => validateBrowserIncludeInventory([...browserHeaders.map((h) => `${h}:file`), "sub:directory"]),
+    /browser Lua header tree inventory changed: unexpected entries/);
+  assert.throws(() => validateBrowserIncludeInventory(["lua.h:file", "luaconf.h:file"]),
+    /browser Lua header tree inventory changed: missing required headers/);
 });

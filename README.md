@@ -17,12 +17,20 @@ modules from an installed Titan SDK.
 
 ## Using the VS Code extension
 
-Install a platform VSIX (or build one locally with `make package install-vsix`)
-and open any trusted workspace folder containing `.titan` files:
+Download the prebuilt platform VSIX (and `SHA256SUMS`) for your system from the
+[latest GitHub Release](https://github.com/mascarenhas/vscode-titan/releases/latest)
+(version `0.1.0` ships `titan-linux-x64.vsix`, `titan-linux-arm64.vsix`,
+`titan-darwin-arm64.vsix`, `titan-darwin-x64.vsix`, `titan-win32-x64.vsix`, and
+`SHA256SUMS`), verify its checksum, install it, and open any trusted workspace
+folder containing `.titan` files:
 
 ```sh
-code --install-extension .build/vsix/titan-linux-x64.vsix --force
+sha256sum -c --ignore-missing SHA256SUMS
+code --install-extension titan-linux-x64.vsix --force
 ```
+
+To package and install locally from a checkout instead, run
+`make package install-vsix`.
 
 Out of the box, the extension provides:
 
@@ -84,10 +92,14 @@ layout.
 
 Building from source requires:
 
-- an installed Titan SDK (`titanc` on `PATH`, or `TITAN_PREFIX` pointing to its
-  prefix), including its
-  [paired browser semantic pack](docs/native-build.md#paired-browser-semantic-pack)
-  for full builds and VSIX packaging (`make server` needs only a native SDK);
+- an installed Titan `0.6.x` SDK (`titanc` on `PATH`, or `TITAN_PREFIX`
+  pointing to its prefix), installed via `luarocks install titan` and, for full
+  builds and VSIX packaging, `luarocks install titan-browser` (or the
+  [browser semantic SDK](docs/native-build.md#paired-browser-semantic-pack);
+  `make server` needs only the native SDK);
+- `wasi-sdk` 34, Binaryen `version_133`, and Node.js 26+ when installing
+  `titan-browser` from LuaRocks (and `wasi-sdk` 34 for live browser foreign-C
+  checks);
 - a C toolchain with Titan's native prerequisites;
 - GNU Make 4.2 or newer (on macOS, install Homebrew `make` and place its
   `libexec/gnubin` directory first on `PATH`; see
@@ -109,9 +121,13 @@ packaging, linkage checks, and plugin validation—with `make verify` (or
 `make help` to list every target.
 
 Pull requests and pushes to `main` run native, Extension Host, and packaging
-checks on GitHub-hosted Linux x64, Apple Silicon macOS, and Windows x64.
-See [Continuous integration](docs/native-build.md#continuous-integration) for
-each platform's verification commands.
+checks on GitHub-hosted Linux x64, Apple Silicon macOS, and Windows x64,
+provisioning `titan` and `titan-browser` from LuaRocks. Version tags (`v*`)
+build and publish `production` VSIXs for all five platforms (`linux-x64`,
+`linux-arm64`, `darwin-arm64`, `darwin-x64`, and `win32-x64`) plus `SHA256SUMS`
+via [`.github/workflows/release.yml`](.github/workflows/release.yml). See
+[Continuous integration](docs/native-build.md#continuous-integration) for each
+platform's verification commands.
 
 To launch the extension in a VS Code Extension Development Host:
 
