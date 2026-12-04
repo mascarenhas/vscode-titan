@@ -1605,10 +1605,11 @@ async function testSelfContainedCompilerModules({ sdkHeaders = false } = {}) {
       params: {}
     }));
     phase = "initial indexing";
-    // This fixture combines the complete native SDK header surface. Cold
-    // Windows preprocessing and conversion exceed the ordinary project limit.
+    // This fixture combines the complete native SDK header surface without a
+    // warm probe cache; cold preprocessing and conversion exceed the ordinary
+    // 30s limit on Windows and slower Intel macOS runners.
     await waitForIndexing(responses, "ready", 1, undefined, {
-      timeoutMilliseconds: sdkHeaders && process.platform === "win32" ? 120_000 : 30_000
+      timeoutMilliseconds: sdkHeaders ? 120_000 : 30_000
     });
 
     phase = "definition";
