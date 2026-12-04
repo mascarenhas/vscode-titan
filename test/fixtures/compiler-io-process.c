@@ -111,7 +111,7 @@ int main(int argc, char **argv) {
   }
   if (is_command(argv[1], "env-check") && argc == 3) {
 #ifdef _WIN32
-    wchar_t value[256];
+    wchar_t value[2];
     DWORD length;
     SetLastError(0);
     length = GetEnvironmentVariableW(
@@ -126,7 +126,7 @@ int main(int argc, char **argv) {
         return 2;
       return 0;
     }
-    if (printf("SET:%ls", value) < 0 || fflush(stdout) != 0)
+    if (fputs("SET", stdout) == EOF || fflush(stdout) != 0)
       return 2;
     return 0;
 #else
@@ -141,7 +141,7 @@ int main(int argc, char **argv) {
         return 2;
       return 0;
     }
-    if (printf("SET:%s", value) < 0 || fflush(stdout) != 0)
+    if (fputs("SET", stdout) == EOF || fflush(stdout) != 0)
       return 2;
     return 0;
 #endif
