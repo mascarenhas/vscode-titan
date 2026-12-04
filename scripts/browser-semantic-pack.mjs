@@ -120,11 +120,12 @@ export async function verifyBrowserNotices(sdk, readNotice) {
   }
 }
 
-export async function verifyInstalledBrowserPack(compiler, assets = compiler, { release, profile } = {}) {
+export async function verifyInstalledBrowserPack(compiler, assets = compiler, { release, profile, headerRoot } = {}) {
   const lua = path.join(compiler, "bin", process.platform === "win32" ? "lua.exe" : "lua");
   const script = fileURLToPath(new URL("./verify-browser-semantics.lua", import.meta.url));
   const args = [script, compiler, assets];
-  if (release !== undefined) args.push(release);
+  if (release !== undefined || headerRoot !== undefined) args.push(release ?? "");
+  if (headerRoot !== undefined) args.push(headerRoot);
   const probe = spawnSync(lua, args, {
     env: { ...compilerDiscoveryEnvironment(), TITAN_ROOT: compiler },
     encoding: "utf8", shell: false, windowsHide: true
@@ -182,7 +183,7 @@ export async function installBrowserCompanion(sdk, archive, expected) {
       await writeFile(path.join(scratch, name), members.get(`${semanticDirectory}/${name}`),
         { flag: "wx", mode: 0o644 });
     }
-    await verifyInstalledBrowserPack(sdk, staging, provenance);
+    await verifyInstalledBrowserPack(sdk, staging, { ...provenance, headerRoot: sdk });
     await rename(scratch, destination);
   } finally {
     await rm(staging, { recursive: true, force: true });

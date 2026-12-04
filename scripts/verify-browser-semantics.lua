@@ -1,5 +1,6 @@
 -- Validate the complete published semantic SDK, without invoking a toolchain.
-local compiler, sdk, release = ...
+local compiler, sdk, release, header_root = ...
+if release == "" then release = nil end
 local share = compiler .. "/share/lua/5.5/"
 local suffix = package.config:sub(1, 1) == "\\" and "dll" or "so"
 package.path = share .. "?.lua;" .. share .. "?/init.lua"
@@ -44,8 +45,9 @@ assert(strategy:read_file(accepted.directory .. "/absent-modules", 64 * 1024) ==
     "absent-modules: not the canonical browser absent-module inventory")
 local descriptor = assert(target.decode_analysis(options,
     assert(strategy:read_file(accepted.directory .. "/analysis-target", 64 * 1024))))
-local browser_headers = driver.installed_paths(sdk, "browser").lua_source
-local native_headers = driver.installed_paths(sdk).lua_source
+local headers_base = (header_root and header_root ~= "") and header_root or sdk
+local browser_headers = driver.installed_paths(headers_base, "browser").lua_source
+local native_headers = driver.installed_paths(headers_base).lua_source
 local selected_headers
 if strategy:lstat(browser_headers) then
     selected_headers = browser_headers

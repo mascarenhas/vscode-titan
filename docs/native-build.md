@@ -153,13 +153,19 @@ TITAN_RELEASE="$TAG" node scripts/browser-semantic-pack.mjs --install "$TITAN_PR
 series. Pass `validation` for a deliberately built validation companion.
 The offline installer verifies the archive digest, exact regular members,
 manifest pairing (`wasi_sdk_version: "34"`), SDK compiler and descriptor
-release, rock notices, and complete 24-module Wasm interface inventory (with the
-3 native-only absent modules `titan.net`, `titan.ssl`, and `titan.uv`). It
-atomically moves only the three semantic files into place, refusing partial or
-conflicting installations. Ordinary package checks validate the installed files
-through the selected compiler and do not require a separate `TITAN_RELEASE`.
-`make package` never downloads or repairs inputs.
-
+release, rock notices, destination Lua headers against `analysis-target`, and
+complete 24-module Wasm interface inventory (with the 3 native-only absent
+modules `titan.net`, `titan.ssl`, and `titan.uv`) before atomically moving only
+the three semantic files into place, refusing partial or conflicting
+installations. If the native SDK was bootstrapped from an older `lua-5.5.1` tag
+such as `v5.5.1-1` whose `luaconf.h` predates the browser target's Lua headers,
+copy the matching `lua-5.5.1/src/*.h` headers from the release's verified
+`titan-<release>-1.src.rock` into `$TITAN_PREFIX/lib/browser/include/` (no
+`wasi-sdk` required) before running `--install`; staging copies
+`lib/browser/include/*.h` into `dist/titan/lib/browser/include/` when present.
+Ordinary package checks validate the installed files through the selected
+compiler and do not require a separate `TITAN_RELEASE`. `make package` never
+downloads or repairs inputs.
 The checked-in smaller browser fixture serves only source-tree protocol tests. To exercise live foreign C work against an extracted package, set `WASI_SDK_PATH` to `wasi-sdk` 34 and set `TITAN_LS_TEST_BROWSER_LIVE=1` before running `inspect-vsix`.
 ## Build regressions
 

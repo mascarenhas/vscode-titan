@@ -151,20 +151,98 @@ test("the full provider is valid in a prefix containing only the semantic files"
   await verifyInstalledBrowserPack(sdk, target);
 });
 
-test("browser pack verification prefers lib/browser/include over mismatched src/lua-5.5.1 and rejects stale headers",
+test("browser pack verification supports matching native fallback, rejects stale headers, and prefers lib/browser/include",
   { skip: noFullSdk }, async (context) => {
+    const matchingHeaders = existsSync(path.join(sdk, "lib/browser/include"))
+      ? path.join(sdk, "lib/browser/include")
+      : path.join(sdk, "src/lua-5.5.1");
     const { target } = await copyPack(context, sdk);
     const nativeHeaders = path.join(target, "src/lua-5.5.1");
-    await cp(path.join(sdk, "src/lua-5.5.1"), nativeHeaders, { recursive: true, dereference: true });
+    await cp(matchingHeaders, nativeHeaders, { recursive: true, dereference: true });
+    // Matching src/lua-5.5.1 succeeds without lib/browser/include (offline companion layout).
+    await verifyInstalledBrowserPack(sdk, target);
     // Simulate native Lua v5.5.1-1 whose luaconf.h differs from titan-browser's analysis-target.
     await writeFile(path.join(nativeHeaders, "luaconf.h"), "/* stale v5.5.1-1 luaconf.h */\n");
     await assert.rejects(verifyInstalledBrowserPack(sdk, target),
       /matching SDK Lua headers are required \(digest disagrees with analysis-target\)/);
-    // Staging lib/browser/include from the browser SDK satisfies analysis-target even with older native Lua.
-    const browserHeaders = path.join(sdk, "lib/browser/include");
-    await cp(browserHeaders, path.join(target, "lib/browser/include"), { recursive: true, dereference: true });
+    // Staging lib/browser/include from matching browser Lua headers satisfies analysis-target.
+    await cp(matchingHeaders, path.join(target, "lib/browser/include"), { recursive: true, dereference: true });
     await verifyInstalledBrowserPack(sdk, target);
+    // headerRoot verifies destination headers against a separate staged semantic directory.
+    const { target: stagedOnly } = await copyPack(context, sdk);
+    await verifyInstalledBrowserPack(sdk, stagedOnly, { headerRoot: target });
+    await rm(path.join(target, "lib/browser"), { recursive: true, force: true });
+    await assert.rejects(verifyInstalledBrowserPack(sdk, stagedOnly, { headerRoot: target }),
+      /matching SDK Lua headers are required \(digest disagrees with analysis-target\)/);
   });
+
+test("first companion install checks destination headers before publishing",
+  { skip: noFullSdk }, async (context) => {
+    const matchingHeaders = existsSync(path.join(sdk, "lib/browser/include"))
+      ? path.join(sdk, "lib/browser/include")
+      : path.join(sdk, "src/lua-5.5.1");
+    const prefix = await mkdtemp(path.join(tmpdir(), "vscode-titan-companion-headers-"));
+    context.after(() => rm(prefix, { recursive: true, force: true }));
+    for (const tree of ["bin", "lib/lua/5.5", "share/lua/5.5", "share/titan"]) {
+      await cp(path.join(sdk, tree), path.join(prefix, tree), { recursive: true, dereference: true });
+    }
+    await cp(matchingHeaders, path.join(prefix, "src/lua-5.5.1"), { recursive: true, dereference: true });
+    await writeFile(path.join(prefix, "src/lua-5.5.1/luaconf.h"), "/* stale v5.5.1-1 luaconf.h */\n");
+    const lua = path.join(sdk, "bin", process.platform === "win32" ? "lua.exe" : "lua");
+    const meta = spawnSync(lua, ["-E", "-e", `
+package.path = ${JSON.stringify(path.join(sdk, "share/lua/5.5/?.lua"))}
+local v = require("titan-compiler.version")
+local codec = require("titan-compiler.graphcodec")
+local f = assert(io.open(${JSON.stringify(path.join(sdk, semanticDirectory, "analysis-target"))}, "rb"))
+local d = assert(codec.decode(assert(f:read("a"))))
+f:close()
+print(v.TITAN_VERSION .. "\t" .. d.build_profile)
+`], { encoding: "utf8", shell: false, windowsHide: true });
+    assert.equal(meta.status, 0, meta.stderr);
+    const [release, profile] = meta.stdout.trim().split("\t");
+    const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+    const entries = new Map();
+    const files = [];
+    for (const rel of [
+      ...semanticFiles.map((name) => `${semanticDirectory}/${name}`),
+      ...semanticNotices.map((name) => `share/titan/${name}`)
+    ]) {
+      const data = await readFile(path.join(sdk, rel));
+      entries.set(rel, data);
+      files.push({ path: rel, sha256: hash(data), size: data.length });
+    }
+    const rockSha256 = "a".repeat(64);
+    const commit = "b".repeat(40);
+    const tag = `v${release}`;
+    const manifest = {
+      abi: "2",
+      build_profile: profile,
+      files,
+      language_server_api: 1,
+      library_version: "0.6",
+      release,
+      sdk_digests: files.slice(0, semanticFiles.length).map(({ path: p, sha256 }) => ({ path: p, sha256 })),
+      source_rock: { name: `titan-${release}-1.src.rock`, sha256: rockSha256 },
+      tag,
+      titan_commit: commit,
+      wasi_sdk_version: "34"
+    };
+    entries.set("manifest.json", Buffer.from(`${JSON.stringify(manifest)}\n`));
+    const packBytes = buildCanonicalPack(entries);
+    const packPath = path.join(prefix, `titan-${release}-1-browser-semantics.tar.gz`);
+    await writeFile(packPath, packBytes);
+    const opts = { tag, packSha256: hash(packBytes), rockSha256, commit, profile };
+    // First install must reject mismatched destination headers before publishing lib/titan-browser/0.6.
+    await assert.rejects(installBrowserCompanion(prefix, packPath, opts),
+      /matching SDK Lua headers are required \(digest disagrees with analysis-target\)/);
+    assert.equal(existsSync(path.join(prefix, semanticDirectory)), false,
+      "failed first companion install left a published browser pack behind");
+    // Providing matching headers in lib/browser/include allows both first install and reinstall.
+    await cp(matchingHeaders, path.join(prefix, "lib/browser/include"), { recursive: true, dereference: true });
+    await installBrowserCompanion(prefix, packPath, opts);
+    await installBrowserCompanion(prefix, packPath, opts);
+  });
+
 test("a missing, changed or native archive is not a semantic pack", { skip: noFullSdk }, async (context) => {
   const { target, directory } = await copyPack(context, sdk);
   const archive = path.join(directory, "titan.a");
