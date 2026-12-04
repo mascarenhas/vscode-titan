@@ -1762,22 +1762,89 @@ async function delayedBrowserCompiler(base) {
       const program = path.join(localBin, launcher);
       if (process.platform === "win32") {
         const wrapperSource = path.join(localBin, "clang-wrapper.c");
+        const cWideArray = (value) =>
+          `{ ${[...Array.from({ length: value.length }, (_, i) => value.charCodeAt(i)), 0].join(", ")} }`;
         await writeFile(wrapperSource, [
-          "#include <process.h>",
+          "#define WIN32_LEAN_AND_MEAN",
+          "#include <windows.h>",
           "#include <stdio.h>",
           "#include <stdlib.h>",
-          "int main(int argc, char **argv) {",
-          `  FILE *log = fopen(${JSON.stringify(trace)}, "ab");`,
-          '  if (!log) return 99;',
+          "#include <wchar.h>",
+          "static int append_char(wchar_t **buf, size_t *len, size_t *cap, wchar_t ch) {",
+          "  if (*len + 1 >= *cap) {",
+          "    size_t next = *cap ? (*cap * 2) : 256;",
+          "    wchar_t *grown = (wchar_t *)realloc(*buf, next * sizeof(wchar_t));",
+          "    if (!grown) return 0;",
+          "    *buf = grown; *cap = next;",
+          "  }",
+          "  (*buf)[(*len)++] = ch;",
+          "  (*buf)[*len] = L'\\0';",
+          "  return 1;",
+          "}",
+          "static int append_quoted(wchar_t **buf, size_t *len, size_t *cap, const wchar_t *arg) {",
+          "  int needs_quote = (*arg == L'\\0');",
+          "  for (const wchar_t *p = arg; *p && !needs_quote; ++p) {",
+          "    if (*p == L' ' || *p == L'\\t' || *p == L'\"') needs_quote = 1;",
+          "  }",
+          "  if (!needs_quote) {",
+          "    for (const wchar_t *p = arg; *p; ++p) {",
+          "      if (!append_char(buf, len, cap, *p)) return 0;",
+          "    }",
+          "    return 1;",
+          "  }",
+          "  if (!append_char(buf, len, cap, L'\"')) return 0;",
+          "  for (const wchar_t *p = arg; *p; ) {",
+          "    size_t bs = 0;",
+          "    while (*p == L'\\\\') { ++bs; ++p; }",
+          "    if (*p == L'\\0') {",
+          "      for (size_t i = 0; i < bs * 2; ++i) if (!append_char(buf, len, cap, L'\\\\')) return 0;",
+          "    } else if (*p == L'\"') {",
+          "      for (size_t i = 0; i < bs * 2 + 1; ++i) if (!append_char(buf, len, cap, L'\\\\')) return 0;",
+          "      if (!append_char(buf, len, cap, L'\"')) return 0;",
+          "      ++p;",
+          "    } else {",
+          "      for (size_t i = 0; i < bs; ++i) if (!append_char(buf, len, cap, L'\\\\')) return 0;",
+          "      if (!append_char(buf, len, cap, *p)) return 0;",
+          "      ++p;",
+          "    }",
+          "  }",
+          "  return append_char(buf, len, cap, L'\"');",
+          "}",
+          "int wmain(int argc, wchar_t **argv) {",
+          `  static const wchar_t trace_path[] = ${cWideArray(trace)};`,
+          `  static const wchar_t target[] = ${cWideArray(realClang)};`,
+          '  FILE *log = _wfopen(trace_path, L"ab");',
+          "  if (!log) return 99;",
           '  fputs("clang\\n", log);',
           "  fclose(log);",
-          `  argv[0] = ${JSON.stringify(realClang)};`,
-          "  return (int)_spawnv(_P_WAIT, argv[0], (const char *const *)argv);",
+          "  wchar_t *cmdline = NULL;",
+          "  size_t len = 0, cap = 0;",
+          "  if (!append_quoted(&cmdline, &len, &cap, target)) return 98;",
+          "  for (int i = 1; i < argc; ++i) {",
+          "    if (!append_char(&cmdline, &len, &cap, L' ') ||",
+          "        !append_quoted(&cmdline, &len, &cap, argv[i])) return 98;",
+          "  }",
+          "  STARTUPINFOW si;",
+          "  PROCESS_INFORMATION pi;",
+          "  ZeroMemory(&si, sizeof(si));",
+          "  ZeroMemory(&pi, sizeof(pi));",
+          "  si.cb = sizeof(si);",
+          "  if (!CreateProcessW(target, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {",
+          "    free(cmdline);",
+          "    return 97;",
+          "  }",
+          "  free(cmdline);",
+          "  WaitForSingleObject(pi.hProcess, INFINITE);",
+          "  DWORD code = 96;",
+          "  GetExitCodeProcess(pi.hProcess, &code);",
+          "  CloseHandle(pi.hThread);",
+          "  CloseHandle(pi.hProcess);",
+          "  return (int)code;",
           "}",
           ""
         ].join("\n"));
-        const cc = (process.env.CC || "clang.exe").replace(/^"|"$/g, "");
-        const compiled = spawnSync(cc, ["-O2", wrapperSource, "-o", program], { encoding: "utf8", windowsHide: true });
+        const cc = (process.env.TITAN_TEST_HOST_CC || process.env.CC || "clang.exe").replace(/^"|"$/g, "");
+        const compiled = spawnSync(cc, ["-O2", "-municode", wrapperSource, "-o", program], { encoding: "utf8", windowsHide: true });
         assert.ifError(compiled.error);
         assert.equal(compiled.status, 0, compiled.stderr);
       } else {
@@ -1889,7 +1956,19 @@ async function testPackagedBrowser() {
   if (process.env.TITAN_LS_TEST_BROWSER_LIVE === "1") {
     assert.ok(process.env.WASI_SDK_PATH, "a live browser receipt requires the pinned wasi-sdk 34");
     await writeFile(foreign, foreignSource);
-    const live = tripwire.environment;
+    const live = { ...tripwire.environment, CCC_OVERRIDE_OPTIONS: "#ambient-override-must-be-unset" };
+    if (process.platform === "win32") {
+      const inheritedPath = Object.entries(process.env).find(([key]) => key.toUpperCase() === "PATH")?.[1] ?? "";
+      const withoutEnv = [];
+      for (const entry of inheritedPath.split(";")) {
+        const trimmed = entry.replace(/^"(.*)"$/, "$1");
+        if (!trimmed) continue;
+        const hasEnv = await Promise.all(["env.exe", "env.com", "env.bat", "env.cmd"]
+          .map((name) => exists(path.join(trimmed, name))));
+        if (!hasEnv.some(Boolean)) withoutEnv.push(entry);
+      }
+      live.PATH = withoutEnv.join(";");
+    }
     const assertLive = async () => exercise(live, async (session) => {
       assert.deepEqual((await pullDiagnostics(session, uri(foreign))).items, []);
       await pollHover(session, foreign, foreignSource, "narrow", /test_browser_long/,

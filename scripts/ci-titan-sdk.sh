@@ -548,10 +548,26 @@ verify_sdk() {
   TITAN_ROOT="$TITAN_PREFIX" node --test scripts/browser-semantic-pack.test.mjs
 }
 
+resolve_cmd() {
+  local resolved titan_version titan_rock_version titan_browser_rock_version out_path
+  resolved=$(resolve_luarocks_versions | tr -d '\r')
+  IFS=$'\t' read -r titan_version titan_rock_version titan_browser_rock_version <<< "$resolved"
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    out_path=$(to_shell_path "$GITHUB_OUTPUT")
+    printf '%s\n' \
+      "titan_version=$titan_version" \
+      "titan_rock_version=$titan_rock_version" \
+      "titan_browser_rock_version=$titan_browser_rock_version" >> "$out_path"
+  fi
+  printf 'Resolved LuaRocks pair: titan %s, titan-browser %s\n' \
+    "$titan_rock_version" "$titan_browser_rock_version"
+}
+
 case ${1:-} in
+  resolve) resolve_cmd ;;
   identify) identify ;;
   tools) provision_browser_tools ;;
   install) install_compiler ;;
   inspect) verify_sdk ;;
-  *) echo 'usage: bash scripts/ci-titan-sdk.sh {identify|tools|install|inspect}' >&2; exit 2 ;;
+  *) echo 'usage: bash scripts/ci-titan-sdk.sh {resolve|identify|tools|install|inspect}' >&2; exit 2 ;;
 esac

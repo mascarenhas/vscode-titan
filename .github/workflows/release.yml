@@ -15,12 +15,14 @@ concurrency:
 
 jobs:
   validate-version:
-    name: Validate release version
+    name: Validate release version and resolve SDK pair
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       version: ${{ steps.check.outputs.version }}
       tag: ${{ steps.check.outputs.tag }}
+      titan_rock_version: ${{ steps.sdk-pair.outputs.titan_rock_version }}
+      titan_browser_rock_version: ${{ steps.sdk-pair.outputs.titan_browser_rock_version }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -39,15 +41,18 @@ jobs:
             exit 1
           fi
           tag="v$version"
-          if [[ "${{ github.event_name }}" == "push" ]]; then
-            if [[ "${{ github.ref_name }}" != "$tag" ]]; then
-              echo "Git tag '${{ github.ref_name }}' does not match package.json version '$tag'" >&2
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            if [[ "$GITHUB_REF_NAME" != "$tag" ]]; then
+              printf 'Git tag %q does not match package.json version %q\n' "$GITHUB_REF_NAME" "$tag" >&2
               exit 1
             fi
           fi
           printf 'version=%s\ntag=%s\n' "$version" "$tag" >> "$GITHUB_OUTPUT"
           echo "Validated release version $version (tag $tag)"
 
+      - name: Resolve single LuaRocks titan + titan-browser pair for all targets
+        id: sdk-pair
+        run: bash scripts/ci-titan-sdk.sh resolve
   build-unix:
     name: Build production VSIX (${{ matrix.target }})
     needs: validate-version
@@ -94,6 +99,8 @@ jobs:
       TITAN_JOBS: ${{ matrix.titan_jobs }}
       BUILD_PROFILE: production
       TITAN_BUILD_PROFILE: production
+      TITAN_ROCK_VERSION: ${{ needs.validate-version.outputs.titan_rock_version }}
+      TITAN_BROWSER_ROCK_VERSION: ${{ needs.validate-version.outputs.titan_browser_rock_version }}
       LUA_RELEASE: v5.5.1-1
       LUAROCKS_VERSION: "3.13.0"
 
@@ -186,17 +193,20 @@ jobs:
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
       - name: Build the production server and VSIX
+        env:
+          VSIX_TARGET: ${{ matrix.target }}
         run: |
           make -j"$TITAN_JOBS" server
-          make -j1 package VSIX_TARGET="${{ matrix.target }}"
+          make -j1 package VSIX_TARGET="$VSIX_TARGET"
 
       - name: Inspect packaged VSIX and standalone server
         env:
           TITAN_LS_TEST_BROWSER_LIVE: "1"
+          VSIX_TARGET: ${{ matrix.target }}
         run: |
           make -j1 inspect-vsix inspect-server plugin-validate install-server-test \
-            VSIX_TARGET="${{ matrix.target }}"
-          test -s ".build/vsix/titan-${{ matrix.target }}.vsix"
+            VSIX_TARGET="$VSIX_TARGET"
+          test -s ".build/vsix/titan-$VSIX_TARGET.vsix"
 
       - name: Upload ${{ matrix.target }} VSIX artifact
         uses: actions/upload-artifact@v7
@@ -222,6 +232,8 @@ jobs:
       TITAN_JOBS: "4"
       BUILD_PROFILE: production
       TITAN_BUILD_PROFILE: production
+      TITAN_ROCK_VERSION: ${{ needs.validate-version.outputs.titan_rock_version }}
+      TITAN_BROWSER_ROCK_VERSION: ${{ needs.validate-version.outputs.titan_browser_rock_version }}
       LUA_RELEASE: v5.5.1-1
       LUAROCKS_VERSION: "3.13.0"
       LC_ALL: C.UTF-8
@@ -338,6 +350,8 @@ jobs:
         run: npm ci
 
       - name: Build and inspect the production Windows VSIX
+        env:
+          TITAN_LS_TEST_BROWSER_LIVE: "1"
         run: |
           $tools = @('--clang', "$env:CLANG64_BIN/clang.exe", '--ar', "$env:CLANG64_BIN/llvm-ar.exe",
             '--ranlib', "$env:CLANG64_BIN/llvm-ranlib.exe", '--build-profile', 'production')
@@ -409,9 +423,11 @@ jobs:
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate-version.outputs.tag }}
+          RELEASE_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          tag="${{ needs.validate-version.outputs.tag }}"
+          tag="$RELEASE_TAG"
           files=(
             release-assets/titan-darwin-arm64.vsix
             release-assets/titan-darwin-x64.vsix
@@ -420,11 +436,11 @@ jobs:
             release-assets/titan-win32-x64.vsix
             release-assets/SHA256SUMS
           )
-          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$tag" "${files[@]}" --clobber --repo "${{ github.repository }}"
+          if gh release view "$tag" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber --repo "$RELEASE_REPO"
           else
             gh release create "$tag" "${files[@]}" \
-              --repo "${{ github.repository }}" \
+              --repo "$RELEASE_REPO" \
               --title "Titan for VS Code $tag" \
               --generate-notes
           fi

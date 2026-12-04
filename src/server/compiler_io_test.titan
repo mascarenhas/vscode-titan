@@ -7,6 +7,7 @@ local system = import "os"
 local strings = import "string"
 local paths = import "path"
 local test = import "test"
+local timer = import "timer"
 local compiler_io = import "server.compiler_io.titan"
 local logging = import "server.logging"
 local test_runtime = import "server.test_runtime"
@@ -966,4 +967,144 @@ function test_compiler_io_keeps_opaque_provider_identity_complete(_context: test
   if ffi.VSCODE_TITAN_WINDOWS == 0 then
     test.assert(not compiler_io.lstat_identity_is_current(native), "Unix accepted a forged Windows identity")
   end
+end
+
+function test_compiler_io_parses_browser_env_wrapper(_context: test.Context)
+  local argv: {string} = {
+    "env", "-u", "CCC_OVERRIDE_OPTIONS", "-u", "CPATH",
+    "--unset=C_INCLUDE_PATH", "-uLIBRARY_PATH", "FOO=bar",
+    "--", "C:/wasi-sdk/bin/clang.exe", "--target=wasm32-wasi",
+    "--sysroot=C:/delayed wasi-sdk/share/wasi-sysroot",
+  }
+  local plan = compiler_io.parse_command_env(argv, true)
+  test.assert(plan.program == "C:/wasi-sdk/bin/clang.exe", "wrong parsed program")
+  test.assert(#plan.arguments == 2 and
+    plan.arguments[1] == "--target=wasm32-wasi" and
+    plan.arguments[2] == "--sysroot=C:/delayed wasi-sdk/share/wasi-sysroot",
+    "wrong parsed arguments")
+  test.assert(plan.has_unsets and plan.has_custom_env, "missing env flags")
+  test.assert(plan.unset_env["CCC_OVERRIDE_OPTIONS"] == true and
+    plan.unset_env["CPATH"] == true and
+    plan.unset_env["C_INCLUDE_PATH"] == true and
+    plan.unset_env["LIBRARY_PATH"] == true, "missing unset entries")
+  test.assert(plan.set_env["LANG"] == "C" and plan.set_env["LC_ALL"] == "C" and
+    plan.set_env["FOO"] == "bar", "wrong set entries")
+
+  -- Case-insensitive Windows matching clears an earlier override and vice versa.
+  local override_plan = compiler_io.parse_command_env(
+    {"env", "cpath=x", "-u", "CPATH", "-u", "lang", "clang.exe"}, true)
+  test.assert(override_plan.unset_env["CPATH"] == true and
+    override_plan.set_env["cpath"] == nil and
+    override_plan.set_env["LANG"] == nil and
+    override_plan.unset_env["LANG"] == true,
+    "Windows case-insensitive env interaction failed")
+
+  -- Unrecognized flags or bare env stay intact without guessing.
+  local unknown = compiler_io.parse_command_env({"env", "-i", "clang"}, true)
+  test.assert(unknown.program == "env" and not unknown.has_unsets and
+    not unknown.has_custom_env, "unrecognized env flag was rewritten")
+end
+
+local function direct_env_removal_contract()
+  local fixture = native_process_fixture()
+  local var_name = "CCC_OVERRIDE_OPTIONS"
+  local previous? = system.getenv(var_name)
+  defer do
+    if previous ~= nil then system.setenv(var_name, previous)
+    else system.unsetenv(var_name) end
+  end
+  system.setenv(var_name, "parent-sentinel")
+
+  local case_insensitive = ffi.VSCODE_TITAN_WINDOWS ~= 0
+  -- Direct uv.spawn path removes the variable completely (not empty) for child only.
+  local unset_result = compiler_io.run_direct_env_for_test(
+    {"env", "-u", var_name, "-u", "CPATH", fixture, "env-check", var_name},
+    true, case_insensitive)
+  test.assert(bool_field(unset_result, "started") and bool_field(unset_result, "ok"),
+    "direct env removal failed: " .. dump_fields(unset_result))
+  test.assert(string_field(unset_result, "output") == "MISSING",
+    "child saw removed variable: " .. string_field(unset_result, "output"))
+  test.assert(system.getenv(var_name) == "parent-sentinel",
+    "parent environment was mutated")
+
+  -- Also verify strategy:run honors env -u end-to-end on both Unix and Windows.
+  local strategy = compiler_io.create()
+  local run_result = strategy:run(
+    {[1] = "env", [2] = "-u", [3] = var_name, [4] = fixture, [5] = "env-check", [6] = var_name},
+    nil)
+  test.assert(bool_field(run_result, "started") and bool_field(run_result, "ok"),
+    "strategy:run env -u failed: " .. dump_fields(run_result))
+  test.assert(string_field(run_result, "output") == "MISSING",
+    "strategy:run child saw removed variable: " .. string_field(run_result, "output"))
+  test.assert(system.getenv(var_name) == "parent-sentinel",
+    "strategy:run mutated parent environment")
+
+  -- Direct path preserves C locale and merged stderr capture.
+  local locale_result = compiler_io.run_direct_env_for_test(
+    {"env", "-u", var_name, fixture, "locale"}, true, case_insensitive)
+  test.assert(bool_field(locale_result, "ok") and
+    string_field(locale_result, "output") == "C|C|A\0B|diagnostic",
+    "direct env locale/merged mismatch: " .. dump_fields(locale_result))
+
+  -- Direct path supports unmerged stdout capture and missing-executable failure.
+  local stdout_result = compiler_io.run_direct_env_for_test(
+    {"env", "-u", var_name, fixture, "stdout"}, false, case_insensitive)
+  test.assert(bool_field(stdout_result, "ok") and
+    string_field(stdout_result, "output") == "stdout-only",
+    "direct env unmerged stdout mismatch: " .. dump_fields(stdout_result))
+  local missing = compiler_io.run_direct_env_for_test(
+    {"env", "-u", var_name, fixture .. ".missing"}, true, case_insensitive)
+  test.assert(not bool_field(missing, "started") and not bool_field(missing, "ok"),
+    "direct env missing executable reported started: " .. dump_fields(missing))
+
+  -- Cancellation kills and reaps the direct child immediately.
+  local root = temporary_root()
+  defer remove_path(root)
+  local marker = paths.join(root, "direct-child.pid")
+  defer remove_path(marker)
+  local pending = async.run<|{string: value}, value|>(function (): {string: value}
+    return compiler_io.run_direct_env_for_test(
+      {"env", "-u", var_name, fixture, "wait", marker}, true, case_insensitive)
+  end)
+  defer do
+    if not pending:status():has_finished() then
+      pending:cancel(async.CancellationReason.simple("cleanup direct env child"))
+      async.join<|{string: value}, value|>(pending)
+    end
+  end
+  local pid = ""
+  local attempts = 0
+  while #pid == 0 and attempts < 400 do
+    if pending:status():has_finished() then
+      local done = async.join<|{string: value}, value|>(pending)
+      raise "direct env child exited prematurely: " .. done:as_string()
+    end
+    if fs.stat(marker) ~= nil then
+      local contents = fs.read_file(marker)
+      local trimmed = contents
+      while #trimmed > 0 do
+        local tail = strings.sub(trimmed, #trimmed)
+        if tail == "\r" or tail == "\n" then
+          trimmed = strings.sub(trimmed, 1, #trimmed - 1)
+        else
+          break
+        end
+      end
+      pid = trimmed
+    end
+    if #pid == 0 then timer.sleep(5) end
+    attempts = attempts + 1
+  end
+  test.assert(#pid > 0, "direct env child did not write pid marker")
+  pending:cancel(async.CancellationReason.simple("cancel direct env child"))
+  local terminal = async.join<|{string: value}, value|>(pending)
+  test.assert(terminal:as_string() == "cancelled",
+    "direct env child did not finish cancelled: " .. terminal:as_string())
+  local probe = strategy:run({[1] = fixture, [2] = "probe", [3] = pid}, nil)
+  test.assert(bool_field(probe, "started") and integer_field(probe, "status") == 1,
+    "cancelled direct env child remained alive: " .. dump_fields(probe))
+end
+
+function test_compiler_io_direct_env_removal_and_cancellation(_context: test.Context)
+  test_runtime.run(direct_env_removal_contract)
 end

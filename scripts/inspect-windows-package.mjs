@@ -89,14 +89,15 @@ async function tree(root, relative = "") {
   return result.sort();
 }
 
-export async function inspectPackage(filename, sdk, readobj, repository) {
+export async function inspectPackage(filename, sdk, readobj, repository, { dlltoolRun } = {}) {
   const includeEntries = await readdir(path.join(sdk, "include"), { withFileTypes: true });
   validateSdkIncludeInventory(includeEntries.map((entry) => `${entry.name}:${
     entry.isDirectory() ? "directory" : entry.isFile() ? "file" :
       entry.isSymbolicLink() ? "symbolic link" : "unsupported"}`), "win32");
   const { files, modes } = await readPackage(filename);
   const selectedRuntimeDlls = await resolveWindowsRuntimeDlls(sdk, {
-    dlltool: path.join(path.dirname(readobj), "llvm-dlltool.exe")
+    dlltool: path.join(path.dirname(readobj), "llvm-dlltool.exe"),
+    ...(dlltoolRun ? { run: dlltoolRun } : {})
   });
   const expectedPackageImages = packageImagesForRuntimeDlls(selectedRuntimeDlls);
   const required = ["dist/extension.js", "package.json", "readme.md", "LICENSE.txt", "language-configuration.json",
@@ -115,6 +116,7 @@ export async function inspectPackage(filename, sdk, readobj, repository) {
   }
   const actualImages = [...files.keys()].filter((name) => /[.](dll|exe)$/i.test(name)).map((name) => name.replace(/^extension\//, "")).sort();
   assert.deepEqual(actualImages, expectedPackageImages, "VSIX executable/DLL inventory differs");
+  const payload = (await sdkPayloadInventory(sdk, { platform: "win32" })).filter((entry) => entry.type === "file");
   const payloadPrefix = "extension/dist/titan/";
   assert.deepEqual([...files.keys()].filter((name) => name.startsWith(payloadPrefix))
     .map((name) => name.slice(payloadPrefix.length)).sort(), payload.map((entry) => entry.path).sort(),
@@ -168,6 +170,7 @@ export async function inspectPackage(filename, sdk, readobj, repository) {
         ...compilerDiscoveryEnvironment(),
         TITAN_ROOT: root,
         TITAN_TEST_HOST_SDK: sdk,
+        TITAN_TEST_HOST_CC: path.join(path.dirname(readobj), "clang.exe"),
         TITAN_LS_LUA_PATH: `${share}/?.lua;${share}/?/init.lua`,
         TITAN_LS_LUA_CPATH: `${path.join(root, "lib/lua/5.5")}/?.dll`
       },
