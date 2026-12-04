@@ -53,6 +53,10 @@ test("the browser fixture hashes cover the exact SDK, provider, source and notic
     assert.equal(lines[index], `${digest}  ${name}`);
   }
 });
+  const provenance = JSON.parse(await readFile(join(fixtureRoot, "provenance.json"), "utf8"));
+  assert.equal(provenance.wasi_sdk_version, "34");
+  assert.equal(provenance.build_profile, "production");
+  assert.equal(provenance.emscripten_version, undefined);
 
 test("the relocated Wasm fixture resolves the real SDK and explicit archive offline", async (context) => {
   const root = await stagedFixture(context);

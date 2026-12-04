@@ -7,25 +7,39 @@ in VS Code requires no separate Titan installation.
 
 ## Installing and updating
 
-Install a prebuilt platform VSIX from the command line:
+Download the prebuilt VSIX for your platform and `SHA256SUMS` from the
+[latest GitHub Release](https://github.com/mascarenhas/vscode-titan/releases/latest)
+(starting with `0.1.0`):
+
+| Platform | VSIX asset |
+| --- | --- |
+| Linux x64 | `titan-linux-x64.vsix` |
+| Linux arm64 | `titan-linux-arm64.vsix` |
+| macOS Apple Silicon | `titan-darwin-arm64.vsix` |
+| macOS Intel | `titan-darwin-x64.vsix` |
+| Windows x64 | `titan-win32-x64.vsix` |
+
+Verify the downloaded file against `SHA256SUMS` and install it from the command
+line (or via **Extensions: Install from VSIX...** in VS Code):
 
 ```sh
+sha256sum -c --ignore-missing SHA256SUMS
 code --install-extension titan-linux-x64.vsix --force
 ```
 
-To package and install directly from a local checkout:
+To package and install directly from a local checkout instead:
 
 ```sh
 make package
 make install-vsix
 ```
 
-Packages are target-specific (`linux-x64`, `linux-arm64`, `linux-armhf`,
-`darwin-x64`, `darwin-arm64`, and experimental `win32-x64`; see
-[Windows](#windows) and
-[experimental Windows builds](native-build.md#experimental-windows-build)).
+Packages are target-specific (`linux-x64`, `linux-arm64`, `darwin-arm64`,
+`darwin-x64`, and `win32-x64`; local Linux `linux-armhf` builds are also
+supported by `Makefile`; see [Windows](#windows) and
+[Windows builds](native-build.md#experimental-windows-build)).
 Packaging inputs, glibc baselines, and bundled-library notices are covered in
-[paired browser semantic pack](native-build.md#paired-browser-semantic-pack).
+[browser semantic SDK](native-build.md#paired-browser-semantic-pack).
 
 The extension declares `untrustedWorkspaces.supported: false` and
 `virtualWorkspaces.supported: false` in [`package.json`](../package.json). Open
@@ -198,11 +212,11 @@ running browser targets remain command-line tasks.
 
 The default VSIX carries the matching browser semantic pack (`analysis-target`,
 `absent-modules`, and Wasm `titan.a`), so ordinary browser editing requires no
-Emscripten installation. When a browser root imports C headers or requires a C
-probe, install Emscripten **6.0.13** and put `emcc` on `PATH` or set `EMSDK` in
-the environment launching VS Code. Without Emscripten, only the affected
-C-importing module receives a diagnostic; the server never runs a native C
-compiler for browser analysis.
+`wasi-sdk` installation. When a browser root imports C headers or requires a C
+probe, install **`wasi-sdk` 34** and set `WASI_SDK_PATH` to its root (or place
+its `bin` directory on `PATH`) in the environment launching VS Code. Without
+`wasi-sdk` 34, only the affected C-importing module receives a diagnostic; the
+server never runs a native C compiler for browser analysis.
 
 When a browser root also sets `compiler_root`, that SDK must supply its own
 matching `lib/titan-browser/0.6/{analysis-target,absent-modules,titan.a}`. An

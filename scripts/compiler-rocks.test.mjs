@@ -7,7 +7,7 @@ import { installedRocks } from "./fixtures/compiler-rocks.mjs";
 test("installed compiler dependencies include portable luv and ordinary rock versions", () => {
   assert.equal(compilerRocks("linux").length, 5);
   const luv = compilerRocks("win32").find((component) => component.rockName === "luv");
-  assert.equal(luv.version, "1.52.1-0");
+  assert.equal(luv.version, "1.53.0-1");
   assert.equal(luv.license, "doc/LICENSE.txt");
   assert.deepEqual(luv.payloads, [["lib/lua/5.5/luv.dll", "lib/luv.dll"]]);
   assert.deepEqual(compilerRocks("linux").find((component) => component.rockName === "luv").payloads,
@@ -51,7 +51,7 @@ test("ordinary manifests verify deployed dependencies and license bytes", async 
 
 test("missing manifest ownership and altered licenses fail closed", async (context) => {
   const fixture = await installedRocks(context);
-  const manifestFile = path.join(fixture.sdk, "lib/luarocks/rocks-5.5/luv/1.52.1-0/rock_manifest");
+  const manifestFile = path.join(fixture.sdk, "lib/luarocks/rocks-5.5/luv/1.53.0-1/rock_manifest");
   const manifest = fixture.manifests.get(manifestFile);
   const checksum = manifest.get("lib/luv.dll");
   manifest.delete("lib/luv.dll");
@@ -65,7 +65,7 @@ test("missing manifest ownership and altered licenses fail closed", async (conte
 
 test("unreviewed installed rock versions fail before staging", async (context) => {
   const fixture = await installedRocks(context);
-  await fixture.put(path.join(fixture.sdk, "lib/luarocks/rocks-5.5/luv/1.52.1-0/luv-1.52.1-0.rockspec"),
+  await fixture.put(path.join(fixture.sdk, "lib/luarocks/rocks-5.5/luv/1.53.0-1/luv-1.53.0-1.rockspec"),
     'package = "luv"\nversion = "1.99.0-0"\n');
   await assert.rejects(verifyCompilerRocks(fixture.sdk, { platform: "win32", manifestReader: fixture.manifestReader }),
     /version mismatch/);

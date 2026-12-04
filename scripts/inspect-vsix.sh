@@ -55,6 +55,8 @@ for required in \
   extension/dist/notices/titan/LICENSES/lpeglabel-LICENSE \
   extension/dist/notices/titan/LICENSES/lua-LICENSE \
   extension/dist/notices/titan/LICENSES/ta-regex-LICENSE \
+  extension/dist/notices/titan/LICENSES/sqlite3-LICENSE \
+  extension/dist/notices/titan/LICENSES/uwasi-LICENSE \
   extension/dist/notices/lua/argparse/LICENSE \
   extension/dist/notices/lua/inspect/LICENSE \
   extension/dist/notices/lua/lpeglabel/LICENSE \
@@ -103,7 +105,7 @@ if [[ "$bundled_openssl" == 1 ]]; then
   done
 fi
 
-if grep -Eq '^extension/(\.agents|\.build|\.titan(-validation)?|node_modules|plugins|src|test)/' \
+if grep -Eq '^extension/(\.agents|\.build|\.titan(-(validation|production))?|\.wasi-sdk|\.binaryen|node_modules|plugins|src|test)/' \
     <<<"$contents"; then
   echo "VSIX contains a development-only directory" >&2
   exit 1
@@ -181,9 +183,68 @@ node "$repository_root/scripts/browser-semantic-pack.mjs" --check-prefix \
 node "$repository_root/scripts/browser-semantic-pack.mjs" --check-notices \
   "$titan_prefix" "$extract_root/extension/dist/notices/titan"
 
+inspect_target_arch() {
+  local binary=$1
+  case "$target" in
+    linux-x64)
+      test "$(uname -s)" = Linux && test "$(uname -m)" = x86_64
+      local machine
+      machine=$(readelf -h "$binary" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')
+      if [[ "$machine" != 'Advanced Micro Devices X86-64' ]]; then
+        echo "packaged binary architecture mismatch for $target ($binary): ${machine:-unknown}" >&2
+        exit 1
+      fi
+      ;;
+    linux-arm64)
+      test "$(uname -s)" = Linux
+      case "$(uname -m)" in aarch64|arm64) ;; *) echo "host architecture mismatch for $target" >&2; exit 1 ;; esac
+      local machine
+      machine=$(readelf -h "$binary" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')
+      if [[ "$machine" != 'AArch64' ]]; then
+        echo "packaged binary architecture mismatch for $target ($binary): ${machine:-unknown}" >&2
+        exit 1
+      fi
+      ;;
+    linux-armhf)
+      test "$(uname -s)" = Linux && test "$(uname -m)" = armv7l
+      local machine
+      machine=$(readelf -h "$binary" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')
+      if [[ "$machine" != 'ARM' ]]; then
+        echo "packaged binary architecture mismatch for $target ($binary): ${machine:-unknown}" >&2
+        exit 1
+      fi
+      ;;
+    darwin-arm64)
+      test "$(uname -s)" = Darwin && test "$(uname -m)" = arm64
+      local archs
+      archs=$(lipo -archs "$binary")
+      if [[ "$archs" != arm64 ]]; then
+        echo "packaged binary architecture mismatch for $target ($binary): ${archs:-unknown}" >&2
+        exit 1
+      fi
+      ;;
+    darwin-x64)
+      test "$(uname -s)" = Darwin && test "$(uname -m)" = x86_64
+      local archs
+      archs=$(lipo -archs "$binary")
+      if [[ "$archs" != x86_64 ]]; then
+        echo "packaged binary architecture mismatch for $target ($binary): ${archs:-unknown}" >&2
+        exit 1
+      fi
+      ;;
+    *)
+      echo "unsupported VSIX target for Unix inspection: $target" >&2
+      exit 1
+      ;;
+  esac
+}
+
+inspect_target_arch "$extract_root/extension/bin/titan-language-server"
+
 inspect_native_module() {
   local module=$1
   file "$module"
+  inspect_target_arch "$module"
   case "$(uname -s)" in
     Linux)
       local dependencies
@@ -230,6 +291,10 @@ inspect_native_module() {
       if grep -Eiq 'lib(lua|titan|uv|ssl|crypto|lpeg|pcre)' \
           <<<"$dependencies"; then
         echo "bundled Lua module has an unexpected runtime dependency: $module" >&2
+        exit 1
+      fi
+      if grep -Eiq '^[[:space:]]+(/opt/homebrew|/usr/local)/' <<<"$dependencies"; then
+        echo "bundled Lua module has a non-system Homebrew dynamic dependency: $module" >&2
         exit 1
       fi
       ;;

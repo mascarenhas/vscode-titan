@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import path from "node:path";
-import { lstat, mkdir, mkdtemp, readdir, readlink, realpath, rm, symlink } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { childEnvironment } from "./titan-sdk.mjs";
-import { compilerArgument, runtimeDlls, windowsPathContains, assertBuildRootOutsideSdk,
-  buildProfileEnvironment, nativeBuildFlags, nativeBuildDirectory, windowsCompilerCommand,
-  windowsApplicationArguments } from "./build-windows.mjs";
-
+import { compilerArgument, runtimeDlls, runtimeDllsForOpenSsl, resolveWindowsRuntimeDlls,
+  windowsPathContains, assertBuildRootOutsideSdk, buildProfileEnvironment, nativeBuildFlags,
+  nativeBuildDirectory, windowsCompilerCommand, windowsApplicationArguments } from "./build-windows.mjs";
 test("SDK ownership recognizes Windows case variants without confusing sibling prefixes", () => {
   for (const candidate of ["c:\\sdk", "C:\\SDK\\build", "c:/Sdk/missing/child"]) {
     assert(windowsPathContains("C:\\sdk", candidate), candidate);
@@ -102,7 +101,39 @@ test("configured compiler arguments retain spaces and Unicode without a command 
   assert.equal(compilerArgument("C:\\Program Files\\路径\\clang.exe"), '"C:/Program Files/路径/clang.exe"');
   assert.throws(() => compilerArgument('C:/bad"argument'), /cannot contain/);
   assert.throws(() => compilerArgument("bad\nargument"), /cannot contain/);
-  assert.deepEqual(runtimeDlls, ["lua55.dll", "libuv-1.dll", "libllhttp-9.4.dll", "libsqlite3-0.dll", "libssl-3-x64.dll", "libcrypto-3-x64.dll"]);
+  assert.deepEqual(runtimeDlls, ["lua55.dll", "libuv-1.dll", "libllhttp-9.4.dll", "libsqlite3-0.dll", "libssl-4-x64.dll", "libcrypto-4-x64.dll"]);
+  assert.deepEqual(runtimeDllsForOpenSsl(["libssl-3-x64.dll", "libcrypto-3-x64.dll"]),
+    ["lua55.dll", "libuv-1.dll", "libllhttp-9.4.dll", "libsqlite3-0.dll", "libssl-3-x64.dll", "libcrypto-3-x64.dll"]);
+});
+
+test("Windows OpenSSL runtime DLL resolution accepts exact OpenSSL 3/4 pairs and rejects mismatches", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "titan-win-openssl-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, "bin"), { recursive: true });
+  for (const name of ["libssl-4-x64.dll", "libcrypto-4-x64.dll", "libssl-3-x64.dll", "libcrypto-3-x64.dll"]) {
+    await writeFile(path.join(root, "bin", name), "");
+  }
+  const fakeRun = (ssl, crypto) => (_cmd, args) => ({
+    status: 0,
+    stdout: `${args[2].endsWith("libssl.dll.a") ? ssl : crypto}\r\n`,
+    stderr: ""
+  });
+  assert.deepEqual(
+    await resolveWindowsRuntimeDlls(root, { dlltool: "llvm-dlltool.exe", run: fakeRun("libssl-4-x64.dll", "libcrypto-4-x64.dll") }),
+    ["lua55.dll", "libuv-1.dll", "libllhttp-9.4.dll", "libsqlite3-0.dll", "libssl-4-x64.dll", "libcrypto-4-x64.dll"]
+  );
+  assert.deepEqual(
+    await resolveWindowsRuntimeDlls(root, { dlltool: "llvm-dlltool.exe", run: fakeRun("libssl-3-x64.dll", "libcrypto-3-x64.dll") }),
+    ["lua55.dll", "libuv-1.dll", "libllhttp-9.4.dll", "libsqlite3-0.dll", "libssl-3-x64.dll", "libcrypto-3-x64.dll"]
+  );
+  await assert.rejects(
+    resolveWindowsRuntimeDlls(root, { dlltool: "llvm-dlltool.exe", run: fakeRun("libssl-3-x64.dll", "libcrypto-4-x64.dll") }),
+    /unreviewed or mismatched Windows OpenSSL DLL pair/
+  );
+  await assert.rejects(
+    resolveWindowsRuntimeDlls(root, { dlltool: "llvm-dlltool.exe", run: fakeRun("libssl-5-x64.dll", "libcrypto-5-x64.dll") }),
+    /unreviewed or mismatched Windows OpenSSL DLL pair/
+  );
 });
 
 test("child build environment overrides all Windows spellings and leaves its parent untouched", () => {

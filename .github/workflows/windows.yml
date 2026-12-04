@@ -42,7 +42,20 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up native Node.js
+      - name: Set up native Node.js 26 for Titan browser SDK
+        uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 26
+
+      - name: Record TITAN_NODE (Node 26 with JSPI)
+        working-directory: ${{ github.workspace }}
+        run: |
+          $node26 = (Get-Command node.exe).Source.Replace('\', '/')
+          & $node26 -e 'if (typeof WebAssembly.promising !== "function" || typeof WebAssembly.Suspending !== "function") throw new Error("Node 26+ with unflagged JSPI is required")'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "TITAN_NODE=$node26" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Set up native Node.js 24
         uses: actions/setup-node@v7.0.0
         with:
           node-version: 24
@@ -71,6 +84,8 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
+          git config --global core.autocrlf false
+          git config --global protocol.file.allow always
           test ! -e /c/vscode-ci
           cp -a . /c/vscode-ci
           mkdir /c/vscode-ci-temp
@@ -85,48 +100,44 @@ jobs:
           node -e 'if (process.platform !== "win32" || process.arch !== "x64") process.exit(1)'
           & "$env:CLANG64_BIN/clang.exe" --version
 
-      - name: Identify the compiler installation cache
+      - name: Identify the LuaRocks Titan SDK cache
         id: compiler-identity
         shell: msys2 {0}
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci-titan-sdk.sh identify
 
-      - name: Restore the Titan release installation
+      - name: Cache pinned wasi-sdk and Binaryen
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.compiler-identity.outputs.wasi_sdk_root }}
+            ${{ steps.compiler-identity.outputs.binaryen_root }}
+          key: browser-tools-v1-windows-2025-vs2026-${{ runner.arch }}-wasi-${{ steps.compiler-identity.outputs.wasi_sdk_version }}-${{ steps.compiler-identity.outputs.wasi_sdk_sha256 }}-binaryen-${{ steps.compiler-identity.outputs.binaryen_version }}-${{ steps.compiler-identity.outputs.binaryen_sha256 }}
+
+      - name: Provision and verify wasi-sdk, Binaryen, and Node 26
+        shell: msys2 {0}
+        run: bash scripts/ci-titan-sdk.sh tools
+
+      - name: Restore the Titan SDK installation
         id: compiler-cache
         uses: actions/cache/restore@v4
         with:
-          path: C:/titan-sdk
-          key: titan-sdk-v12-windows-2025-vs2026-${{ runner.arch }}-${{ steps.compiler-identity.outputs.toolchain }}-${{ steps.compiler-identity.outputs.commit }}-${{ steps.compiler-identity.outputs.rock }}-${{ steps.compiler-identity.outputs.pack }}-${{ hashFiles('scripts/ci-titan-sdk.sh', 'scripts/compiler-rocks.mjs') }}
+          path: C:/titan-sdk-validation
+          key: titan-sdk-v13-windows-2025-vs2026-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-${{ env.OPENSSL_MODE }}-${{ env.LUA_RELEASE }}-${{ env.LUAROCKS_VERSION }}-${{ steps.compiler-identity.outputs.titan_rock_version }}-${{ steps.compiler-identity.outputs.titan_browser_rock_version }}-${{ steps.compiler-identity.outputs.toolchain }}-${{ hashFiles('scripts/ci-titan-sdk.sh', 'scripts/compiler-rocks.mjs') }}
 
-      - name: Install the validation Titan release SDK
+      - name: Install the validation Titan and titan-browser SDK from LuaRocks
         if: steps.compiler-cache.outputs.cache-hit != 'true'
         shell: msys2 {0}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ROCK_ID: ${{ steps.compiler-identity.outputs.rock_id }}
-          ROCK_SHA256: ${{ steps.compiler-identity.outputs.rock }}
         run: bash scripts/ci-titan-sdk.sh install
 
-      - name: Validate the compiler installation
+      - name: Validate the Titan native and browser SDK
         shell: msys2 {0}
         run: bash scripts/ci-titan-sdk.sh inspect
 
-      - name: Provision and verify the paired browser semantic pack
-        shell: msys2 {0}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PACK_ID: ${{ steps.compiler-identity.outputs.pack_id }}
-          PACK_SHA256: ${{ steps.compiler-identity.outputs.pack }}
-          ROCK_SHA256: ${{ steps.compiler-identity.outputs.rock }}
-          TITAN_COMMIT: ${{ steps.compiler-identity.outputs.commit }}
-        run: bash scripts/ci-titan-sdk.sh pack
-
-      - name: Cache the completed compiler installation
+      - name: Cache the completed Titan SDK installation
         if: steps.compiler-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: C:/titan-sdk
+          path: C:/titan-sdk-validation
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
       - name: Install the native npm dependencies

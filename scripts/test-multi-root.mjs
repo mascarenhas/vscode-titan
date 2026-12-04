@@ -1366,7 +1366,7 @@ async function testBrowserTarget() {
   }
   const native = path.join(base, "native");
   const browser = path.join(base, "browser");
-  const nativeText = 'local fs = import "fs"\n' + BROWSER_FALLBACK;
+  const nativeText = 'local net = import "net"\n' + BROWSER_FALLBACK;
   const nativeSource = await writeRoot(native, nativeText);
   const browserConfig = `${ROOT_CONFIG}compiler_root = ${luaString(sdk)}\n` +
     `binary_modules_root = ${luaString(providers)}\n`;
@@ -1396,7 +1396,7 @@ async function testBrowserTarget() {
     return status;
   };
   const env = { ...tripwire.environment, TITAN_TARGET: "wasm-is-not-an-ambient-selector",
-    EMSDK: path.join(base, "no emsdk") };
+    WASI_SDK_PATH: path.join(base, "no wasi-sdk") };
   const session = new Session(launch(native, "debug", env));
   const isInactive = (items) => items.some((entry) => entry.code === "inactive-variant");
   const publications = session.responses.diagnosticPublications;
@@ -1422,7 +1422,7 @@ async function testBrowserTarget() {
     await pollHover(session, active, BROWSER_MAIN, "binding", /BrowserHandle/, "browser SDK");
     await pollHover(session, active, BROWSER_MAIN, "explicit_archive", /string/, "explicit Wasm provider");
     await pollHover(session, nativeSource, nativeText, "platform_value", /integer/, "native root");
-    await pollHover(session, nativeSource, nativeText, "fs", /titan[.]fs/, "native-only standard library");
+    await pollHover(session, nativeSource, nativeText, "net", /titan[.]net/, "native-only standard library");
     assert.deepEqual((await pullDiagnostics(session, uri(active))).items, []);
     assertBrowserContributors(browser, sdk, "main", full);
     assertBrowserContributors(browser, sdk, "pair", full);
@@ -1463,12 +1463,12 @@ async function testBrowserTarget() {
     assert.ok(JSON.stringify(renamed).includes(uri(active)), "rename did not address the active variant");
     assert.ok(!JSON.stringify(renamed).includes(uri(fallback)), "rename edited the inactive variant");
     const staged = path.join(base, "staged-diagnostic.titan");
-    const missingFs = (items) => items.some((entry) => /requires a filesystem/.test(entry.message));
-    await writeFile(staged, 'local missing = import "fs"\n');
+    const missingNet = (items) => items.some((entry) => /requires native sockets/.test(entry.message));
+    await writeFile(staged, 'local missing = import "net"\n');
     const addAt = publications.length;
     await rename(staged, absent);
-    await pushed(absent, addAt, missingFs, "browser unsupported library push");
-    assert.ok(missingFs((await pullDiagnostics(session, uri(absent))).items));
+    await pushed(absent, addAt, missingNet, "browser unsupported library push");
+    assert.ok(missingNet((await pullDiagnostics(session, uri(absent))).items));
     const removeAt = publications.length;
     await rm(absent);
     await pushed(absent, removeAt, (items) => items.length === 0, "removed browser diagnostic URI");
@@ -1486,7 +1486,7 @@ async function testBrowserTarget() {
     });
     const imports = await pollCompletion(session, catalogFile, endOfToken(catalog, "titan."), "browser archive catalog");
     assert.ok(imports.some((item) => item.label === "titan.gc"), "an unimported archive sibling was absent");
-    assert.ok(!imports.some((item) => item.label === "titan.fs"), "native filesystem leaked into browser imports");
+    assert.ok(!imports.some((item) => item.label === "titan.net"), "native networking leaked into browser imports");
     session.notify("textDocument/didClose", { textDocument: { uri: uri(catalogFile) } });
     const dirty = BROWSER_MAIN.replaceAll("choose", "dirty_choice");
     session.notify("textDocument/didChange", {
@@ -1605,8 +1605,8 @@ async function testFreshProviderCompletion() {
     await cp(path.join(installed, folder), path.join(selectedSdk, folder), { recursive: true, dereference: true });
   }
   const targets = [
-    ...(full === null ? [] : [{ name: "browser", sdk: full, module: "browser", member: "binding", other: "fs" }]),
-    { name: "explicit", sdk: selectedSdk, module: "browser", member: "binding", other: "fs" },
+    ...(full === null ? [] : [{ name: "browser", sdk: full, module: "browser", member: "binding", other: "net" }]),
+    { name: "explicit", sdk: selectedSdk, module: "browser", member: "binding", other: "net" },
     { name: "native", module: "fs", member: "stat", other: "browser" }
   ];
   for (const target of targets) {
@@ -1617,7 +1617,7 @@ async function testFreshProviderCompletion() {
     target.source = await writeRoot(target.root, BROWSER_FALLBACK, ROOT_CONFIG + config);
   }
   const session = new Session(launch(base, "debug", {
-    ...tripwire.environment, EMSDK: path.join(base, "missing-emsdk")
+    ...tripwire.environment, WASI_SDK_PATH: path.join(base, "missing-wasi-sdk")
   }));
   try {
     await session.initialize({
@@ -1638,7 +1638,7 @@ async function testFreshProviderCompletion() {
       assert.ok(!imports.some((item) => item.label === `titan.${other}`));
       if (sdk !== undefined) {
         const standard = imports.filter((item) => item.label.startsWith("titan."));
-        assert.equal(standard.length, name === "explicit" ? 2 : 21,
+        assert.equal(standard.length, name === "explicit" ? 2 : 24,
           `${name} did not publish its complete browser SDK inventory`);
         const descriptor = sdkDescriptor(root, "titan.browser");
         assert.equal(descriptor.provenance, "static");
@@ -1669,7 +1669,7 @@ async function testFreshProviderCompletion() {
     `${ROOT_CONFIG}target = "browser"\ncompiler_root = ${luaString(selectedSdk)}\n`);
   const checkEmpty = async (label, overlap) => {
     const session = new Session(launch(empty, "debug", {
-      ...tripwire.environment, EMSDK: path.join(base, "missing-emsdk")
+      ...tripwire.environment, WASI_SDK_PATH: path.join(base, "missing-wasi-sdk")
     }));
     try {
       await session.initialize({
@@ -1740,36 +1740,58 @@ function cachedBrowserForeignOwners(root) {
   }
 }
 
-// Publish a physical launcher at the same configured EMSDK path after the
-// worker has accepted a missing-emcc diagnostic. The launcher's delegated
-// Python script runs the actual pinned emcc with the same arguments.
+// Publish a physical launcher at the same configured WASI_SDK_PATH after the
+// worker has accepted a missing-wasi-sdk diagnostic. The launcher records each
+// invocation and delegates to the actual pinned wasi-sdk clang.
 async function delayedBrowserCompiler(base) {
-  const realSdk = process.env.EMSDK;
-  assert.ok(realSdk, "a live browser receipt requires the pinned emsdk");
-  const emsdk = path.join(base, "delayed emsdk");
-  const local = path.join(emsdk, "upstream", "emscripten");
-  const real = path.resolve(realSdk, "upstream", "emscripten");
-  const launcher = process.platform === "win32" ? "emcc.exe" : "emcc";
-  const trace = path.join(local, "calls");
-  await mkdir(local, { recursive: true });
-  await writeFile(path.join(local, "emcc.py"), [
-    "import os, pathlib, subprocess, sys",
-    'with pathlib.Path(__file__).with_name("calls").open("ab") as log:',
-    '    log.write(b"emcc\\n")',
-    'raise SystemExit(subprocess.call([sys.executable, "-E", os.environ["TITAN_TEST_REAL_EMCC"], *sys.argv[1:]]))',
-    ""
-  ].join("\n"));
+  const realSdk = process.env.WASI_SDK_PATH;
+  assert.ok(realSdk, "a live browser receipt requires the pinned wasi-sdk 34");
+  const wasiSdk = path.join(base, "delayed wasi-sdk");
+  const localBin = path.join(wasiSdk, "bin");
+  const realBin = path.resolve(realSdk, "bin");
+  const launcher = process.platform === "win32" ? "clang.exe" : "clang";
+  const trace = path.join(localBin, "calls");
+  await mkdir(localBin, { recursive: true });
+  await copyFile(path.resolve(realSdk, "VERSION"), path.join(wasiSdk, "VERSION"));
+  await symlink(path.resolve(realSdk, "share"), path.join(wasiSdk, "share"),
+    process.platform === "win32" ? "junction" : "dir");
+  const realClang = path.join(realBin, launcher);
   return {
-    environment: {
-      EMSDK: emsdk, EM_CONFIG: process.env.EM_CONFIG || path.resolve(realSdk, ".emscripten"),
-      TITAN_TEST_REAL_EMCC: path.join(real, "emcc.py")
-    },
+    environment: { WASI_SDK_PATH: wasiSdk },
     enable: async () => {
-      const program = path.join(local, launcher);
-      await copyFile(path.join(real, launcher), program);
-      if (process.platform !== "win32") await chmod(program, 0o755);
+      const program = path.join(localBin, launcher);
+      if (process.platform === "win32") {
+        const wrapperSource = path.join(localBin, "clang-wrapper.c");
+        await writeFile(wrapperSource, [
+          "#include <process.h>",
+          "#include <stdio.h>",
+          "#include <stdlib.h>",
+          "int main(int argc, char **argv) {",
+          `  FILE *log = fopen(${JSON.stringify(trace)}, "ab");`,
+          '  if (!log) return 99;',
+          '  fputs("clang\\n", log);',
+          "  fclose(log);",
+          `  argv[0] = ${JSON.stringify(realClang)};`,
+          "  return (int)_spawnv(_P_WAIT, argv[0], (const char *const *)argv);",
+          "}",
+          ""
+        ].join("\n"));
+        const cc = (process.env.CC || "clang.exe").replace(/^"|"$/g, "");
+        const compiled = spawnSync(cc, ["-O2", wrapperSource, "-o", program], { encoding: "utf8", windowsHide: true });
+        assert.ifError(compiled.error);
+        assert.equal(compiled.status, 0, compiled.stderr);
+      } else {
+        const shQuote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+        await writeFile(program, [
+          "#!/bin/sh",
+          `printf 'clang\\n' >> ${shQuote(trace)}`,
+          `exec ${shQuote(realClang)} "$@"`,
+          ""
+        ].join("\n"));
+        await chmod(program, 0o755);
+      }
     },
-    calls: async () => (await exists(trace) ? (await readFile(trace, "utf8")).trimEnd().split("\n").length : 0)
+    calls: async () => (await exists(trace) ? (await readFile(trace, "utf8")).trimEnd().split(/\r?\n/).length : 0)
   };
 }
 
@@ -1803,7 +1825,7 @@ async function testPackagedBrowser() {
   const foreignSource = 'foreign import "for_browser.h"\n' +
     "function narrow(x: foreign test_browser_long): integer return x end\n";
   const header = path.join(base, "src", "for_browser.h");
-  const headerSource = "#if !defined(__EMSCRIPTEN__) || !defined(TITAN_TARGET_BROWSER) || __SIZEOF_POINTER__ != 4\n" +
+  const headerSource = "#if !defined(__wasi__) || !defined(__wasm32__) || !defined(TITAN_TARGET_BROWSER) || __SIZEOF_POINTER__ != 4\n" +
     "#error wrong target for the browser-only header\n#endif\n" +
     "#include <titan/browser.h>\n#include <titan/ffi.h>\ntypedef unsigned long test_browser_long;\n";
   const exercise = async (environment, check) => {
@@ -1842,15 +1864,15 @@ async function testPackagedBrowser() {
       await session.abort();
     }
   };
-  const offline = { ...tripwire.environment, EMSDK: noTools, PATH: noTools };
+  const offline = { ...tripwire.environment, WASI_SDK_PATH: noTools, PATH: noTools };
   await exercise(offline, async () => assert.equal(cachedBrowserForeign(base), undefined));
   await writeFile(header, headerSource);
   await writeFile(foreign, foreignSource);
-  const missing = /needs Emscripten 6\.0\.13/;
+  const missing = /needs wasi-sdk 34/;
   const assertOffline = async () => exercise(offline, async (session) => {
     const report = await pullDiagnostics(session, uri(foreign));
     assert.match(JSON.stringify(report.items), missing);
-    await poll("missing Emscripten was not published for the affected file", async () => {
+    await poll("missing wasi-sdk 34 was not published for the affected file", async () => {
       const publication = lastPublicationFor(session, uri(foreign));
       return publication?.diagnostics.some((entry) => missing.test(entry.message))
         ? { accepted: publication } : { rejected: publication };
@@ -1865,7 +1887,7 @@ async function testPackagedBrowser() {
     assert.equal(cachedBrowserForeign(base), undefined, "a pure edit left an unavailable compiler owner");
   });
   if (process.env.TITAN_LS_TEST_BROWSER_LIVE === "1") {
-    assert.ok(process.env.EMSDK, "a live browser receipt requires the pinned emsdk");
+    assert.ok(process.env.WASI_SDK_PATH, "a live browser receipt requires the pinned wasi-sdk 34");
     await writeFile(foreign, foreignSource);
     const live = tripwire.environment;
     const assertLive = async () => exercise(live, async (session) => {
@@ -1900,7 +1922,7 @@ async function testPackagedBrowser() {
       assert.deepEqual((await pullDiagnostics(session, uri(second))).items, []);
       assert.deepEqual((await pullDiagnostics(session, uri(foreign))).items, []);
       assert.match(cachedBrowserForeign(base), /^browser-foreign:sha256:/);
-      assert.ok(await delayed.calls() > 0, "no call reached the real Emscripten compiler");
+      assert.ok(await delayed.calls() > 0, "no call reached the real wasi-sdk compiler");
     });
     const warm = await exercise(environment, async (session) => {
       assert.deepEqual((await pullDiagnostics(session, uri(second))).items, []);
@@ -1924,7 +1946,7 @@ async function testPackagedBrowser() {
       assert.deepEqual((await pullDiagnostics(session, uri(second))).items, []);
       assert.equal(cachedBrowserForeign(base), undefined);
     });
-    assert.equal(await delayed.calls(), before, "pure warm startup invoked Emscripten");
+    assert.equal(await delayed.calls(), before, "pure warm startup invoked wasi-sdk");
     assert.ok(!pureWarm.some(({ event }) => event === "compiler.attempt.start"),
       "pure warm startup rechecked saved source");
 
@@ -1958,7 +1980,7 @@ async function testPackagedBrowser() {
     });
     const beforeExternalWarm = await delayed.calls();
     const externalWarm = await exercise(environment, externalError);
-    assert.equal(await delayed.calls(), beforeExternalWarm, "pure failed external warm startup invoked Emscripten");
+    assert.equal(await delayed.calls(), beforeExternalWarm, "pure failed external warm startup invoked wasi-sdk");
     assert.ok(!externalWarm.some(({ event }) => event === "compiler.attempt.start"),
       "the unchanged failed external rechecked saved source");
   }

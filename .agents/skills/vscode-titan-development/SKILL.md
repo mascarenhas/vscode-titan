@@ -24,11 +24,12 @@ with LuaRocks, and omits LuaRocks's own modules and unrelated packages. Keep
 upstream compiler test tools such as Busted and coverage modules in a separate
 test prefix; they are not part of the extension's compiler payload.
 
-For packaging, provision the matching browser semantic companion in the
-packaging SDK before running the consumer build. Follow
+For packaging, provision the matching browser SDK (`luarocks install titan-browser`,
+or the offline companion archive) in the packaging SDK before running the
+consumer build. Follow
 [native-build.md](../../../docs/native-build.md#paired-browser-semantic-pack)
-for exact asset pairing, the scoped offline browser test and the pinned
-Emscripten lane. Never package the small checked-in protocol fixture.
+for exact verification, the scoped offline browser test and the pinned
+`wasi-sdk` 34 lane. Never package the small checked-in protocol fixture.
 
 Before changing code, identify the board issue that owns the work and its
 acceptance criteria. If the unit is still broad, split it into board-sized
@@ -211,12 +212,15 @@ not full restoration. Keep failed runs as failed evidence.
 
 GitHub-hosted CI runs one job each on Linux x64, macOS arm64, and Windows
 x64; see [the platform gates](../../../docs/native-build.md#continuous-integration).
-The jobs all provision a validation SDK from the source rock selected by
-`TITAN_RELEASE`, and verify the exact browser companion even on a cache hit.
-Key the SDK cache on both release asset digests, resolved commit, profile,
-platform toolchain, build policy, and absolute prefix. Select the SDK with
-`TITAN_PREFIX`. CI builds disposable packages for inspection and uploads no
-VSIX or server artifacts; production release jobs need separate inputs.
+The jobs resolve the latest matching `0.6.x` `titan` and `titan-browser` rocks
+from LuaRocks `manifest-5.5`, provision pinned `wasi-sdk` 34.0, Binaryen 133,
+and Node 26 (`TITAN_NODE`), install a `validation` SDK, and verify both native
+and browser semantics on every run. Key the SDK cache on resolved LuaRocks
+versions, profile, OpenSSL mode, browser tool digests, platform toolchain, and
+absolute prefix. Select the SDK with `TITAN_PREFIX`. PR/push CI builds
+disposable packages for inspection and uploads no VSIX or server artifacts;
+`.github/workflows/release.yml` builds and publishes 5-platform `production`
+VSIXs plus `SHA256SUMS` on `v*` tags.
 Unix native tests compile once and run in two shards. Maintain the module
 inventory in `scripts/run-server-tests.mjs` when adding a test owner, and
 inspect both shard outcomes and their selected counts. Windows uses the

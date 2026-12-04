@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { crc32, deflateRawSync } from "node:zlib";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { fixtureRoot } from "./browser-analysis-fixture.mjs";
@@ -37,6 +38,75 @@ test("browser transport SHA is verified before decoding", () => {
   assert.throws(() => verifyBrowserCompanion(invalid, {
     tag: "v0.6.99", packSha256: digest, rockSha256: digest, commit: "0".repeat(40), profile: "validation"
   }), /transport SHA-256 differs/);
+});
+
+function buildCanonicalPack(entries) {
+  const block = 512;
+  const record = 20 * block;
+  const chunks = [];
+  for (const [name, contents] of [...entries].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
+    const header = Buffer.alloc(block);
+    header.write(name, 0, "ascii");
+    header.write("0000644\0" + "0000000\0".repeat(2), 100, "ascii");
+    header.write(`${contents.length.toString(8).padStart(11, "0")}\0` + "00000000000\0", 124, "ascii");
+    header.fill(32, 148, 156);
+    header.write("0", 156, "ascii");
+    header.write("ustar\u000000", 257, "ascii");
+    const checksum = header.reduce((sum, byte) => sum + byte, 0);
+    header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, "ascii");
+    chunks.push(header, contents);
+    const rem = contents.length % block;
+    if (rem !== 0) chunks.push(Buffer.alloc(block - rem));
+  }
+  const used = chunks.reduce((sum, part) => sum + part.length, 0);
+  const total = Math.ceil((used + 2 * block) / record) * record;
+  chunks.push(Buffer.alloc(total - used));
+  const tar = Buffer.concat(chunks);
+  const trailer = Buffer.alloc(8);
+  trailer.writeUInt32LE(crc32(tar), 0);
+  trailer.writeUInt32LE(tar.length >>> 0, 4);
+  return Buffer.concat([Buffer.from("1f8b08000000000002ff", "hex"), deflateRawSync(tar, { level: 9 }), trailer]);
+}
+
+test("browser companion manifest requires sorted keys with wasi_sdk_version 34 and all 10 notices", () => {
+  const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  const payloadEntries = [
+    ...semanticFiles.map((name) => [`${semanticDirectory}/${name}`, Buffer.from(`semantic:${name}\n`)]),
+    ...semanticNotices.map((name) => [`share/titan/${name}`, Buffer.from(`notice:${name}\n`)])
+  ];
+  assert.ok(semanticNotices.includes("LICENSES/sqlite3-LICENSE"));
+  assert.ok(semanticNotices.includes("LICENSES/uwasi-LICENSE"));
+  const files = payloadEntries.map(([name, contents]) => ({ path: name, sha256: sha(contents), size: contents.length }));
+  const rockSha256 = "a".repeat(64);
+  const commit = "b".repeat(40);
+  const manifest = {
+    abi: "2",
+    build_profile: "production",
+    files,
+    language_server_api: 1,
+    library_version: "0.6",
+    release: "0.6.3",
+    sdk_digests: files.slice(0, semanticFiles.length).map(({ path: p, sha256: d }) => ({ path: p, sha256: d })),
+    source_rock: { name: "titan-0.6.3-1.src.rock", sha256: rockSha256 },
+    tag: "v0.6.3",
+    titan_commit: commit,
+    wasi_sdk_version: "34"
+  };
+  const validBytes = buildCanonicalPack([...payloadEntries, ["manifest.json", Buffer.from(`${JSON.stringify(manifest)}\n`)]]);
+  verifyBrowserCompanion(validBytes, {
+    tag: "v0.6.3", packSha256: sha(validBytes), rockSha256, commit, profile: "production"
+  });
+  const legacyManifest = { ...manifest, emscripten_version: "6.0.13" };
+  delete legacyManifest.wasi_sdk_version;
+  const legacyBytes = buildCanonicalPack([...payloadEntries, ["manifest.json", Buffer.from(`${JSON.stringify(legacyManifest)}\n`)]]);
+  assert.throws(() => verifyBrowserCompanion(legacyBytes, {
+    tag: "v0.6.3", packSha256: sha(legacyBytes), rockSha256, commit, profile: "production"
+  }), /manifest disagrees/);
+  const wrongOrder = { abi: "2", build_profile: "production", wasi_sdk_version: "34", ...manifest };
+  const wrongOrderBytes = buildCanonicalPack([...payloadEntries, ["manifest.json", Buffer.from(`${JSON.stringify(wrongOrder)}\n`)]]);
+  assert.throws(() => verifyBrowserCompanion(wrongOrderBytes, {
+    tag: "v0.6.3", packSha256: sha(wrongOrderBytes), rockSha256, commit, profile: "production"
+  }), /manifest disagrees/);
 });
 
 test("the install CLI uses TITAN_RELEASE to select the exact companion basename", async (context) => {

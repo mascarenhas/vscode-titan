@@ -202,7 +202,7 @@ Provider interface discovery follows the host platform:
 
 When `titan-config.lua` sets `target = "browser"`, the router validates and watches three SDK assets under `lib/titan-browser/0.6/`: `analysis-target`, `absent-modules`, and `titan.a`. The packaged VSIX ships its own pack at the same relative path; an explicit `compiler_root` uses its own pack exclusively.
 
-The compiler bridge keeps one validated browser analysis handle per worker and supplies it to saved analysis, topology resolution, cache validation, rename preflight, and private completion. A default browser worker registers the executable's bare `titan` support table without opening its native standard-library inventory. Analysis reads Wasm type metadata directly and activates the lazy Emscripten 6.0.13 probe path only for sources that contain foreign C declarations, confining any missing-toolchain error to those files.
+The compiler bridge keeps one validated browser analysis handle per worker and supplies it to saved analysis, topology resolution, cache validation, rename preflight, and private completion. A default browser worker registers the executable's bare `titan` support table without opening its native standard-library inventory. Analysis reads Wasm type metadata directly and activates the lazy `wasi-sdk` 34 probe path only for sources that contain foreign C declarations, confining any missing-toolchain error to those files.
 
 ## One production composition path
 

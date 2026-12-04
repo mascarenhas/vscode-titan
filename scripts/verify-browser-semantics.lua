@@ -25,20 +25,18 @@ local resolver = driver.new_resolver_context({
 local _, _, _, provider = driver.find_static_interface("", "titan.browser", resolver)
 assert(provider and provider.archive == accepted.provider_file, "titan.a: missing its browser interface")
 local expected = {
-    "titan.async", "titan.browser", "titan.coroutine", "titan.gc", "titan.http",
-    "titan.io", "titan.iteration", "titan.json", "titan.lua", "titan.math",
-    "titan.os", "titan.path", "titan.peg", "titan.protobuf", "titan.reflect",
-    "titan.string", "titan.test", "titan.timer", "titan.transfer", "titan.url", "titan.websocket",
+    "titan.async", "titan.browser", "titan.coroutine", "titan.fs", "titan.gc",
+    "titan.http", "titan.io", "titan.iteration", "titan.json", "titan.lua",
+    "titan.math", "titan.os", "titan.path", "titan.peg", "titan.protobuf",
+    "titan.reflect", "titan.sqlite3", "titan.string", "titan.test", "titan.thread",
+    "titan.timer", "titan.transfer", "titan.url", "titan.websocket",
 }
 assert(table.concat(provider.key_order, " ") == table.concat(expected, " "),
     "browser semantic pack is not the complete standard provider")
 assert(driver.close_resolver_context(resolver))
 local absent = {
-    "titan.fs\trequires a filesystem",
     "titan.net\trequires native sockets",
-    "titan.sqlite3\trequires the native SQLite library",
     "titan.ssl\trequires OpenSSL and native sockets",
-    "titan.thread\trequires OS threads",
     "titan.uv\trequires libuv",
     "",
 }

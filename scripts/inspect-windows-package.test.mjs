@@ -3,7 +3,8 @@ import test from "node:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { inspectPackage, validateImports, packageImages } from "./inspect-windows-package.mjs";
+import { inspectPackage, validateImports, packageImages, packageImagesForRuntimeDlls } from "./inspect-windows-package.mjs";
+import { runtimeDllsForOpenSsl } from "./build-windows.mjs";
 
 const pe = "Format: COFF-x86-64\nArch: x86_64\n";
 test("Windows package inspection validates required SDK headers and permits unrelated installed headers", async (context) => {
@@ -31,7 +32,17 @@ test("delivered images use the controlled Lua/native DLLs and Windows APIs", () 
   assert.equal(packageImages.length, 12);
   assert(packageImages.includes("dist/titan/lib/lua/5.5/luv.dll"));
   assert(packageImages.includes("bin/lua55.dll"));
+  assert(packageImages.includes("bin/libssl-4-x64.dll"));
+  assert(packageImages.includes("bin/libcrypto-4-x64.dll"));
   assert(!packageImages.includes("bin/lua-5.5.1.dll"));
+  const openSsl3Dlls = runtimeDllsForOpenSsl(["libssl-3-x64.dll", "libcrypto-3-x64.dll"]);
+  assert(packageImagesForRuntimeDlls(openSsl3Dlls).includes("bin/libssl-3-x64.dll"));
+  assert.deepEqual(validateImports("titan.dll", pe + "Import {\n Name: libssl-4-x64.dll\n}\nImport {\n Name: libcrypto-4-x64.dll\n}\n"),
+    ["libssl-4-x64.dll", "libcrypto-4-x64.dll"]);
+  assert.throws(() => validateImports("titan.dll", pe + "Import {\n Name: libssl-3-x64.dll\n}\n"),
+    /unreviewed runtime dependency libssl-3-x64.dll/);
+  assert.deepEqual(validateImports("titan.dll", pe + "Import {\n Name: libssl-3-x64.dll\n}\n", openSsl3Dlls),
+    ["libssl-3-x64.dll"]);
 });
 test("unreviewed compiler runtimes and wrong architecture fail inspection", () => {
   for (const library of ["lua-5.5.1.dll", "libc++.dll", "libgcc_s_seh-1.dll", "msys-2.0.dll", "libwinpthread-1.dll", "VCRUNTIME140.dll"])

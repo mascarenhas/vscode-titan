@@ -11,7 +11,8 @@ export const semanticDirectory = `lib/titan-browser/${titanLibrarySeries}`;
 export const semanticFiles = ["absent-modules", "analysis-target", "titan.a"];
 export const semanticNotices = ["LICENSE", "LICENSES/go-LICENSE", "LICENSES/lpeg-LICENSE",
   "LICENSES/lpeg-patterns-LICENSE", "LICENSES/lpeglabel-LICENSE", "LICENSES/lua-LICENSE",
-  "LICENSES/ta-regex-LICENSE", "THIRD_PARTY_NOTICES.md"];
+  "LICENSES/sqlite3-LICENSE", "LICENSES/ta-regex-LICENSE", "LICENSES/uwasi-LICENSE",
+  "THIRD_PARTY_NOTICES.md"];
 const semanticPaths = semanticFiles.map((name) => `${semanticDirectory}/${name}`);
 const noticePaths = semanticNotices.map((name) => `share/titan/${name}`);
 const payloadPaths = [...semanticPaths, ...noticePaths];
@@ -88,7 +89,6 @@ export function verifyBrowserCompanion(bytes, { tag, packSha256, rockSha256, com
   const manifest = {
     abi: "2",
     build_profile: profile,
-    emscripten_version: "6.0.13",
     files,
     language_server_api: 1,
     library_version: titanLibrarySeries,
@@ -96,7 +96,8 @@ export function verifyBrowserCompanion(bytes, { tag, packSha256, rockSha256, com
     sdk_digests: files.slice(0, semanticFiles.length).map(({ path, sha256 }) => ({ path, sha256 })),
     source_rock: { name: `titan-${release}-1.src.rock`, sha256: rockSha256 },
     tag,
-    titan_commit: commit
+    titan_commit: commit,
+    wasi_sdk_version: "34"
   };
   assert(members.get("manifest.json").equals(Buffer.from(`${JSON.stringify(manifest)}\n`)),
     "browser companion manifest disagrees with the exact release pair, SDK inventory or build profile");
