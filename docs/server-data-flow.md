@@ -6,10 +6,10 @@ Language-server state inside a Titan compiler process is process-wide: the embed
 
 `main` in [`src/titan_language_server.titan`](../src/titan_language_server.titan) parses CLI flags into an immutable `Options` record and selects one of two modes:
 
-- **Router mode** (default) runs `run` in [`src/server/router/router.titan`](../src/server/router/router.titan). It owns the client stdio stream, tracks workspace folders, resolves each document to its most specific root, and supervises one **worker** process per active root. The router loads zero compiler Lua modules.
-- **Worker mode** (`--worker --root PATH`) changes its working directory to the canonical root, locks its SDK (`--compiler-root PREFIX`) and analysis target (`--target native` or `--target browser`) before loading compiler Lua, sets `TITAN_PREFIX` for probe-cache isolation, and binds one `application.Application` to framed stdio through `protocol.run`.
+- **Router mode** (default, optionally with repeatable `--exclude-child-root PATH` flags to seed router-level child exclusions) runs `run` in [`src/server/router/router.titan`](../src/server/router/router.titan). It owns the client stdio stream, tracks workspace folders, resolves each document to its most specific root, and supervises one **worker** process per active root. The router loads zero compiler Lua modules.
+- **Worker mode** (`--worker --root PATH`) changes its working directory to the canonical root, locks its SDK (`--compiler-root PREFIX`), analysis target (`--target native` or `--target browser`), and repeatable `--exclude-child-root PATH` boundaries before loading compiler Lua, sets `TITAN_PREFIX` for probe-cache isolation, and binds one `application.Application` to framed stdio through `protocol.run`.
 
-Both modes configure structured stderr logging via `logging.start` with `defer logging.close()`. Inside `serve`, named arguments on `protocol.run` and Titan bound methods (`server:start_indexing`, `server:on_document`, `server:capture_completion`) wire the application directly to the protocol loop without boilerplate forwarding closures:
+Both modes configure structured stderr logging via `logging.start` with `defer logging.close()`. Inside `serve`, named arguments on `protocol.run` and Titan bound methods (`server:on_document`, `server:capture_completion`, `server:capture_hover`) wire the application directly to the protocol loop without boilerplate forwarding closures, while `initialized_handler` merges any `initializationOptions.excludedChildRoots` before calling `server:start_indexing()`:
 
 ```titan
 local record Options
@@ -18,19 +18,20 @@ local record Options
   const compiler_root: string?
   const print_paths: boolean
   const target: string?
+  const excluded_child_roots: {string}
 end
 
-local function serve(root: string): integer
+local function serve(root: string, excluded_child_roots: {string}): integer
   -- ...
   do
-    local server = application.create(root)
+    project_loader.set_excluded_child_roots(excluded_child_roots)
+    local server = application.create(root, nil, nil, excluded_child_roots)
     defer server:close()
     -- ...
     return protocol.run {
       source = os.stdin,
       target = os.stdout,
       -- ...
-      initialized_handler = server:start_indexing,
       shutdown_handler = server:stop_diagnostics,
       document_handler = server:on_document,
       completion_capture = server:capture_completion,
@@ -94,6 +95,16 @@ end
 Because both the client message loop (`run`) and the background housekeeping Task (`Router:run_housekeeping`) can inspect or stop a root's worker, every worker state mutation executes inside `Slot:begin_transition()` paired with `defer slot:end_transition()`. A competing caller suspends on `slot.token` until the active transition settles. When a worker is detached during a restart or failure, the router appends it to `self.retired` *before* any suspension point so a shutdown that cancels housekeeping closes every retired child process and relay Task.
 
 `load` and `sdk_identity` in [`src/server/root_settings.titan`](../src/server/root_settings.titan) record each root's settings fingerprint and the stat tuple of the SDK files that select its compiler. The router re-observes them at most once per second on both the routing path and the housekeeping sweep, and immediately across all roots on `workspace/didChangeConfiguration`. A settings or SDK change drains forwarded requests for a bounded window, stops that root's worker, launches a replacement with the accepted selection, and replays open editor buffers without affecting other roots. Removing a workspace folder releases the root while leaving its warm worker alive (`Router:remove_root`) until idle timeout or worker-cap eviction stops it. A tracked `titan-config.lua` edit that leaves `compiler_root` and `target` unchanged triggers zero restarts; the worker reloads those project fields on its own scan.
+
+### Ancestor exclusion handoff
+
+Nested browser roots must never compete over generated binding outputs inside a child workspace. Exclusion boundaries cross three layers from the editor down to each worker:
+
+1. **VS Code client topology:** When starting or reconciling workspace clients, `TitanClientManager.synchronizeClients` and `TitanClientManager.startClient` in [`src/extension/extension.ts`](../src/extension/extension.ts) resolve every open folder's physical root and call `descendantWorkspaceRoots` in [`src/extension/clientConfig.ts`](../src/extension/clientConfig.ts). Each enclosing client receives its strict physical descendants in `initializationOptions.excludedChildRoots` (`createInitializationOptions`); adding or removing a nested folder stops enclosing clients first so old sessions relinquish their subtree before a child client starts.
+2. **Router launch arguments:** `Router:capture_initialize` in [`src/server/router/client_routing.titan`](../src/server/router/client_routing.titan) canonicalizes `initializationOptions.excludedChildRoots` (combined with CLI `--exclude-child-root` entries in `LaunchOptions.excluded_child_roots`). Whenever `Router:start_worker` launches a worker, `Router:excluded_children_for` in [`src/server/router/worker_lifecycle.titan`](../src/server/router/worker_lifecycle.titan) merges those client exclusions with every claimed or live strict descendant in the router's root registry, sorts them deterministically, and passes each as `--exclude-child-root`.
+3. **Asynchronous generation-fenced handoff:** Adding a nested folder (`Router:on_folders`), discovering a nested `titan-config.lua` (`Router:owner_root`), or starting a child worker (`Router:start_worker`) must strip write authority from any already-running ancestor before the child acts. Discovery callbacks enqueue the child path through `Router:enqueue_exclusion_sync`, drained asynchronously by `Router:drain_exclusion_syncs` so a worker's stdout notification listener never blocks its own reader Task. `Router:sync_ancestor_exclusions` walks live ancestors deepest-first (keeping `Slot:begin_transition` acquisitions strictly bottom-up and cycle-free) and sends `titan/setExcludedChildRoots` with `EXCLUSION_SYNC_TIMEOUT_MILLISECONDS`.
+
+Inside the ancestor worker, `set_excluded_child_roots_request` in [`src/titan_language_server.titan`](../src/titan_language_server.titan) invokes `Application:set_excluded_child_roots` ([`src/server/application/application.titan`](../src/server/application/application.titan)), which updates `project_loader` and `Service`, joins any in-flight refresh, and runs a boundary-reconciling scan before replying. If the ancestor refuses or fails to answer while still at the captured `(generation, worker)`, the router logs `router.exclude_sync_failed`, immediately kills and awaits OS process exit via `Router:kill_worker_locked` (`WorkerProcess:terminate` in [`src/server/worker_process.titan`](../src/server/worker_process.titan)), and marks the ancestor slot failed (`Router:fail_slot`) before granting child authority.
 
 ## Supervising child worker processes
 
@@ -222,7 +233,7 @@ Both the loader and independent rename preflight map normalized settings into na
 
 Both `router.run` and `protocol.run` read `Content-Length`-framed JSON-RPC from stdin and write framed replies exclusively to stdout through one writer Task. The router reuses `protocol.new_input_queue`, `protocol.read_messages`, `protocol.write_messages`, and `response_queue.ResponseQueue`, forwarding original client request bytes after decoding only the routing fields. [Chapter 2](protocol-and-concurrency.md) covers framing limits, `wire` encoding, queue backpressure, and outbound request ownership in detail.
 
-Both modes answer `initialize` through `lifecycle.Lifecycle` ([`src/server/lifecycle.titan`](../src/server/lifecycle.titan)), with workspace-folder support enabled solely in the router. `lsp.client_capabilities` ([`src/server/lsp_types.titan`](../src/server/lsp_types.titan)) parses `window.workDoneProgress` and `initializationOptions.pullDiagnostics` once at initialization so the router advertises the exact capabilities its workers expect.
+Both modes answer `initialize` through `lifecycle.Lifecycle` ([`src/server/lifecycle.titan`](../src/server/lifecycle.titan)), advertising `implementationProvider: true` alongside saved navigation and enabling workspace-folder support solely in the router. `lsp.client_capabilities` ([`src/server/lsp_types.titan`](../src/server/lsp_types.titan)) parses `window.workDoneProgress`, `initializationOptions.pullDiagnostics`, and `initializationOptions.excludedChildRoots` once at initialization so the router advertises the exact capabilities its workers expect and a worker can merge client exclusions before its first scan. The router canonicalizes its own copy of `excludedChildRoots` in `Router:capture_initialize`.
 
 ### Session indexing status aggregation
 

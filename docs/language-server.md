@@ -50,13 +50,17 @@ export TITAN_LS_LUA_CPATH="$TITAN_ROOT/lib/lua/5.5/?.so"
 Supported command-line options (`parse_options` in
 [`src/titan_language_server.titan`](../src/titan_language_server.titan)):
 
-- **Default (no arguments):** Runs the multi-root LSP router over stdio.
+- **Default (`[--exclude-child-root PATH]...`):** Runs the multi-root LSP router
+  over stdio. Optional repeatable `--exclude-child-root` arguments seed
+  router-level child exclusions for strict descendant workspace folders.
 - **`--print-paths` (`[--compiler-root PATH]`):** Prints resolved
   `package.path=...` and `package.cpath=...` to stdout and exits `0` without
   starting an LSP session.
-- **`--worker --root PATH [--compiler-root PATH] [--target native|browser]`:**
+- **`--worker --root PATH [--compiler-root PATH] [--target native|browser] [--exclude-child-root PATH]...`:**
   Internal single-root mode spawned by the router; clients always launch the
-  default router mode.
+  default router mode. Repeatable `--exclude-child-root` arguments exclude
+  strict descendant workspace folders from a parent worker's binding-generation
+  ownership.
 
 ### Stdout framing and stderr logging
 
@@ -75,10 +79,11 @@ the JSON-RPC stream.
 ## Connecting an LSP client
 
 Launch `titan-language-server` over stdio with UTF-16 position encoding
-(`positionEncoding: "utf-16"`). The server advertises definition, references,
-rename, hover, folding ranges, unsaved-buffer completion (trigger characters `.`
-and `:`, full document sync with `save.includeText: false`), pull diagnostics
-(unless disabled), and dynamic workspace folders (`initialize_result` in
+(`positionEncoding: "utf-16"`). The server advertises definition, implementation
+(`textDocument/implementation`), references, rename, hover, folding ranges,
+unsaved-buffer completion (trigger characters `.` and `:`, full document sync
+with `save.includeText: false`), pull diagnostics (unless disabled), and dynamic
+workspace folders (`initialize_result` in
 [`src/server/lifecycle.titan`](../src/server/lifecycle.titan)).
 
 ### `initializationOptions`
@@ -92,6 +97,7 @@ Pass optional session settings inside `initialize.params.initializationOptions`:
 | `trustedRoots` | `string[]` | `[]` | Absolute directory paths whose roots may honor `compiler_root`, merged with `TITAN_LS_TRUSTED_ROOTS` |
 | `maxWorkers` | `integer` | `4` (or `TITAN_LS_MAX_WORKERS`) | Positive cap on simultaneous live workers |
 | `idleTimeoutSeconds` | `number` | `600` | Seconds of idleness before an idle worker is evicted (fractional values accepted) |
+| `excludedChildRoots` | `string[]` | `[]` | Absolute directory paths of strict descendant workspace folders owned by separate LSP client sessions; forwarded as `--exclude-child-root` so an enclosing browser-target worker never writes or deletes generated binding outputs inside a child folder |
 
 ### Indexing progress and readiness
 
@@ -145,6 +151,12 @@ SQLite index, watchers, and caches.
   `titan-config.lua`. A nested project isolates into its own worker without
   restarting an outer workspace folder, and an outer container directory (such
   as a monorepo root) spawns no worker until it directly owns a document.
+- **Ancestor exclusion handoff:** Before starting a worker for a newly added or
+  discovered nested root, the router updates exclusion boundaries on every live
+  ancestor worker so the parent finishes any in-flight refresh and relinquishes
+  binding-generation authority for that subtree. An ancestor that fails to
+  acknowledge or times out is stopped and marked failed before the child worker
+  starts; see [ancestor exclusion handoff](server-data-flow.md#ancestor-exclusion-handoff).
 - **Unowned documents:** A document with no containing root and no ancestor
   `titan-config.lua` has its notifications dropped and its requests rejected
   with an error naming the file.
@@ -193,6 +205,12 @@ root. Native and browser (`target = "browser"`) roots run side-by-side inside
 the same router session. See
 [project configuration](vscode-extension.md#project-configuration) for all
 `titan-config.lua` fields and browser-root requirements.
+
+In standalone sessions, browser roots using a Titan `0.6.4`+ SDK run the same
+automatic `.d.ts` binding synchronization, watching, diagnostics, safe orphan
+cleanup, `.d.ts` definition routing, and `.browser.titan` implementation routing
+as the VS Code extension, and degrade cleanly to a no-op on older SDKs. See
+[Browser roots](vscode-extension.md#browser-roots).
 
 ### Trust policy and SDK validation
 

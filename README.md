@@ -3,7 +3,7 @@
 This repository provides the VS Code extension and the standalone stdio
 language server for the
 [Titan programming language](https://github.com/mascarenhas/titan). The server
-is written in Titan (~30,000 lines) and speaks standard `Content-Length`-framed
+is written in Titan (~35,700 lines) and speaks standard `Content-Length`-framed
 JSON-RPC over stdio. A bundled, skills-only Codex plugin queries the same
 executable; see [Codex Plugin and Query Client](docs/codex.md).
 
@@ -36,16 +36,21 @@ Out of the box, the extension provides:
 
 - Syntax highlighting for `.titan` files, including `foreign` types and
   unprefixed C types inside `foreign function` declarations.
-- Saved-file go-to-definition, references, rename (with shorthand-preserving
-  multi-part union rename), folding, hover, and compiler diagnostics in
-  **Problems**.
+- Saved-file go-to-definition, go-to-implementation, references, rename (with
+  shorthand-preserving multi-part union rename), folding, hover, and compiler
+  diagnostics in **Problems**.
 - Unsaved-buffer completion triggered by `.` and `:` (with named callable
   signatures and editable call placeholders) and live hover following edits
   after completion.
 - LDoc-style module and declaration documentation in hover and completion, with
   links into the Titan manual.
 - Native and browser (`target = "browser"`) typechecking in separate roots of
-  one workspace.
+  one workspace. With Titan `0.6.4` or newer compilers, browser roots also watch
+  `.d.ts` files and keep generated `.browser.titan` and `.bindings.mjs` bindings
+  synchronized (skipped automatically on older compilers). **Go to Definition**
+  opens the source `.d.ts` declaration, **Go to Implementation** opens the
+  generated `.browser.titan` module, and hover displays the generated
+  provenance.
 - Module-local hover and references for `foreign import` C namespaces (`ffi`).
 
 Projects default to `./src` and `target = "native"`. Add an optional
