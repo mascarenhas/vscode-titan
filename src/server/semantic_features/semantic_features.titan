@@ -275,37 +275,30 @@ local function resolve_dts_origin_location(
     excluded_children = dts_domain.excluded_child_roots
     nested_configs = dts_domain.nested_config_boundaries
 
-    -- Find owning writable root for definition_filename (longest prefix match).
-    local owner: dts_sync.WritableRoot? = nil
-    local best_len = 0
-    for i = 1, #dts_domain.writable_roots do
-      local sr = dts_domain.writable_roots[i]
-      if source_text.path_within(sr.lexical, definition_filename) and
-         (owner == nil or #sr.lexical > best_len) then
-        owner = sr
-        best_len = #sr.lexical
-      end
-    end
+    local owner?, owner_rel? = dts_sync.match_writable_root(
+      definition_filename, dts_domain.writable_roots)
 
     if db_input_path ~= nil then
       candidates[#candidates + 1] = db_input_path
     end
-    if owner ~= nil then
-      local def_dir = source_text.parent_directory(definition_filename)
+    if owner ~= nil and owner_rel ~= nil then
       local rel_dir = ""
-      if def_dir ~= owner.lexical then
-        local prefix = owner.lexical
-        if strings.sub(prefix, -1) ~= "/" then prefix = prefix .. "/" end
-        if strings.sub(def_dir, 1, #prefix) == prefix then
-          rel_dir = strings.sub(def_dir, #prefix + 1)
+      local last_slash = 0
+      for pos = #owner_rel, 1, -1 do
+        if strings.byte(owner_rel, pos) == 47 then
+          last_slash = pos
+          break
         end
+      end
+      if last_slash > 1 then
+        rel_dir = strings.sub(owner_rel, 1, last_slash - 1)
       end
       local logical_target? = resolve_logical_relative(rel_dir, origin.rel_path)
       if logical_target ~= nil then
         candidates[#candidates + 1] = source_text.join_path(owner.lexical, logical_target)
         for i = 1, #dts_domain.writable_roots do
           local sr = dts_domain.writable_roots[i]
-          if sr.lexical ~= owner.lexical then
+          if sr.canonical ~= owner.canonical then
             candidates[#candidates + 1] = source_text.join_path(sr.lexical, logical_target)
           end
         end
@@ -406,25 +399,19 @@ function Features:definition(filename: string,
       local domain? = self.dts_domain
       if domain ~= nil then
         -- Compute logical target for cross-root dts_inputs lookup before leaving DB.
-        local owner: dts_sync.WritableRoot? = nil
-        local best_len = 0
-        for i = 1, #domain.writable_roots do
-          local sr = domain.writable_roots[i]
-          if source_text.path_within(sr.lexical, definition.filename) and
-             (owner == nil or #sr.lexical > best_len) then
-            owner = sr
-            best_len = #sr.lexical
-          end
-        end
-        if owner ~= nil then
-          local def_dir = source_text.parent_directory(definition.filename)
+        local owner?, owner_rel? = dts_sync.match_writable_root(
+          definition.filename, domain.writable_roots)
+        if owner ~= nil and owner_rel ~= nil then
           local rel_dir = ""
-          if def_dir ~= owner.lexical then
-            local prefix = owner.lexical
-            if strings.sub(prefix, -1) ~= "/" then prefix = prefix .. "/" end
-            if strings.sub(def_dir, 1, #prefix) == prefix then
-              rel_dir = strings.sub(def_dir, #prefix + 1)
+          local last_slash = 0
+          for pos = #owner_rel, 1, -1 do
+            if strings.byte(owner_rel, pos) == 47 then
+              last_slash = pos
+              break
             end
+          end
+          if last_slash > 1 then
+            rel_dir = strings.sub(owner_rel, 1, last_slash - 1)
           end
           local logical_target? = resolve_logical_relative(rel_dir, origin.rel_path)
           if logical_target ~= nil then

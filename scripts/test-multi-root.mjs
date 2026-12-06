@@ -4353,6 +4353,133 @@ async function testDtsBindgenEndToEnd() {
     await parentSession.abort();
     await childSession.abort();
   }
+
+  // Part C (VSC-C1 + VSC-C9): Live SHARED-ROUTER authority transfer!
+  // One router process starts with browser parent, dynamically adds config-less child
+  // folder via didChangeWorkspaceFolders, acknowledges titan/setExcludedChildRoots on
+  // the live parent worker, and verifies parent regenerates its own .d.ts while leaving
+  // child untouched and activating the child worker cleanly.
+  const sharedParent = path.join(base, "shared-parent");
+  const sharedSub = path.join(sharedParent, "sub");
+  const sharedSubSrc = path.join(sharedSub, "src");
+  await mkdir(sharedSubSrc, { recursive: true });
+  await writeFile(path.join(sharedParent, "titan-config.lua"),
+    `include = { "." }\nsource_module_roots = { "." }\ncompiler_root = ${luaString(full)}\ntarget = "browser"\n`,
+    "utf8");
+  const sharedAppDts = path.join(sharedParent, "app.d.ts");
+  const sharedMain = path.join(sharedParent, "main.browser.titan");
+  await writeFile(sharedAppDts,
+    "interface App {\n  ping(): number;\n}\n/** @titan-root roots.app */\ndeclare const app: App;\n",
+    "utf8");
+  await writeFile(sharedMain, 'local app = import "app"\nfunction go(): float return app.app():ping() end\n', "utf8");
+  const sharedSession = new Session(launch(sharedParent, "debug"));
+  try {
+    await sharedSession.initialize({
+      workspaceFolders: [{ uri: uri(sharedParent), name: "shared-parent" }],
+      initializationOptions: { trustedRoots: [sharedParent] }
+    });
+    sharedSession.notify("initialized", {});
+    const s1 = await pollSettled(sharedSession, 1, "shared router parent did not settle");
+    assertReady(s1, sharedParent, "shared router parent");
+    const r1 = await pullDiagnostics(sharedSession, uri(sharedMain));
+    assert.deepEqual(r1.items, [], `unexpected shared-parent initial diagnostics: ${JSON.stringify(r1.items)}`);
+    assert.ok(await exists(path.join(sharedParent, "app.browser.titan")),
+      "shared-router parent did not generate initial app.browser.titan");
+
+    // Add config-less child folder dynamically -> triggers sync_ancestor_exclusions ACK on live parent!
+    sharedSession.notify("workspace/didChangeWorkspaceFolders", {
+      event: {
+        added: [{ uri: uri(sharedSub), name: "shared-sub" }],
+        removed: []
+      }
+    });
+
+    // Create .d.ts inside child and edit parent app.d.ts to force parent regeneration.
+    const subDts = path.join(sharedSub, "sub_api.d.ts");
+    const subMain = path.join(sharedSubSrc, "main.titan");
+    await writeFile(subDts,
+      "interface SubApi {\n  nope(): number;\n}\n/** @titan-root roots.sub */\ndeclare const subApi: SubApi;\n",
+      "utf8");
+    await writeFile(subMain, "function sub_ok(): integer return 7 end\n", "utf8");
+    await writeFile(sharedAppDts,
+      "interface App {\n  ping(): number;\n  pong(): number;\n}\n/** @titan-root roots.app */\ndeclare const app: App;\n",
+      "utf8");
+    await poll(
+      "shared-router parent did not regenerate app.browser.titan after child folder addition",
+      async () => {
+        const report = await pullDiagnostics(sharedSession, uri(sharedMain));
+        if (report.items.length !== 0) return { rejected: report.items };
+        const gen = await readFile(path.join(sharedParent, "app.browser.titan"), "utf8");
+        if (gen.includes("function App:pong")) return { accepted: true };
+        return { rejected: "pong not yet generated" };
+      },
+      15_000
+    );
+
+    const subReport = await pullDiagnostics(sharedSession, uri(subMain));
+    assert.deepEqual(subReport.items, [],
+      `unexpected shared-sub diagnostics: ${JSON.stringify(subReport.items)}`);
+    assert.equal(await exists(path.join(sharedSub, "sub_api.browser.titan")), false,
+      "shared-router parent wrote sub_api.browser.titan inside dynamically added child folder!");
+    assert.equal(await exists(path.join(sharedSub, "sub_api.bindings.mjs")), false,
+      "shared-router parent wrote sub_api.bindings.mjs inside dynamically added child folder!");
+
+    await sharedSession.shutdown();
+  } finally {
+    await sharedSession.abort();
+  }
+
+  // Part D (VSC-C1): Direct --worker mode honors initializationOptions.excludedChildRoots
+  // even without --exclude-child-root CLI arguments!
+  const directParent = path.join(base, "direct-worker-parent");
+  const directChild = path.join(directParent, "child");
+  await mkdir(directChild, { recursive: true });
+  await writeFile(path.join(directParent, "titan-config.lua"),
+    `include = { "." }\nsource_module_roots = { "." }\ncompiler_root = ${luaString(full)}\ntarget = "browser"\n`,
+    "utf8");
+  await writeFile(path.join(directParent, "own.d.ts"),
+    "interface OwnApi {\n  ownFn(): number;\n}\n/** @titan-root roots.own */\ndeclare const ownApi: OwnApi;\n",
+    "utf8");
+  const directMain = path.join(directParent, "main.browser.titan");
+  await writeFile(directMain, 'local own = import "own"\nfunction run(): float return own.own_api():own_fn() end\n', "utf8");
+  await writeFile(path.join(directChild, "secret.d.ts"),
+    "interface SecretApi {\n  secretFn(): number;\n}\n/** @titan-root roots.secret */\ndeclare const secretApi: SecretApi;\n",
+    "utf8");
+  const directChildProc = spawn(
+    path.resolve(process.argv[2]),
+    ["--worker", "--root", directParent, "--target", "browser"],
+    {
+      cwd: directParent,
+      env: { ...process.env, TITAN_LANGUAGE_SERVER_LOG_LEVEL: "debug" },
+      stdio: ["pipe", "pipe", "pipe"]
+    }
+  );
+  const directSession = new Session(directChildProc);
+  try {
+    const workerInfo = await directSession.responses.read(15_000);
+    assert.equal(workerInfo.method, "titan/workerInfo",
+      `expected initial titan/workerInfo from direct --worker, got ${JSON.stringify(workerInfo)}`);
+    await directSession.initialize({
+      workspaceFolders: [{ uri: uri(directParent), name: "direct-parent" }],
+      initializationOptions: {
+        trustedRoots: [directParent],
+        excludedChildRoots: [directChild]
+      }
+    });
+    directSession.notify("initialized", {});
+    const dReport = await pullDiagnostics(directSession, uri(directMain));
+    assert.deepEqual(dReport.items, [],
+      `unexpected direct --worker diagnostics: ${JSON.stringify(dReport.items)}`);
+    assert.ok(await exists(path.join(directParent, "own.browser.titan")),
+      "direct --worker did not generate own.browser.titan");
+    assert.equal(await exists(path.join(directChild, "secret.browser.titan")), false,
+      "direct --worker ignored initializationOptions.excludedChildRoots and wrote inside child!");
+    assert.equal(await exists(path.join(directChild, "secret.bindings.mjs")), false,
+      "direct --worker ignored initializationOptions.excludedChildRoots and wrote bindings inside child!");
+    await directSession.shutdown();
+  } finally {
+    await directSession.abort();
+  }
 }
 
 // These cases prove symlink semantics: a farmed SDK is a tree of links into the

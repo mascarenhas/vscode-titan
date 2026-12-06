@@ -31,6 +31,7 @@ local const CRASH_WINDOW_MILLISECONDS = 60000
 local const CRASH_LIMIT = 3
 local const ACTIVATION_TIMEOUT_MILLISECONDS = 60000
 local const SHUTDOWN_TIMEOUT_MILLISECONDS = 15000
+local const EXCLUSION_SYNC_TIMEOUT_MILLISECONDS = 15000
 local const REVALIDATE_INTERVAL_MILLISECONDS = 1000
 local const DRAIN_TIMEOUT_MILLISECONDS = 5000
 local const DRAIN_POLL_MILLISECONDS = 20
@@ -128,7 +129,7 @@ record Slot
   -- A timed-out replay is not retried against that same worker.
   local replay_unavailable_generation: integer
   local transitioning: boolean
-  local waiter: async.Task?
+  local const waiters: {async.Task}
   local const token: async.ResumeToken
 end
 
@@ -139,6 +140,7 @@ record LaunchOptions
   const probe_prefix: string?
   const titan_root: string?
   const excluded_child_roots: {string}?
+  const exclusion_sync_timeout_ms: integer?
 end
 
 --- Router session state: roots, workers, overlays, and request ownership.
@@ -166,6 +168,9 @@ record Router
   local next_outbound: integer
   local initial_activated: boolean
   local housekeeping: async.Task<|nil, value|>?
+  local exclusion_sync_task: async.Task<|nil, value|>?
+  local pending_exclusion_syncs: {string}
+  local pending_exclusion_set: {string: boolean}
   local const unowned_logged: {string: boolean}
   -- Memoized nearest-ancestor configuration per owner root and directory.
   local discovered: {string: string}
@@ -226,6 +231,7 @@ local function Router:slot_for_root(entry: roots.Root): Slot
     replay_diagnostics = false,
     replay_unavailable_generation = 0,
     transitioning = false,
+    waiters = {},
     token = async.ResumeToken("server.router.slot"),
   }
   self.slots[entry.path] = slot
@@ -290,11 +296,13 @@ function create(options: LaunchOptions, output: response_queue.ResponseQueue): R
     next_use = 1,
     next_outbound = 1,
     initial_activated = false,
+    indexing_generation = 0,
+    initial_pending = true,
+    pending_exclusion_syncs = {},
+    pending_exclusion_set = {},
     unowned_logged = {},
     discovered = {},
     closed = false,
-    indexing_generation = 0,
-    initial_pending = true,
   }
 end
 

@@ -204,6 +204,7 @@ local function serve(root: string, excluded_child_roots: {string}): integer
     local server = application.create(root, nil, nil, excluded_child_roots)
     defer server:close()
     local diagnostic_listener: diagnostics.Listener?
+    local capabilities_reader: lsp.CapabilitiesReader? = nil
     return protocol.run {
       source = os.stdin,
       target = os.stdout,
@@ -222,7 +223,17 @@ local function serve(root: string, excluded_child_roots: {string}): integer
         end
         return server:handle(request)
       end,
-      initialized_handler = server:start_indexing,
+      initialized_handler = function ()
+        -- Direct --worker mode also honors initializationOptions.excludedChildRoots
+        -- before the first project scan begins (VSC-C1, D §6).
+        if capabilities_reader ~= nil then
+          local caps? = capabilities_reader()
+          if caps ~= nil and caps.excluded_child_roots ~= nil then
+            server:merge_excluded_child_roots(caps.excluded_child_roots)
+          end
+        end
+        server:start_indexing()
+      end,
       notification_binder = function (sink: protocol.NotificationSink)
         server:set_indexing_listener(function (status: indexing_status.Status)
           sink(indexing_status.notification(status))
@@ -239,6 +250,7 @@ local function serve(root: string, excluded_child_roots: {string}): integer
       startup_notification = wire.encode(info_envelope()),
       client_binder = function (requests: outbound_requests.OutboundRequests,
                                 capabilities: lsp.CapabilitiesReader)
+        capabilities_reader = capabilities
         server:set_client_channel(requests, capabilities)
       end,
     }

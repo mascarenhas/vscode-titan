@@ -159,6 +159,17 @@ local function fixture_router(base: string): router.Router
   }, response_queue.create())
 end
 
+local function fixture_router_with_exclusion_timeout(
+    base: string, timeout_ms: integer): router.Router
+  local executable? = os.getenv("TITAN_ROUTER_WORKER_FIXTURE")
+  test.assert(executable ~= nil, "TITAN_ROUTER_WORKER_FIXTURE is required")
+  return router.create(router.LaunchOptions {
+    executable = executable, root = base,
+    probe_prefix = base .. "/probe",
+    exclusion_sync_timeout_ms = timeout_ms,
+  }, response_queue.create())
+end
+
 local function add_root(subject: router.Router, base: string,
                         mode: string): router.Slot
   local root = base .. "/" .. mode
@@ -1015,5 +1026,85 @@ function test_router_exited_replay_settles_unavailable_without_retry(_context: t
     subject:reconcile()
     test.assert(slot.worker == nil and not slot.replay_diagnostics,
       "another client message retried the exited worker")
+  end)
+end
+
+-- VSC-C1: Parent diagnostic discovering a brand-new nested config inside
+-- WorkerProcess's stdout reader MUST NOT deadlock waiting for its own reply;
+-- the router drains exclusion sync outside the reader callback and gets a fast ACK.
+function test_router_parent_diagnostic_discovers_child_and_acks_exclusion_without_deadlock(
+    _context: test.Context)
+  with_root(function (base: string)
+    local subject = fixture_router(base)
+    defer subject:close()
+    local outer = add_root(subject, base, "nested-diagnostics")
+    -- Create nested child config on disk WITHOUT pre-registering it in subject.registry.
+    -- When outer publishes its initial diagnostic for outer/accept/main.titan inside
+    -- WorkerProcess:read_messages, owner_root discovers outer/accept live!
+    local child_dir = outer.root.path .. "/accept"
+    fs.mkdir(child_dir)
+    fs.write_file(child_dir .. "/titan-config.lua", 'include = { "." }\n')
+    fs.write_file(child_dir .. "/main.titan", "-- nested fixture\n")
+
+    test.assert(subject:activate(outer) ~= nil, "outer worker did not activate")
+    wait_ready(outer)
+    -- Wait for discovery + out-of-band exclusion handoff to complete promptly (< 5s, never 60s).
+    wait_until(function (): boolean
+      return subject.registry:find(child_dir) ~= nil and subject.exclusion_sync_task == nil
+    end)
+    test.assert(outer.worker ~= nil and router.state_name(outer.state) == "ready",
+      "outer worker died or stalled during diagnostic-triggered child discovery")
+    local params: wire.Object = {}
+    local outcome = outer.worker:request("textDocument/hover", params, 2000)
+    case outcome
+    when answered(count) then
+      test.assert((count as integer) >= 1,
+        "outer worker did not receive and ACK titan/setExcludedChildRoots outside reader callback")
+    else
+      raise "outer worker did not answer hover after exclusion handoff"
+    end
+  end)
+end
+
+-- VSC-C1: When a live ancestor refuses titan/setExcludedChildRoots, the router
+-- MUST kill and fail the ancestor BEFORE granting the child write authority.
+function test_router_refused_exclusion_handoff_kills_ancestor_before_child_starts(
+    _context: test.Context)
+  with_root(function (base: string)
+    local subject = fixture_router(base)
+    defer subject:close()
+    local outer = add_root(subject, base, "exclude-refuse")
+    test.assert(subject:activate(outer) ~= nil, "outer worker did not activate")
+    wait_ready(outer)
+    local inner = add_root(subject, outer.root.path, "accept")
+    -- Activating inner runs sync_ancestor_exclusions; outer rejects -> killed & failed!
+    test.assert(subject:activate(inner) ~= nil, "inner child worker did not activate")
+    wait_ready(inner)
+    test.assert(outer.worker == nil and router.state_name(outer.state) == "failed",
+      "ancestor that refused child exclusion was not killed and failed before child activation")
+    test.assert(outer.failure ~= nil and
+      strings.find(outer.failure, "rejected excluded child handoff", 1, true) ~= nil,
+      "ancestor failure message did not record rejected exclusion handoff")
+  end)
+end
+
+-- VSC-C1: When a live ancestor hangs on titan/setExcludedChildRoots, the router
+-- MUST time out, kill, and fail the unresponsive ancestor BEFORE child starts.
+function test_router_timed_out_exclusion_handoff_kills_unresponsive_ancestor(
+    _context: test.Context)
+  with_root(function (base: string)
+    local subject = fixture_router_with_exclusion_timeout(base, 250)
+    defer subject:close()
+    local outer = add_root(subject, base, "exclude-hang")
+    test.assert(subject:activate(outer) ~= nil, "outer worker did not activate")
+    wait_ready(outer)
+    local inner = add_root(subject, outer.root.path, "accept")
+    test.assert(subject:activate(inner) ~= nil, "inner child worker did not activate")
+    wait_ready(inner)
+    test.assert(outer.worker == nil and router.state_name(outer.state) == "failed",
+      "unresponsive ancestor was not killed and failed before child activation")
+    test.assert(outer.failure ~= nil and
+      strings.find(outer.failure, "excluded child handoff unavailable", 1, true) ~= nil,
+      "ancestor failure message did not record timed-out exclusion handoff")
   end)
 end
