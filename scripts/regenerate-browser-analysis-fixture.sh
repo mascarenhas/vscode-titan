@@ -114,7 +114,11 @@ mkdir "$work/reference"
 (
   cd "$work/members"
   for file in "${members[@]}"; do
-    "$objcopy" --strip-debug "$work/stdlib/titan/$file" "$file"
+    src="$work/stdlib/titan/$file"
+    if [[ ! -f "$src" && "$file" == browser*.o ]]; then
+      src="$work/stdlib/titan/browser/$file"
+    fi
+    "$objcopy" --strip-debug "$src" "$file"
   done
   "$ar" rcsD "$staged/sdk/$layout/titan.a" "${members[@]}"
 )
