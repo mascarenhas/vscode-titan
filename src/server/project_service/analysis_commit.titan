@@ -721,7 +721,8 @@ end
 
 local function Service:commit_or_raise(
     request: AnalysisRequest,
-    analysis: compiler_bridge.Analysis): RefreshReport
+    analysis: compiler_bridge.Analysis,
+    prepared: PreparedScan): RefreshReport
   if request.generation ~= self.graph:generation() then
     self:abort_request_inner(request)
     return self:stale_report(true)
@@ -732,11 +733,11 @@ local function Service:commit_or_raise(
     analysis, request.dirty_modules)
 
   -- Compiler work may yield while a save is completed before its watcher
-  -- callback is dispatched. Re-run the complete
-  -- saved-file/config discovery immediately before publication; unchanged
-  -- files reuse their captured bytes, while any changed membership or stamp
-  -- advances the graph generation and rejects this result.
-  self:scan_or_raise()
+  -- callback is dispatched. Apply the saved-file/config discovery prepared
+  -- immediately before acquiring the Store lease; unchanged files reuse their
+  -- captured bytes, while any changed membership or stamp advances the graph
+  -- generation and rejects this result.
+  self:apply_prepared_scan(prepared)
   if request.generation ~= self.graph:generation() then
     self:abort_request_inner(request)
     return self:stale_report(true)
@@ -1074,11 +1075,28 @@ end
 function Service:commit(request: AnalysisRequest,
                         analysis: compiler_bridge.Analysis):
     (RefreshReport?, Error?)
-  local access = self.store:acquire()
-  defer access:release()
-  defer self:abort_request_inner(request)
   do
-    return self:commit_or_raise(request, analysis), nil
+    if request.generation ~= self:current_generation() then
+      local access = self.store:acquire()
+      defer access:release()
+      self:abort_request_inner(request)
+      return self:stale_report(true), nil
+    end
+    local prepared: PreparedScan? = nil
+    do
+      prepared = self:prepare_scan_outside_store()
+    catch
+      if error is async.CancellationReason then
+        self:abort_request(request)
+        raise
+      end
+      self:abort_request(request)
+      return nil, service_error(self.project_root, error)
+    end
+    local access = self.store:acquire()
+    defer access:release()
+    defer self:abort_request_inner(request)
+    return self:commit_or_raise(request, analysis, prepared), nil
   catch
     if error is async.CancellationReason then raise end
     return nil, service_error(self.project_root, error)

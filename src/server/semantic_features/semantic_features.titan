@@ -9,6 +9,10 @@ local source_text = import "server.source_text"
 local sqlite3 = import "sqlite3"
 local workspace_store = import "server.workspace_store"
 local completion_types = import "server.completion_types"
+local async = import "async"
+local fs = import "fs"
+local dts_sync = import "server.dts_sync"
+local roots = import "server.roots"
 
 local const YIELD_CADENCE = 1024
 
@@ -103,6 +107,7 @@ record Features
   local const published_generation: integer
   local const index: indexer.Index
   local const owns_store: boolean
+  local const dts_domain: dts_sync.NavigationDomain?
 end
 
 local record MaterializedHover
@@ -185,8 +190,207 @@ local function location_for(occurrence: indexer.Occurrence): Location
   return Location(uri, occurrence.span)
 end
 
+local const MAX_DTS_ORIGIN_BYTES = 4 * 1024 * 1024
+
+local function split_slash_segments(subject: string): {string}
+  local out: {string} = {}
+  local start = 1
+  while start <= #subject do
+    local slash? = strings.find(subject, "/", start)
+    if slash == nil then
+      local seg = strings.sub(subject, start)
+      if #seg > 0 then out[#out + 1] = seg end
+      break
+    end
+    local seg = strings.sub(subject, start, slash - 1)
+    if #seg > 0 then out[#out + 1] = seg end
+    start = slash + 1
+  end
+  return out
+end
+
+local function resolve_logical_relative(base_rel_dir: string, rel_path: string): string?
+  local stack: {string} = {}
+  if #base_rel_dir > 0 then
+    local base_segs = split_slash_segments(base_rel_dir)
+    for i = 1, #base_segs do stack[#stack + 1] = base_segs[i] end
+  end
+  local rel_segs = split_slash_segments(rel_path)
+  for i = 1, #rel_segs do
+    local seg = rel_segs[i]
+    if seg == "." then
+    elseif seg == ".." then
+      if #stack == 0 then return nil end
+      stack[#stack] = nil
+    else
+      stack[#stack + 1] = seg
+    end
+  end
+  if #stack == 0 then return nil end
+  local w = strings.writer()
+  for i = 1, #stack do
+    if i > 1 then w:write("/") end
+    w:write(stack[i])
+  end
+  return w:drain()
+end
+
+local function path_in_list(candidate: string, list: {string}): boolean
+  for i = 1, #list do
+    if source_text.path_within(list[i], candidate) then return true end
+  end
+  return false
+end
+
+local function has_nested_config_ancestor(
+    canonical_root: string, real_file: string): boolean
+  local cur = source_text.parent_directory(real_file)
+  while cur ~= canonical_root and source_text.path_within(canonical_root, cur) do
+    local cfg = source_text.join_path(cur, "titan-config.lua")
+    do
+      local meta? = fs.lstat(cfg)
+      if meta ~= nil and meta.kind == "file" then return true end
+    catch
+      if error is async.CancellationReason then raise end
+    end
+    local next_cur = source_text.parent_directory(cur)
+    if next_cur == cur then break end
+    cur = next_cur
+  end
+  return false
+end
+
+local function resolve_dts_origin_location(
+    definition_filename: string,
+    origin: bridge.DtsOrigin,
+    db_input_path: string?,
+    dts_domain: dts_sync.NavigationDomain?): Location?
+  local candidates: {string} = {}
+  local canonical_bound = ""
+  local excluded_children: {string} = {}
+  local nested_configs: {string} = {}
+
+  if dts_domain ~= nil then
+    canonical_bound = dts_domain.canonical_project_root
+    excluded_children = dts_domain.excluded_child_roots
+    nested_configs = dts_domain.nested_config_boundaries
+
+    -- Find owning writable root for definition_filename (longest prefix match).
+    local owner: dts_sync.WritableRoot? = nil
+    local best_len = 0
+    for i = 1, #dts_domain.writable_roots do
+      local sr = dts_domain.writable_roots[i]
+      if source_text.path_within(sr.lexical, definition_filename) and
+         (owner == nil or #sr.lexical > best_len) then
+        owner = sr
+        best_len = #sr.lexical
+      end
+    end
+
+    if db_input_path ~= nil then
+      candidates[#candidates + 1] = db_input_path
+    end
+    if owner ~= nil then
+      local def_dir = source_text.parent_directory(definition_filename)
+      local rel_dir = ""
+      if def_dir ~= owner.lexical then
+        local prefix = owner.lexical
+        if strings.sub(prefix, -1) ~= "/" then prefix = prefix .. "/" end
+        if strings.sub(def_dir, 1, #prefix) == prefix then
+          rel_dir = strings.sub(def_dir, #prefix + 1)
+        end
+      end
+      local logical_target? = resolve_logical_relative(rel_dir, origin.rel_path)
+      if logical_target ~= nil then
+        candidates[#candidates + 1] = source_text.join_path(owner.lexical, logical_target)
+        for i = 1, #dts_domain.writable_roots do
+          local sr = dts_domain.writable_roots[i]
+          if sr.lexical ~= owner.lexical then
+            candidates[#candidates + 1] = source_text.join_path(sr.lexical, logical_target)
+          end
+        end
+      end
+    end
+  else
+    -- Standalone unit-test fallback (no NavigationDomain): confine strictly inside
+    -- definition_filename's parent directory (never allowing .. traversal upward).
+    local def_dir = source_text.parent_directory(definition_filename)
+    canonical_bound = roots.canonical(def_dir)
+    if db_input_path ~= nil then
+      candidates[#candidates + 1] = db_input_path
+    end
+    local logical_target? = resolve_logical_relative("", origin.rel_path)
+    if logical_target ~= nil then
+      candidates[#candidates + 1] = source_text.join_path(def_dir, logical_target)
+    end
+  end
+
+  for i = 1, #candidates do
+    local candidate?, _? = source_text.normalize_absolute_path(candidates[i])
+    if candidate ~= nil and source_text.dts_source_path(candidate) and
+       not path_in_list(candidate, excluded_children) and
+       not path_in_list(candidate, nested_configs) then
+      local real_candidate: string? = nil
+      do
+        local resolved = fs.realpath(candidate)
+        local norm?, _? = source_text.normalize_absolute_path(resolved)
+        real_candidate = norm
+      catch
+        if error is async.CancellationReason then raise end
+        real_candidate = nil
+      end
+      if real_candidate ~= nil and
+         source_text.path_within(canonical_bound, real_candidate) and
+         not path_in_list(real_candidate, excluded_children) and
+         not path_in_list(real_candidate, nested_configs) and
+         not has_nested_config_ancestor(canonical_bound, real_candidate) then
+        local read_res = dts_sync.read_checked_leaf(candidate, MAX_DTS_ORIGIN_BYTES, nil)
+        case read_res
+        when ok(bytes, _, _) then
+          local coords = source_text.coordinate_index(bytes)
+          local start_off? = coords:offset_for_lf_byte_position(origin.line, origin.column)
+          if start_off == nil then
+            start_off = coords:lf_line_start(origin.line)
+          end
+          local span = source_text.Span(
+            source_text.Position(0, 0), source_text.Position(0, 0))
+          if start_off ~= nil then
+            local finish_off = start_off
+            local end_col? = origin.end_column
+            if end_col ~= nil and end_col >= origin.column then
+              local mapped_end? = coords:offset_for_lf_byte_position(origin.line, end_col)
+              if mapped_end ~= nil and mapped_end >= start_off then
+                finish_off = mapped_end
+              else
+                local lf_finish? = coords:lf_line_finish(origin.line)
+                if lf_finish ~= nil and lf_finish >= start_off then
+                  finish_off = lf_finish
+                end
+              end
+            end
+            local computed?, _? = coords:span_for_offsets(start_off, finish_off)
+            if computed ~= nil then
+              span = computed
+            else
+              local pos?, _? = coords:position_for_offset(start_off)
+              if pos ~= nil then span = source_text.Span(pos, pos) end
+            end
+          end
+          local uri?, _? = source_text.path_to_file_uri(candidate)
+          if uri ~= nil then
+            return Location(uri, span)
+          end
+        else
+        end
+      end
+    end
+  end
+  return nil
+end
+
 function Features:definition(filename: string,
                              position: source_text.Position): Location?
+  -- Perform ALL Store reads first (each Index method releases its lease immediately).
   local occurrence? = self.index:occurrence_at(filename, position)
   if occurrence == nil then return nil end
   local definition? = self.index:definition(occurrence.symbol_id)
@@ -195,6 +399,56 @@ function Features:definition(filename: string,
     -- never navigates outside the project snapshot.
     return nil
   end
+  if self.index:is_generated_file(definition.filename) then
+    local origin? = self.index:dts_origin(definition.symbol_id)
+    if origin ~= nil then
+      local db_input_path: string? = nil
+      local domain? = self.dts_domain
+      if domain ~= nil then
+        -- Compute logical target for cross-root dts_inputs lookup before leaving DB.
+        local owner: dts_sync.WritableRoot? = nil
+        local best_len = 0
+        for i = 1, #domain.writable_roots do
+          local sr = domain.writable_roots[i]
+          if source_text.path_within(sr.lexical, definition.filename) and
+             (owner == nil or #sr.lexical > best_len) then
+            owner = sr
+            best_len = #sr.lexical
+          end
+        end
+        if owner ~= nil then
+          local def_dir = source_text.parent_directory(definition.filename)
+          local rel_dir = ""
+          if def_dir ~= owner.lexical then
+            local prefix = owner.lexical
+            if strings.sub(prefix, -1) ~= "/" then prefix = prefix .. "/" end
+            if strings.sub(def_dir, 1, #prefix) == prefix then
+              rel_dir = strings.sub(def_dir, #prefix + 1)
+            end
+          end
+          local logical_target? = resolve_logical_relative(rel_dir, origin.rel_path)
+          if logical_target ~= nil then
+            db_input_path = self.index:dts_input_path(logical_target)
+          end
+        end
+      end
+      -- All Store leases are now released; perform safe FS containment + read.
+      local origin_loc? = resolve_dts_origin_location(
+        definition.filename, origin, db_input_path, domain)
+      if origin_loc ~= nil then return origin_loc end
+    end
+  end
+  return location_for(definition)
+end
+
+--- Resolve textDocument/implementation: lands on generated .browser.titan declarations
+--- (or the Titan declaration for ordinary non-generated symbols).
+function Features:implementation(filename: string,
+                                 position: source_text.Position): Location?
+  local occurrence? = self.index:occurrence_at(filename, position)
+  if occurrence == nil then return nil end
+  local definition? = self.index:definition(occurrence.symbol_id)
+  if definition == nil then return nil end
   return location_for(definition)
 end
 
@@ -399,12 +653,14 @@ function PreparedView:publish(connection: sqlite3.Connection)
   fold_batch:flush()
 end
 
-function open(store: workspace_store.Store, published_generation: integer): Features
+function open(store: workspace_store.Store, published_generation: integer,
+              dts_domain: dts_sync.NavigationDomain?): Features
   return Features {
     store = store,
     published_generation = published_generation,
     index = indexer.open(store, published_generation),
     owns_store = false,
+    dts_domain = dts_domain,
   }
 end
 

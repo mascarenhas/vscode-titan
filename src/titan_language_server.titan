@@ -19,6 +19,7 @@ local outbound_requests = import "server.outbound_requests"
 local protocol = import "server.protocol"
 local project_config = import "server.project_config"
 local root_settings = import "server.root_settings"
+local project_loader = import "server.project_loader"
 local roots = import "server.roots"
 local router = import "server.router"
 local source_text = import "server.source_text"
@@ -26,6 +27,7 @@ local wire = import "server.wire"
 local workspace_cache = import "server.workspace_cache"
 
 local const UNAVAILABLE_DOCUMENT_METHOD = "titan/documentUnavailable"
+local const SET_EXCLUDED_CHILD_ROOTS_METHOD = "titan/setExcludedChildRoots"
 local const INVALID_PARAMS = -32602
 
 local record Options
@@ -34,12 +36,14 @@ local record Options
   const compiler_root: string?
   const print_paths: boolean
   const target: string?
+  const excluded_child_roots: {string}
 end
 
 local function parse_options(args: {string}): Options
   local worker = false
   local root: string?
   local compiler_root: string?
+  const excluded_child_roots: {string} = {}
   local print_paths = false
   local target: string?
   local index = 1
@@ -55,6 +59,11 @@ local function parse_options(args: {string}): Options
     elseif argument == "--compiler-root" then
       index = index + 1
       if index <= #args then compiler_root = args[index] end
+    elseif argument == "--exclude-child-root" then
+      index = index + 1
+      if index <= #args and #args[index] > 0 then
+        excluded_child_roots[#excluded_child_roots + 1] = args[index]
+      end
     elseif argument == "--target" then
       index = index + 1
       target = args[index]
@@ -70,6 +79,7 @@ local function parse_options(args: {string}): Options
     compiler_root = compiler_root,
     print_paths = print_paths,
     target = target,
+    excluded_child_roots = excluded_child_roots,
   }
 end
 
@@ -125,6 +135,33 @@ local function unavailable_document(request: dispatcher.SemanticRequest,
   return dispatcher.SemanticOutcome.result(wire.null())
 end
 
+local function set_excluded_child_roots_request(
+    request: dispatcher.SemanticRequest,
+    server: application.Application): dispatcher.SemanticOutcome
+  local params? = wire.as_object(request.params)
+  if params == nil then
+    return dispatcher.SemanticOutcome.failure(INVALID_PARAMS,
+      "params must be an object")
+  end
+  local raw_roots? = wire.as_array(params["roots"])
+  if raw_roots == nil then
+    return dispatcher.SemanticOutcome.failure(INVALID_PARAMS,
+      "params.roots must be an array")
+  end
+  local next_roots: {string} = {}
+  for index = 1, #raw_roots do
+    local item? = wire.as_string(raw_roots[index])
+    if item == nil then
+      return dispatcher.SemanticOutcome.failure(INVALID_PARAMS,
+        "params.roots entries must be strings")
+    end
+    if #item > 0 then next_roots[#next_roots + 1] = item end
+  end
+  server:set_excluded_child_roots(next_roots)
+  local reply: wire.Object = {}
+  return dispatcher.SemanticOutcome.result(reply)
+end
+
 local function log_server_failure(err: value, trace: string)
   if err is protocol.ProtocolError then
     local failure: protocol.ProtocolError = err
@@ -154,7 +191,7 @@ local function log_server_failure(err: value, trace: string)
   end
 end
 
-local function serve(root: string): integer
+local function serve(root: string, excluded_child_roots: {string}): integer
   logging.emit("info", "server.start", {
     ["root"] = root,
     ["log_level"] = logging.level(),
@@ -163,7 +200,8 @@ local function serve(root: string): integer
   })
   defer logging.emit("info", "server.stop", nil)
   do
-    local server = application.create(root)
+    project_loader.set_excluded_child_roots(excluded_child_roots)
+    local server = application.create(root, nil, nil, excluded_child_roots)
     defer server:close()
     local diagnostic_listener: diagnostics.Listener?
     return protocol.run {
@@ -172,6 +210,9 @@ local function serve(root: string): integer
       handler = function (request: dispatcher.SemanticRequest): dispatcher.SemanticOutcome
         if request.method == UNAVAILABLE_DOCUMENT_METHOD then
           return unavailable_document(request, server)
+        end
+        if request.method == SET_EXCLUDED_CHILD_ROOTS_METHOD then
+          return set_excluded_child_roots_request(request, server)
         end
         if request.method == "titan/republishDiagnostics" then
           -- Reattachment replays the currently publishable saved diagnostics,
@@ -207,7 +248,8 @@ local function serve(root: string): integer
   end
 end
 
-local function serve_router(root: string, executable: string): integer
+local function serve_router(root: string, executable: string,
+                            excluded_child_roots: {string}): integer
   local inherited_probe? = os.getenv("TITAN_PREFIX")
   if inherited_probe == "" then inherited_probe = nil end
   local titan_root? = os.getenv("TITAN_ROOT")
@@ -228,6 +270,7 @@ local function serve_router(root: string, executable: string): integer
         root = launch_root,
         probe_prefix = inherited_probe,
         titan_root = titan_root,
+        excluded_child_roots = excluded_child_roots,
       })
   catch
     log_server_failure(error, traceback)
@@ -292,7 +335,7 @@ function main(args: {string}): integer
       -- TITAN_PREFIX does not choose compiler source, providers, or SDK headers.
       os.setenv("TITAN_PREFIX", workspace_cache.directory(root))
     end
-    return serve(root)
+    return serve(root, options.excluded_child_roots)
   end
-  return serve_router(fs.pwd(), os.exepath())
+  return serve_router(fs.pwd(), os.exepath(), options.excluded_child_roots)
 end

@@ -165,6 +165,7 @@ local function Router:forget_released(slot: Slot)
   end
   self.order = kept
   logging.emit("info", "root.forget", {["root"] = path})
+  self:sync_ancestor_exclusions(path)
 end
 
 --- Stop one slot's worker process, settling its waiters.
@@ -346,8 +347,72 @@ local function Router:worker_initialize_params(root_path: string): wire.Object
   return params
 end
 
+local function Router:excluded_children_for(parent_path: string): {string}
+  local seen: {string: boolean} = {}
+  local result: {string} = {}
+  local add_if_child = function (candidate: string)
+    if candidate ~= parent_path and roots.contains(parent_path, candidate) and
+       not seen[candidate] then
+      seen[candidate] = true
+      result[#result + 1] = candidate
+    end
+  end
+  for index = 1, #self.client_excluded_child_roots do
+    add_if_child(self.client_excluded_child_roots[index])
+  end
+  local entries = self.registry:list()
+  for index = 1, #entries do
+    local entry = entries[index]
+    local slot? = self.slots[entry.path]
+    if entry:claimed() or (slot ~= nil and slot.worker ~= nil) then
+      add_if_child(entry.path)
+    end
+  end
+  -- Insertion sort for deterministic worker arguments and request payloads.
+  for index = 2, #result do
+    local current = result[index]
+    local pos = index - 1
+    while pos >= 1 and result[pos] > current do
+      result[pos + 1] = result[pos]
+      pos = pos - 1
+    end
+    result[pos + 1] = current
+  end
+  return result
+end
+
+local function Router:sync_ancestor_exclusions(child_path: string)
+  local root_paths = self:root_paths()
+  for index = 1, #root_paths do
+    local candidate_path = root_paths[index]
+    if candidate_path ~= child_path and roots.contains(candidate_path, child_path) then
+      local ancestor? = self.slots[candidate_path]
+      if ancestor ~= nil and ancestor.worker ~= nil and state_ready(ancestor.state) then
+        local children = self:excluded_children_for(candidate_path)
+        local encoded: wire.Array = {}
+        for c_idx = 1, #children do encoded[c_idx] = children[c_idx] end
+        local params: wire.Object = {["roots"] = encoded}
+        local worker = ancestor.worker
+        do
+          worker:request("titan/setExcludedChildRoots", params,
+            ACTIVATION_TIMEOUT_MILLISECONDS)
+        catch
+          if error is async.CancellationReason then raise end
+          logging.emit("debug", "router.exclude_sync_failed", {
+            ["root"] = candidate_path,
+            ["message"] = failure_message(error),
+          })
+        end
+      end
+    end
+  end
+end
+
 local function Router:start_worker(slot: Slot,
                                    settings: root_settings.Settings): boolean
+  -- Ensure any live ancestor worker finishes in-flight dts_sync and excludes
+  -- this child root BEFORE this child worker spawns (VSC-D2).
+  self:sync_ancestor_exclusions(slot.root.path)
   local arguments: {string} = {"--worker", "--root", slot.root.path}
   local compiler_root? = settings.compiler_root
   if compiler_root ~= nil then
@@ -358,6 +423,11 @@ local function Router:start_worker(slot: Slot,
   -- tracked selector while the router is accepting a different generation.
   arguments[#arguments + 1] = "--target"
   arguments[#arguments + 1] = settings.target or "native"
+  local excluded_children = self:excluded_children_for(slot.root.path)
+  for index = 1, #excluded_children do
+    arguments[#arguments + 1] = "--exclude-child-root"
+    arguments[#arguments + 1] = excluded_children[index]
+  end
   local probe = root_settings.probe_prefix(
     self.options.probe_prefix, slot.root.path)
   slot.generation = slot.generation + 1

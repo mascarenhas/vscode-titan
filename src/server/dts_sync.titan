@@ -1,0 +1,2556 @@
+--- Synchronize saved .d.ts declarations into .browser.titan and .bindings.mjs outputs.
+-- @module server.dts_sync
+
+foreign import "compiler_io_platform.h"
+local async = import "async"
+local fs = import "fs"
+local iteration = import "iteration"
+local paths = import "path"
+local sqlite3 = import "sqlite3"
+local strings = import "string"
+local uv = import "uv"
+local bridge = import "server.compiler_bridge"
+local content_identity = import "server.content_identity"
+local logging = import "server.logging"
+local project_config = import "server.project_config"
+local roots = import "server.roots"
+local source_text = import "server.source_text"
+local workspace_cache = import "server.workspace_cache"
+local workspace_store = import "server.workspace_store"
+
+local const READ_CHUNK_BYTES = 16384
+local const SENTINEL_HEAD_BYTES = 256
+local const MAX_PARENT_DEPTH = 32
+local const MAX_DIRTY_PATHS = 256
+local const MAX_STAGING_ATTEMPTS = 32
+local const MAX_FENCED_READ_ATTEMPTS = 3
+local const KIND_TITAN = 0
+local const KIND_JS = 1
+
+local staging_counter = 0
+
+--- One configured source_module_root strictly contained within canonical_project_root.
+record WritableRoot
+  const lexical: string
+  const canonical: string
+end
+
+--- Authorized workspace domain shared by dts_sync, WatchFilter, and navigation.
+record NavigationDomain
+  const canonical_project_root: string
+  const writable_roots: {WritableRoot}
+  const excluded_child_roots: {string}
+  const nested_config_boundaries: {string}
+  const domain_digest: string
+  const dts_stem_dirs: {string}
+  const dts_tracked_outputs: {string}
+end
+
+--- Optional deterministic test hooks for concurrency and filesystem-safety tests.
+record Hooks
+  const after_lstat_before_read: (function (string): ())?
+  const after_plan_before_compile: (function (): ())?
+  const before_open_staging: (function (string): ())?
+  const before_rename: (function (string): ())?
+  const before_unlink: (function (string): ())?
+end
+
+--- Observable counters recorded for the most recent dts_sync pass.
+record SyncStats
+  const compiled_calls: integer
+  const planned_calls: integer
+  const files_written: integer
+  const files_unlinked: integer
+  const warm_witness_hit: boolean
+  const warm_digest_hit: boolean
+  const cold_adoption_hit: boolean
+  const replan_triggered: boolean
+end
+
+--- Result of one dts_sync pass.
+record SyncOutcome
+  const diagnostics: {bridge.DtsDiagnostic}
+  const domain: NavigationDomain
+  const stats: SyncStats
+end
+
+--- Result of the shared lstat-first bounded checked-leaf reader.
+union LeafReadOutcome
+  ok(bytes: string, observation: content_identity.FileObservation, mode: integer)
+  absent()
+  non_regular(kind: string)
+  too_large(size: integer)
+  unstable()
+  io_error(code_name: string, message: string)
+end
+
+--- Stateful coordinator owned by one project_service.Service instance.
+record Runner
+  local excluded_child_roots: {string}
+  local dirty_paths: {string: boolean}
+  local dirty_path_count: integer
+  local force_rehash: boolean
+  local self_written_outputs: {string: content_identity.FileObservation}
+  local hooks: Hooks?
+  local last_stats: SyncStats?
+end
+
+local record UvFsOp<|T|>
+  local const request: uv.fs_t
+  local const submit: function (uv.loop_t, uv.fs_t, function (uv.fs_t): ()): (integer)
+  local const decode: function (uv.fs_t, integer): (T)
+  local done: async.Completion<|UvFsOp<|T|>, T, integer|>?
+  local number: integer
+end
+
+local record DiscoveredDts
+  const logical_path: string
+  const physical_path: string
+  const owner_root: WritableRoot
+  const observation: content_identity.FileObservation
+end
+
+local record PersistedSyncState
+  const compiler_identity: string
+  const domain_digest: string
+  const topology_digest: string
+  const had_errors: boolean
+end
+
+local record PersistedInput
+  const logical_path: string
+  const physical_path: string
+  const owner_root: string
+  const observation: content_identity.FileObservation
+  const sha256: string
+  const has_error: boolean
+end
+
+local record PersistedOutput
+  const output_path: string
+  const source_dts_path: string
+  const logical_dts_path: string
+  const owner_root: string
+  const kind: integer
+  const observation: content_identity.FileObservation
+end
+
+local record PersistedSnapshot
+  const state: PersistedSyncState?
+  const inputs: {string: PersistedInput}
+  const outputs: {string: PersistedOutput}
+  const diagnostics: {bridge.DtsDiagnostic}
+end
+
+local union DestInspect
+  absent()
+  non_regular(kind: string)
+  io_error(code_name: string, message: string)
+  user_owned()
+  up_to_date(observation: content_identity.FileObservation)
+  needs_write(observation: content_identity.FileObservation, mode: integer)
+  sentinel_ok(observation: content_identity.FileObservation)
+end
+
+local record TopologyBuild
+  const existing_files: {string: string}
+  const digest: string
+  const stem_dirs: {string}
+end
+
+local record PreWriteWork
+  const active_planned_outputs: {string: boolean}
+  const planned_entries: {bridge.DtsPlannedEntry}
+  const planned_by_dts: {string: bridge.DtsPlannedEntry}
+  const output_owner: {string: DiscoveredDts}
+  const output_kind: {string: integer}
+  const pre_diagnostics: {bridge.DtsDiagnostic}
+  const duplicate_paths: {string: boolean}
+  const unique_logical_paths: {string}
+  const dts_by_logical: {string: DiscoveredDts}
+end
+
+-- Async libuv FS helper (never blocks protocol Tasks; cleans request on every exit).
+local function uv_fs_completed<|T|>(request: uv.fs_t)
+  const op: UvFsOp<|T|> = request:get_data()
+  const done = op.done as async.Completion<|UvFsOp<|T|>, T, integer|>
+  const number = op.number
+  request:set_data(nil)
+  op.done = nil
+  do
+    const result = uv.fs_get_result(request)
+    if result < 0 then
+      uv.fs_req_cleanup(request)
+      done:reject(number, result)
+      return
+    end
+    const value = op.decode(request, result)
+    uv.fs_req_cleanup(request)
+    done:resolve(number, value)
+  catch
+    uv.fs_req_cleanup(request)
+    done:fatal(number, error, traceback)
+    raise
+  end
+end
+
+local function start_uv_fs<|T|>(
+    done: async.Completion<|UvFsOp<|T|>, T, integer|>,
+    number: integer): uv.req_t?
+  const op = done:context(number)
+  op.done = done
+  op.number = number
+  op.request:set_data(op)
+  const status = op.submit(async.current_loop(), op.request, uv_fs_completed)
+  if status < 0 then
+    op.request:set_data(nil)
+    op.done = nil
+    uv.fs_req_cleanup(op.request)
+    done:reject(number, status)
+  end
+  return nil
+end
+
+local function perform_uv<|T|>(
+    submit: function (uv.loop_t, uv.fs_t, function (uv.fs_t): ()): (integer),
+    decode: function (uv.fs_t, integer): (T)): (T?, integer)
+  const context = UvFsOp<|T|>(uv.fs_t(), submit, decode, nil, 0)
+  const outcome = async.await_with<|UvFsOp<|T|>, T, integer|>(context, start_uv_fs)
+  case outcome
+  when success(result) then return result, 0
+  when error(code) then return nil, code
+  end
+end
+
+local function uv_close_fd(fd: integer): integer
+  local _?, code = perform_uv<|integer|>(
+    function (loop: uv.loop_t, req: uv.fs_t, cb: function (uv.fs_t): ()): integer
+      return uv.fs_close(loop, req, fd, cb)
+    end,
+    function (_: uv.fs_t, result: integer): integer
+      return result
+    end)
+  return code
+end
+
+local function uv_open_fd(path: string, flags: integer, mode: integer): (integer?, integer)
+  return perform_uv<|integer|>(
+    function (loop: uv.loop_t, req: uv.fs_t, cb: function (uv.fs_t): ()): integer
+      return uv.fs_open(loop, req, path, flags, mode, cb)
+    end,
+    function (_: uv.fs_t, result: integer): integer
+      return result
+    end)
+end
+
+local function uv_fstat_fd(fd: integer): (uv.stat_t?, integer)
+  return perform_uv<|uv.stat_t|>(
+    function (loop: uv.loop_t, req: uv.fs_t, cb: function (uv.fs_t): ()): integer
+      return uv.fs_fstat(loop, req, fd, cb)
+    end,
+    function (req: uv.fs_t, _: integer): uv.stat_t
+      return uv.fs_get_statbuf(req)
+    end)
+end
+
+local function uv_read_fd(fd: integer, length: integer): (string?, integer)
+  local buffer = uv.buf_t.allocate(length)
+  return perform_uv<|string|>(
+    function (loop: uv.loop_t, req: uv.fs_t, cb: function (uv.fs_t): ()): integer
+      return uv.fs_read(loop, req, fd, {buffer}, -1, cb)
+    end,
+    function (_: uv.fs_t, count: integer): string
+      if count <= 0 then return "" end
+      return buffer:to_string(count)
+    end)
+end
+
+local function uv_write_fd(fd: integer, data: string): integer
+  local total = #data
+  if total == 0 then return 0 end
+  local full_buf = uv.buf_t.from_string(data)
+  local offset = 0
+  while offset < total do
+    local slice = full_buf:slice(offset + 1, total - offset)
+    local written?, code = perform_uv<|integer|>(
+      function (loop: uv.loop_t, req: uv.fs_t, cb: function (uv.fs_t): ()): integer
+        return uv.fs_write(loop, req, fd, {slice}, -1, cb)
+      end,
+      function (_: uv.fs_t, count: integer): integer
+        return count
+      end)
+    if code < 0 then return code end
+    if written == nil or written <= 0 then return uv.EIO as integer end
+    offset = offset + written
+  end
+  return 0
+end
+
+local function uv_fchmod_fd(fd: integer, mode: integer): integer
+  local _?, code = perform_uv<|integer|>(
+    function (loop: uv.loop_t, req: uv.fs_t, cb: function (uv.fs_t): ()): integer
+      return uv.fs_fchmod(loop, req, fd, mode, cb)
+    end,
+    function (_: uv.fs_t, result: integer): integer
+      return result
+    end)
+  return code
+end
+
+local record MkstempResult
+  const fd: integer
+  const path: string
+end
+
+local function uv_mkstemp_file(template: string): (MkstempResult?, integer)
+  return perform_uv<|MkstempResult|>(
+    function (loop: uv.loop_t, req: uv.fs_t, cb: function (uv.fs_t): ()): integer
+      return uv.fs_mkstemp(loop, req, template, cb)
+    end,
+    function (req: uv.fs_t, fd: integer): MkstempResult
+      local created? = uv.fs_get_path(req)
+      return MkstempResult(fd, created or "")
+    end)
+end
+
+local function random_staging_suffix(): string
+  staging_counter = staging_counter + 1
+  local buf = uv.buf_t.allocate(8)
+  if uv.random(nil, nil, buf, 8, 0, nil) == 0 then
+    return content_identity.hex(buf:to_string(8))
+  end
+  return strings.format("%016x", staging_counter)
+end
+
+local function sort_strings(items: {string})
+  for index = 2, #items do
+    local current = items[index]
+    local slot = index - 1
+    while slot >= 1 and items[slot] > current do
+      items[slot + 1] = items[slot]
+      slot = slot - 1
+    end
+    items[slot + 1] = current
+  end
+end
+
+local function unique_sorted_strings(items: {string}): {string}
+  local copy: {string} = {}
+  for index = 1, #items do copy[index] = items[index] end
+  sort_strings(copy)
+  local result: {string} = {}
+  for index = 1, #copy do
+    if index == 1 or copy[index] ~= copy[index - 1] then
+      result[#result + 1] = copy[index]
+    end
+  end
+  return result
+end
+
+local function sort_diagnostics(items: {bridge.DtsDiagnostic})
+  for index = 2, #items do
+    local current = items[index]
+    local slot = index - 1
+    while slot >= 1 do
+      local prev = items[slot]
+      local greater = false
+      if prev.path ~= current.path then
+        greater = prev.path > current.path
+      elseif prev.line ~= current.line then
+        greater = prev.line > current.line
+      elseif prev.column ~= current.column then
+        greater = prev.column > current.column
+      else
+        greater = prev.message > current.message
+      end
+      if not greater then break end
+      items[slot + 1] = prev
+      slot = slot - 1
+    end
+    items[slot + 1] = current
+  end
+end
+
+local function dedupe_diagnostics(items: {bridge.DtsDiagnostic}): {bridge.DtsDiagnostic}
+  sort_diagnostics(items)
+  local out: {bridge.DtsDiagnostic} = {}
+  local seen: {string: boolean} = {}
+  for index = 1, #items do
+    local item = items[index]
+    local key = item.path .. "\0" .. item.line .. ":" .. item.column .. "\0" .. item.message
+    if not seen[key] then
+      seen[key] = true
+      out[#out + 1] = item
+    end
+  end
+  return out
+end
+
+local function observation_from_stat(meta: fs.Stat): content_identity.FileObservation
+  local phys = meta.kind .. ":" .. meta.device .. ":" .. meta.inode .. ":" .. meta.mode
+  return content_identity.FileObservation(
+    meta.kind, meta.modified_seconds, meta.modified_nanoseconds, meta.size, phys)
+end
+
+local function same_stat_identity(left: fs.Stat, right: fs.Stat): boolean
+  return left.kind == right.kind and
+    left.device == right.device and
+    left.inode == right.inode and
+    left.size == right.size and
+    left.mode == right.mode and
+    left.modified_seconds == right.modified_seconds and
+    left.modified_nanoseconds == right.modified_nanoseconds
+end
+
+local function fstat_matches_lstat(before: fs.Stat, st: uv.stat_t): boolean
+  local file_type = st.st_mode & (uv.S_IFMT as integer)
+  if file_type ~= (uv.S_IFREG as integer) then return false end
+  if ffi.VSCODE_TITAN_WINDOWS == 0 then
+    if st.st_dev ~= before.device or st.st_ino ~= before.inode then return false end
+  elseif before.inode ~= 0 and st.st_ino ~= 0 then
+    if st.st_dev ~= before.device or st.st_ino ~= before.inode then return false end
+  end
+  return true
+end
+
+local function lstat_classified(path: string): (fs.Stat?, string?, string?)
+  local meta? = fs.lstat(path)
+  return meta, nil, nil
+catch
+  if error is async.CancellationReason then raise end
+  if error is async.OperationError then
+    local failure = error as async.OperationError
+    if failure.name == "ENOENT" then return nil, nil, nil end
+    return nil, failure.name, failure.message
+  end
+  return nil, "EIO", strings.tostring(error)
+end
+
+local function realpath_normalized(path: string): string?
+  local resolved = fs.realpath(path)
+  local normalized?, _? = source_text.normalize_absolute_path(resolved)
+  return normalized
+catch
+  if error is async.CancellationReason then raise end
+  return nil
+end
+
+--- Valid portable Titan module path component (matches project_discovery).
+local function valid_module_component(name: string): boolean
+  if #name == 0 or name == "." or name == ".." then return false end
+  if strings.sub(name, 1, 1) == "." then return false end
+  for index = 1, #name do
+    local b: integer = strings.byte(name, index)
+    local ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or
+      (b >= 48 and b <= 57) or b == 95
+    if not ok then return false end
+  end
+  return true
+end
+
+local function has_sentinel_prefix(bytes: string, sentinel: string): boolean
+  return #bytes >= #sentinel and strings.sub(bytes, 1, #sentinel) == sentinel
+end
+
+--- Shared lstat-first checked-leaf bounded reader (VSC-D3).
+-- Checks fs.lstat kind == "file" BEFORE opening (safe on Windows where
+-- UV_FS_O_NOFOLLOW == 0 and on POSIX against blocking FIFOs), verifies fstat
+-- matches lstat, enforces max_bytes while reading, and fences with post-lstat.
+function read_checked_leaf(path: string, max_bytes: integer,
+                           hooks: Hooks?): LeafReadOutcome
+  local open_flags = (uv.FS_O_RDONLY as integer) | ((uv.FS_O_NOFOLLOW or 0) as integer)
+  for _ = 1, MAX_FENCED_READ_ATTEMPTS do
+    local before?, err_name?, err_msg? = lstat_classified(path)
+    if err_name ~= nil then
+      return LeafReadOutcome.io_error(err_name, err_msg or err_name)
+    end
+    if before == nil then return LeafReadOutcome.absent() end
+    if before.kind ~= "file" then return LeafReadOutcome.non_regular(before.kind) end
+    if before.size > max_bytes then return LeafReadOutcome.too_large(before.size) end
+
+    if hooks ~= nil and hooks.after_lstat_before_read ~= nil then
+      hooks.after_lstat_before_read(path)
+    end
+
+    local fd?, open_code = uv_open_fd(path, open_flags, 0)
+    if open_code < 0 or fd == nil then
+      local name = uv.err_name(open_code)
+      if name == "ENOENT" then return LeafReadOutcome.absent() end
+      if name == "ELOOP" then return LeafReadOutcome.non_regular("symlink") end
+      return LeafReadOutcome.io_error(name, uv.strerror(open_code))
+    end
+
+    local closed = false
+    defer do
+      if not closed then uv_close_fd(fd) end
+    end
+
+    local st?, stat_code = uv_fstat_fd(fd)
+    if stat_code < 0 or st == nil then
+      local name = uv.err_name(stat_code)
+      return LeafReadOutcome.io_error(name, uv.strerror(stat_code))
+    end
+    if not fstat_matches_lstat(before, st) then
+      local file_type = st.st_mode & (uv.S_IFMT as integer)
+      if file_type ~= (uv.S_IFREG as integer) then
+        return LeafReadOutcome.non_regular("other")
+      end
+      -- Identity changed between lstat and open; retry fenced loop.
+    elseif st.st_size > max_bytes then
+      return LeafReadOutcome.too_large(st.st_size)
+    else
+      local writer = strings.writer()
+      local total = 0
+      local exceeded = false
+      local read_err: string? = nil
+      local read_msg: string? = nil
+      while true do
+        local remaining = (max_bytes + 1) - total
+        if remaining <= 0 then
+          exceeded = true
+          break
+        end
+        local want = READ_CHUNK_BYTES
+        if remaining < want then want = remaining end
+        local chunk?, rcode = uv_read_fd(fd, want)
+        if rcode < 0 or chunk == nil then
+          read_err = uv.err_name(rcode)
+          read_msg = uv.strerror(rcode)
+          break
+        end
+        if #chunk == 0 then break end
+        total = total + #chunk
+        if total > max_bytes then
+          exceeded = true
+          break
+        end
+        writer:write(chunk)
+      end
+      uv_close_fd(fd)
+      closed = true
+      if read_err ~= nil then
+        return LeafReadOutcome.io_error(read_err, read_msg or read_err)
+      end
+      if exceeded then
+        return LeafReadOutcome.too_large(total)
+      end
+      local after?, after_err?, after_msg? = lstat_classified(path)
+      if after_err ~= nil then
+        return LeafReadOutcome.io_error(after_err, after_msg or after_err)
+      end
+      if after ~= nil and after.kind == "file" and same_stat_identity(before, after) then
+        return LeafReadOutcome.ok(writer:drain(), observation_from_stat(before), before.mode)
+      end
+    end
+  end
+  return LeafReadOutcome.unstable()
+end
+
+-- Shared lstat-first destination/orphan inspector (VSC-D3).
+-- Never opens non-regular files (symlinks/FIFOs/dirs). Reads at most 256 bytes
+-- to check the sentinel before deciding whether to read remaining bytes.
+local function inspect_checked_leaf(
+    path: string, expected_sentinel: string,
+    compare_contents: string?): DestInspect
+  local open_flags = (uv.FS_O_RDONLY as integer) | ((uv.FS_O_NOFOLLOW or 0) as integer)
+  local before?, err_name?, err_msg? = lstat_classified(path)
+  if err_name ~= nil then
+    return DestInspect.io_error(err_name, err_msg or err_name)
+  end
+  if before == nil then return DestInspect.absent() end
+  if before.kind ~= "file" then return DestInspect.non_regular(before.kind) end
+
+  local fd?, open_code = uv_open_fd(path, open_flags, 0)
+  if open_code < 0 or fd == nil then
+    local name = uv.err_name(open_code)
+    if name == "ENOENT" then return DestInspect.absent() end
+    if name == "ELOOP" then return DestInspect.non_regular("symlink") end
+    return DestInspect.io_error(name, uv.strerror(open_code))
+  end
+  local closed = false
+  defer do
+    if not closed then uv_close_fd(fd) end
+  end
+
+  local st?, stat_code = uv_fstat_fd(fd)
+  if stat_code < 0 or st == nil then
+    return DestInspect.io_error(uv.err_name(stat_code), uv.strerror(stat_code))
+  end
+  if not fstat_matches_lstat(before, st) then
+    return DestInspect.non_regular("other")
+  end
+
+  local head_writer = strings.writer()
+  local head_read = 0
+  while head_read < SENTINEL_HEAD_BYTES do
+    local chunk?, rcode = uv_read_fd(fd, SENTINEL_HEAD_BYTES - head_read)
+    if rcode < 0 or chunk == nil then
+      return DestInspect.io_error(uv.err_name(rcode), uv.strerror(rcode))
+    end
+    if #chunk == 0 then break end
+    head_writer:write(chunk)
+    head_read = head_read + #chunk
+  end
+  local head = head_writer:drain()
+  if not has_sentinel_prefix(head, expected_sentinel) then
+    return DestInspect.user_owned()
+  end
+
+  local obs = observation_from_stat(before)
+  if compare_contents == nil then
+    return DestInspect.sentinel_ok(obs)
+  end
+
+  local mode = st.st_mode & 511
+  local target_len = #compare_contents
+  if st.st_size ~= target_len then
+    return DestInspect.needs_write(obs, mode)
+  end
+
+  -- Sizes match: read remaining bytes bounded to target_len + 1 for exact comparison.
+  local full = strings.writer()
+  full:write(head)
+  local total = #head
+  while true do
+    local remaining = (target_len + 1) - total
+    if remaining <= 0 then
+      return DestInspect.needs_write(obs, mode)
+    end
+    local want = READ_CHUNK_BYTES
+    if remaining < want then want = remaining end
+    local chunk?, rcode = uv_read_fd(fd, want)
+    if rcode < 0 or chunk == nil then
+      return DestInspect.io_error(uv.err_name(rcode), uv.strerror(rcode))
+    end
+    if #chunk == 0 then break end
+    total = total + #chunk
+    if total > target_len then
+      return DestInspect.needs_write(obs, mode)
+    end
+    full:write(chunk)
+  end
+  uv_close_fd(fd)
+  closed = true
+
+  local after?, after_err?, after_msg? = lstat_classified(path)
+  if after_err ~= nil then
+    return DestInspect.io_error(after_err, after_msg or after_err)
+  end
+  if after == nil then return DestInspect.absent() end
+  if after.kind ~= "file" then return DestInspect.non_regular(after.kind) end
+  if not same_stat_identity(before, after) then
+    return DestInspect.needs_write(observation_from_stat(after), after.mode & 511)
+  end
+  if full:drain() == compare_contents then
+    return DestInspect.up_to_date(obs)
+  end
+  return DestInspect.needs_write(obs, mode)
+end
+
+local function path_in_any_root(candidate: string, list: {string}): boolean
+  for index = 1, #list do
+    if source_text.path_within(list[index], candidate) then return true end
+  end
+  return false
+end
+
+local function is_excluded_path(candidate: string,
+                                excludes: {string},
+                                excluded_children: {string},
+                                nested_configs: {string}): boolean
+  if path_in_any_root(candidate, excludes) then return true end
+  if path_in_any_root(candidate, excluded_children) then return true end
+  if path_in_any_root(candidate, nested_configs) then return true end
+  return false
+end
+
+local function has_nested_config_file(dir_path: string): boolean
+  local cfg_path = source_text.join_path(dir_path, "titan-config.lua")
+  local meta?, err_name?, _? = lstat_classified(cfg_path)
+  if err_name ~= nil or meta == nil then return false end
+  return meta.kind == "file"
+end
+
+local function path_within_canonical_domain(
+    candidate: string,
+    canonical_project_root: string,
+    excluded_children: {string},
+    nested_configs: {string}): boolean
+  if not source_text.path_within(canonical_project_root, candidate) then
+    return false
+  end
+  if path_in_any_root(candidate, excluded_children) then return false end
+  if path_in_any_root(candidate, nested_configs) then return false end
+  return true
+end
+
+local function path_depth(subject: string): integer
+  local count = 0
+  for index = 1, #subject do
+    if strings.byte(subject, index) == 47 then count = count + 1 end
+  end
+  return count
+end
+
+local function select_writable_root(
+    file_path: string,
+    writable_roots: {WritableRoot}): WritableRoot?
+  local best: WritableRoot? = nil
+  local best_depth = -1
+  for index = 1, #writable_roots do
+    local candidate = writable_roots[index]
+    if source_text.path_within(candidate.lexical, file_path) and
+       file_path ~= candidate.lexical then
+      local d = path_depth(candidate.lexical)
+      if best == nil or d > best_depth then
+        best = candidate
+        best_depth = d
+      end
+    end
+  end
+  return best
+end
+
+local function relative_posix(root_dir: string, file_path: string): string
+  if file_path == root_dir then return "" end
+  local prefix = root_dir
+  if strings.sub(prefix, -1) ~= "/" then prefix = prefix .. "/" end
+  if strings.sub(file_path, 1, #prefix) == prefix then
+    return strings.sub(file_path, #prefix + 1)
+  end
+  return ""
+end
+
+local function has_node_modules_segment(rel_path: string): boolean
+  local start = 1
+  while start <= #rel_path do
+    local slash? = strings.find(rel_path, "/", start)
+    local seg = ""
+    if slash == nil then
+      seg = strings.sub(rel_path, start)
+      start = #rel_path + 1
+    else
+      seg = strings.sub(rel_path, start, slash - 1)
+      start = slash + 1
+    end
+    if seg == "node_modules" then return true end
+  end
+  return false
+end
+
+local function compute_writable_roots(
+    config: project_config.ProjectConfig,
+    canonical_project_root: string,
+    excluded_children: {string}): {WritableRoot}
+  local result: {WritableRoot} = {}
+  local seen_canonical: {string: boolean} = {}
+  for index = 1, #config.source_module_roots do
+    local raw_root = config.source_module_roots[index]
+    local normalized?, _? = source_text.normalize_absolute_path(raw_root)
+    if normalized ~= nil then
+      local real? = realpath_normalized(normalized)
+      if real ~= nil and
+         source_text.path_within(canonical_project_root, real) and
+         not path_in_any_root(real, excluded_children) and
+         not path_in_any_root(normalized, excluded_children) and
+         not seen_canonical[real] then
+        -- Also reject if the source root itself is a strict descendant with titan-config.lua
+        local blocked_nested = false
+        if real ~= canonical_project_root and has_nested_config_file(real) then
+          blocked_nested = true
+        end
+        if not blocked_nested then
+          seen_canonical[real] = true
+          result[#result + 1] = WritableRoot(normalized, real)
+        end
+      end
+    end
+  end
+  return result
+end
+
+local function directory_leads_to_writable_root(
+    dir_path: string, writable_roots: {WritableRoot}): boolean
+  for index = 1, #writable_roots do
+    local sr = writable_roots[index]
+    if source_text.path_within(dir_path, sr.lexical) and dir_path ~= sr.lexical then
+      return true
+    end
+  end
+  return false
+end
+
+local function discover_writable_dts(
+    config: project_config.ProjectConfig,
+    canonical_project_root: string,
+    writable_roots: {WritableRoot},
+    excluded_children: {string}): ({DiscoveredDts}, {string})
+  local discovered: {DiscoveredDts} = {}
+  local seen_phys: {string: boolean} = {}
+  local nested_configs_list: {string} = {}
+  local nested_configs_set: {string: boolean} = {}
+
+  local stack: {string} = {}
+  for index = #config.include, 1, -1 do
+    local inc = config.include[index]
+    local norm?, _? = source_text.normalize_absolute_path(inc)
+    if norm ~= nil then
+      local real? = realpath_normalized(norm)
+      if real ~= nil and source_text.path_within(canonical_project_root, real) and
+         not path_in_any_root(real, excluded_children) and
+         not path_in_any_root(norm, excluded_children) then
+        stack[#stack + 1] = norm
+      end
+    end
+  end
+
+  local visited_dirs: {string: boolean} = {}
+  while #stack > 0 do
+    local current = stack[#stack]
+    stack[#stack] = nil
+    local real_cur? = realpath_normalized(current)
+    if real_cur == nil or
+       not source_text.path_within(canonical_project_root, real_cur) or
+       path_in_any_root(real_cur, excluded_children) or
+       path_in_any_root(current, excluded_children) or
+       path_in_any_root(current, config.exclude) or
+       path_in_any_root(real_cur, config.exclude) then
+      -- Pruned outside authorized domain.
+    elseif not visited_dirs[real_cur] then
+      visited_dirs[real_cur] = true
+      -- Layer 1 nested workspace boundary: strict descendant with regular titan-config.lua
+      if real_cur ~= canonical_project_root and has_nested_config_file(real_cur) then
+        if not nested_configs_set[real_cur] then
+          nested_configs_set[real_cur] = true
+          nested_configs_list[#nested_configs_list + 1] = real_cur
+        end
+        if current ~= real_cur and not nested_configs_set[current] then
+          nested_configs_set[current] = true
+          nested_configs_list[#nested_configs_list + 1] = current
+        end
+      else
+        local entries?: {string} = nil
+        do
+          entries = fs.list(current)
+        catch
+          if error is async.CancellationReason then raise end
+          entries = nil
+        end
+        if entries ~= nil then
+          local names: {string} = {}
+          for idx = 1, #entries do names[idx] = entries[idx] end
+          sort_strings(names)
+          for idx = 1, #names do
+            local name = names[idx]
+            if name ~= "." and name ~= ".." and name ~= ".titan-ls" then
+              local child = source_text.join_path(current, name)
+              local meta?, err_name?, _? = lstat_classified(child)
+              if err_name == nil and meta ~= nil then
+                if meta.kind == "directory" then
+                  local allow_dir = name ~= "node_modules" or
+                    directory_leads_to_writable_root(child, writable_roots)
+                  if allow_dir and not path_in_any_root(child, config.exclude) and
+                     not path_in_any_root(child, excluded_children) then
+                    if valid_module_component(name) or
+                       directory_leads_to_writable_root(child, writable_roots) then
+                      stack[#stack + 1] = child
+                    end
+                  end
+                elseif meta.kind == "file" and source_text.dts_source_path(child) then
+                  if not path_in_any_root(child, config.exclude) and not seen_phys[child] then
+                    local owner? = select_writable_root(child, writable_roots)
+                    if owner ~= nil then
+                      local rel = relative_posix(owner.lexical, child)
+                      if #rel > 0 and not has_node_modules_segment(rel) then
+                        seen_phys[child] = true
+                        discovered[#discovered + 1] = DiscoveredDts(
+                          rel, child, owner, observation_from_stat(meta))
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- Deterministic sort by (logical_path, physical_path).
+  for index = 2, #discovered do
+    local cur = discovered[index]
+    local slot = index - 1
+    while slot >= 1 do
+      local prev = discovered[slot]
+      if prev.logical_path < cur.logical_path or
+         (prev.logical_path == cur.logical_path and prev.physical_path <= cur.physical_path) then
+        break
+      end
+      discovered[slot + 1] = prev
+      slot = slot - 1
+    end
+    discovered[slot + 1] = cur
+  end
+
+  local sorted_nested = unique_sorted_strings(nested_configs_list)
+  return discovered, sorted_nested
+end
+
+local function compute_domain_digest(
+    canonical_project_root: string,
+    writable_roots: {WritableRoot},
+    excluded_children: {string},
+    nested_configs: {string},
+    config: project_config.ProjectConfig): string
+  local w = strings.writer()
+  w:write("root:" .. canonical_project_root .. "\0")
+  w:write("target:" .. (config.target or "native") .. "\0")
+  w:write("writable:")
+  for i = 1, #writable_roots do
+    w:write(writable_roots[i].lexical .. "=" .. writable_roots[i].canonical .. ";")
+  end
+  w:write("\0include:")
+  for i = 1, #config.include do w:write(config.include[i] .. ";") end
+  w:write("\0exclude:")
+  for i = 1, #config.exclude do w:write(config.exclude[i] .. ";") end
+  w:write("\0children:")
+  for i = 1, #excluded_children do w:write(excluded_children[i] .. ";") end
+  w:write("\0nested:")
+  for i = 1, #nested_configs do w:write(nested_configs[i] .. ";") end
+  return content_identity.digest(w:drain())
+end
+
+-- Build exact existing_files map + topology_digest matching scripts/titan-dts-gen:391-536
+-- and titan-compiler/dts.lua:604-735 (VSC-D1, VSC-D5, VSC-D6).
+local function compute_topology_digest(
+    existing_files: {string: string},
+    duplicate_paths: {string: boolean}): string
+  local keys: {string} = {}
+  for k, _ in iteration.pairs(existing_files) do keys[#keys + 1] = k end
+  sort_strings(keys)
+  local dups: {string} = {}
+  for k, _ in iteration.pairs(duplicate_paths) do dups[#dups + 1] = k end
+  sort_strings(dups)
+  local w = strings.writer()
+  for i = 1, #keys do
+    local k = keys[i]
+    w:write(#k .. ":" .. k .. "=" .. existing_files[k] .. "\0")
+  end
+  w:write("DUPS:")
+  for i = 1, #dups do w:write(#dups[i] .. ":" .. dups[i] .. "\0") end
+  return content_identity.digest(w:drain())
+end
+
+local function record_stem_tree_for_root(
+    root: WritableRoot,
+    stem_rel: string,
+    canonical_project_root: string,
+    excluded_children: {string},
+    nested_configs: {string},
+    planned_kind_for_root: {string: integer},
+    existing_files: {string: string})
+  local root_abs = source_text.join_path(root.lexical, stem_rel)
+  local root_lst?, err_name?, _? = lstat_classified(root_abs)
+  if err_name ~= nil or root_lst == nil then return end
+
+  if root_lst.kind == "symlink" then
+    existing_files[stem_rel .. "/."] = "user"
+    return
+  end
+  if root_lst.kind ~= "directory" then return end
+
+  local root_real? = realpath_normalized(root_abs)
+  if root_real == nil or
+     not source_text.path_within(root.canonical, root_real) or
+     not path_within_canonical_domain(root_real, canonical_project_root,
+       excluded_children, nested_configs) then
+    existing_files[stem_rel .. "/."] = "user"
+    return
+  end
+
+  local visited: {string: boolean} = {}
+  visited[root_real] = true
+
+  local rel_stack: {string} = {stem_rel}
+  local abs_stack: {string} = {root_abs}
+  while #rel_stack > 0 do
+    local cur_rel = rel_stack[#rel_stack]
+    local cur_abs = abs_stack[#abs_stack]
+    rel_stack[#rel_stack] = nil
+    abs_stack[#abs_stack] = nil
+
+    local entries?: {string} = nil
+    do
+      entries = fs.list(cur_abs)
+    catch
+      if error is async.CancellationReason then raise end
+      entries = nil
+    end
+    if entries ~= nil then
+      local found_any = false
+      for i = 1, #entries do
+        local name = entries[i]
+        if name ~= "." and name ~= ".." then
+          found_any = true
+          local child_rel = cur_rel .. "/" .. name
+          local child_abs = source_text.join_path(cur_abs, name)
+          local lst?, cerr?, _? = lstat_classified(child_abs)
+          if cerr == nil and lst ~= nil then
+            if lst.kind == "directory" then
+              local child_real? = realpath_normalized(child_abs)
+              if child_real ~= nil and
+                 source_text.path_within(root.canonical, child_real) and
+                 path_within_canonical_domain(child_real, canonical_project_root,
+                   excluded_children, nested_configs) and
+                 not visited[child_real] then
+                visited[child_real] = true
+                rel_stack[#rel_stack + 1] = child_rel
+                abs_stack[#abs_stack + 1] = child_abs
+              else
+                existing_files[child_rel] = "user"
+              end
+            elseif lst.kind == "symlink" then
+              existing_files[child_rel] = "user"
+            elseif planned_kind_for_root[child_rel] == nil and
+                   not source_text.dts_source_path(child_rel) then
+              existing_files[child_rel] = "user"
+            end
+          end
+        end
+      end
+      if not found_any and existing_files[cur_rel] == nil then
+        existing_files[cur_rel .. "/."] = "user"
+      end
+    end
+  end
+end
+
+local function build_topology(
+    writable_roots: {WritableRoot},
+    config: project_config.ProjectConfig,
+    canonical_project_root: string,
+    excluded_children: {string},
+    nested_configs: {string},
+    work: PreWriteWork,
+    titan_sentinel: string,
+    js_sentinel: string): TopologyBuild
+  local existing_files: {string: string} = {}
+  local stem_dirs_list: {string} = {}
+  local stem_dirs_set: {string: boolean} = {}
+
+  -- Map root_canonical -> { rel_output -> KIND_TITAN | KIND_JS }
+  local planned_by_root: {string: {string: integer}} = {}
+  for index = 1, #work.planned_entries do
+    local entry = work.planned_entries[index]
+    local owner? = work.dts_by_logical[entry.dts_path]
+    if owner ~= nil then
+      local bucket? = planned_by_root[owner.owner_root.canonical]
+      if bucket == nil then
+        bucket = {}
+        planned_by_root[owner.owner_root.canonical] = bucket
+      end
+      bucket[entry.titan_path] = KIND_TITAN
+      bucket[entry.js_path] = KIND_JS
+    end
+  end
+
+  -- 1. Walk every writable SourceRoot for all .titan files (and check cross-root ownership).
+  for r_idx = 1, #writable_roots do
+    local root = writable_roots[r_idx]
+    local planned_for_root = planned_by_root[root.canonical] or ({} as {string: integer})
+    local visited: {string: boolean} = {}
+    local stack: {string} = {root.lexical}
+    while #stack > 0 do
+      local current = stack[#stack]
+      stack[#stack] = nil
+      local real_cur? = realpath_normalized(current)
+      if real_cur ~= nil and
+         source_text.path_within(root.canonical, real_cur) and
+         path_within_canonical_domain(real_cur, canonical_project_root,
+           excluded_children, nested_configs) and
+         not path_in_any_root(current, config.exclude) and
+         not visited[real_cur] then
+        visited[real_cur] = true
+        local entries?: {string} = nil
+        do
+          entries = fs.list(current)
+        catch
+          if error is async.CancellationReason then raise end
+          entries = nil
+        end
+        if entries ~= nil then
+          for i = 1, #entries do
+            local name = entries[i]
+            if name ~= "." and name ~= ".." and name ~= ".titan-ls" and
+               name ~= "node_modules" then
+              local child = source_text.join_path(current, name)
+              local meta?, err?, _? = lstat_classified(child)
+              if err == nil and meta ~= nil then
+                if meta.kind == "directory" then
+                  if valid_module_component(name) and
+                     not is_excluded_path(child, config.exclude,
+                       excluded_children, nested_configs) then
+                    stack[#stack + 1] = child
+                  end
+                elseif meta.kind == "file" and source_text.titan_source_path(child) then
+                  if not path_in_any_root(child, config.exclude) then
+                    local rel = relative_posix(root.lexical, child)
+                    if #rel > 0 then
+                      local is_gen = false
+                      if planned_for_root[rel] == KIND_TITAN then
+                        local inspected = inspect_checked_leaf(child, titan_sentinel, nil)
+                        case inspected
+                        when sentinel_ok(_) then is_gen = true
+                        else
+                        end
+                      end
+                      if is_gen and existing_files[rel] ~= "user" then
+                        existing_files[rel] = "generated"
+                      else
+                        existing_files[rel] = "user"
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- 2. Check exact planned .browser.titan and .bindings.mjs destinations and blocking parents.
+  for index = 1, #work.planned_entries do
+    local entry = work.planned_entries[index]
+    local owner? = work.dts_by_logical[entry.dts_path]
+    if owner ~= nil then
+      local root = owner.owner_root
+      -- Exact .browser.titan destination (catches symlinks/dirs sitting at destination)
+      local titan_phys = source_text.join_path(root.lexical, entry.titan_path)
+      local t_inspect = inspect_checked_leaf(titan_phys, titan_sentinel, nil)
+      case t_inspect
+      when absent() then
+      when sentinel_ok(_) then
+        if existing_files[entry.titan_path] ~= "user" then
+          existing_files[entry.titan_path] = "generated"
+        end
+      else
+        existing_files[entry.titan_path] = "user"
+      end
+
+      -- Exact .bindings.mjs destination
+      local js_phys = source_text.join_path(root.lexical, entry.js_path)
+      local j_inspect = inspect_checked_leaf(js_phys, js_sentinel, nil)
+      case j_inspect
+      when absent() then
+      when sentinel_ok(_) then
+        if existing_files[entry.js_path] ~= "user" then
+          existing_files[entry.js_path] = "generated"
+        end
+      else
+        existing_files[entry.js_path] = "user"
+      end
+
+      -- Check non-directory entries blocking required parent segments (VSC-D6)
+      local parent_rel = entry.module_slash
+      local last_slash = 0
+      for pos = #parent_rel, 1, -1 do
+        if strings.byte(parent_rel, pos) == 47 then
+          last_slash = pos
+          break
+        end
+      end
+      if last_slash > 0 then
+        local seg_prefix = strings.sub(parent_rel, 1, last_slash - 1)
+        local cur = root.lexical
+        local cur_rel = ""
+        local start = 1
+        while start <= #seg_prefix do
+          local slash? = strings.find(seg_prefix, "/", start)
+          local seg = ""
+          if slash == nil then
+            seg = strings.sub(seg_prefix, start)
+            start = #seg_prefix + 1
+          else
+            seg = strings.sub(seg_prefix, start, slash - 1)
+            start = slash + 1
+          end
+          cur = source_text.join_path(cur, seg)
+          cur_rel = cur_rel == "" and seg or (cur_rel .. "/" .. seg)
+          local pmeta?, perr?, _? = lstat_classified(cur)
+          if perr == nil and pmeta ~= nil and pmeta.kind ~= "directory" then
+            existing_files[cur_rel .. "/__parent_conflict__"] = "user"
+            break
+          end
+        end
+      end
+    end
+  end
+
+  -- 3. Enumerate stem directories across ALL writable roots (VSC-D1 parity with titan-dts-gen).
+  local checked_stems: {string: boolean} = {}
+  for index = 1, #work.planned_entries do
+    local entry = work.planned_entries[index]
+    local stem = entry.module_slash
+    if not checked_stems[stem] then
+      checked_stems[stem] = true
+      for r_idx = 1, #writable_roots do
+        local root = writable_roots[r_idx]
+        local stem_lex = source_text.join_path(root.lexical, stem)
+        if not stem_dirs_set[stem_lex] then
+          stem_dirs_set[stem_lex] = true
+          stem_dirs_list[#stem_dirs_list + 1] = stem_lex
+        end
+        local stem_can = source_text.join_path(root.canonical, stem)
+        if not stem_dirs_set[stem_can] then
+          stem_dirs_set[stem_can] = true
+          stem_dirs_list[#stem_dirs_list + 1] = stem_can
+        end
+        local planned_for_root = planned_by_root[root.canonical] or ({} as {string: integer})
+        record_stem_tree_for_root(
+          root, stem, canonical_project_root, excluded_children,
+          nested_configs, planned_for_root, existing_files)
+      end
+    end
+  end
+
+  local digest = compute_topology_digest(existing_files, work.duplicate_paths)
+  return TopologyBuild(existing_files, digest, unique_sorted_strings(stem_dirs_list))
+end
+
+-- Safe bounded creation of missing parent directories for dotted .d.ts names (VSC-D6).
+local function ensure_output_parent_dir(
+    owner_root: WritableRoot,
+    rel_output_path: string,
+    canonical_project_root: string,
+    excluded_children: {string},
+    nested_configs: {string}): (string?, string?)
+  local slash_positions: {integer} = {}
+  for pos = 1, #rel_output_path do
+    if strings.byte(rel_output_path, pos) == 47 then
+      slash_positions[#slash_positions + 1] = pos
+    end
+  end
+  if #slash_positions == 0 then
+    local real_root? = realpath_normalized(owner_root.lexical)
+    if real_root == nil or
+       not path_within_canonical_domain(real_root, canonical_project_root,
+         excluded_children, nested_configs) then
+      return nil, "output root is outside authorized workspace domain"
+    end
+    return owner_root.lexical, nil
+  end
+  if #slash_positions > MAX_PARENT_DEPTH then
+    return nil, "output parent directory depth exceeds maximum (" .. MAX_PARENT_DEPTH .. ")"
+  end
+
+  local cur = owner_root.lexical
+  local start = 1
+  for i = 1, #slash_positions do
+    local seg = strings.sub(rel_output_path, start, slash_positions[i] - 1)
+    start = slash_positions[i] + 1
+    if not valid_module_component(seg) then
+      return nil, "invalid output parent directory component '" .. seg .. "'"
+    end
+    local next_dir = source_text.join_path(cur, seg)
+    if path_in_any_root(next_dir, excluded_children) or
+       path_in_any_root(next_dir, nested_configs) then
+      return nil, "output parent directory '" .. next_dir .. "' enters excluded nested workspace"
+    end
+    local meta?, err_name?, err_msg? = lstat_classified(next_dir)
+    if err_name ~= nil then
+      return nil, "cannot inspect output parent directory '" .. next_dir .. "': " ..
+        (err_msg or err_name)
+    end
+    if meta == nil then
+      do
+        fs.mkdir(next_dir)
+      catch
+        if error is async.CancellationReason then raise end
+        if error is async.OperationError then
+          local failure = error as async.OperationError
+          if failure.name ~= "EEXIST" then
+            return nil, "cannot create output parent directory '" .. next_dir .. "': " ..
+              failure.message
+          end
+        else
+          return nil, "cannot create output parent directory '" .. next_dir .. "': " ..
+            strings.tostring(error)
+        end
+      end
+      meta, err_name, err_msg = lstat_classified(next_dir)
+      if err_name ~= nil or meta == nil then
+        return nil, "cannot verify created output parent directory '" .. next_dir .. "'"
+      end
+    end
+    if meta.kind ~= "directory" then
+      return nil, "cannot create output directory '" .. next_dir ..
+        "': path exists and is a " .. meta.kind
+    end
+    local real_next? = realpath_normalized(next_dir)
+    if real_next == nil or
+       not source_text.path_within(owner_root.canonical, real_next) or
+       not path_within_canonical_domain(real_next, canonical_project_root,
+         excluded_children, nested_configs) then
+      return nil, "output parent directory '" .. next_dir .. "' resolves outside authorized workspace"
+    end
+    if real_next ~= canonical_project_root and has_nested_config_file(real_next) then
+      return nil, "output parent directory '" .. next_dir .. "' contains a nested titan-config.lua"
+    end
+    cur = next_dir
+  end
+  return cur, nil
+end
+
+local union WriteOutcome
+  unchanged(observation: content_identity.FileObservation)
+  written(observation: content_identity.FileObservation)
+  conflict(message: string)
+end
+
+-- Exclusive staging + post-hook checked-leaf revalidation + rename (VSC-D3).
+local function write_atomic_exclusive(
+    target: string,
+    contents: string,
+    expected_sentinel: string,
+    owner_root: WritableRoot,
+    canonical_project_root: string,
+    excluded_children: {string},
+    nested_configs: {string},
+    hooks: Hooks?): WriteOutcome
+  local inspected = inspect_checked_leaf(target, expected_sentinel, contents)
+  local was_absent = false
+  local before_obs: content_identity.FileObservation? = nil
+  local existing_mode: integer? = nil
+  case inspected
+  when absent() then
+    was_absent = true
+  when up_to_date(obs) then
+    return WriteOutcome.unchanged(obs)
+  when needs_write(obs, mode) then
+    before_obs = obs
+    existing_mode = mode
+  when user_owned() then
+    return WriteOutcome.conflict(
+      "refusing to overwrite non-generated file '" .. target .. "'")
+  when non_regular(kind) then
+    return WriteOutcome.conflict(
+      "refusing to overwrite non-regular " .. kind .. " at '" .. target .. "'")
+  when io_error(name, msg) then
+    return WriteOutcome.conflict(
+      "cannot inspect output '" .. target .. "' (" .. name .. "): " .. msg)
+  when sentinel_ok(obs) then
+    before_obs = obs
+  end
+
+  local parent_dir = source_text.parent_directory(target)
+  local fd: integer = -1
+  local staging_path = ""
+
+  if ffi.VSCODE_TITAN_WINDOWS == 0 and existing_mode == nil then
+    local open_flags = (uv.FS_O_WRONLY as integer) | (uv.FS_O_CREAT as integer) |
+      (uv.FS_O_EXCL as integer) | ((uv.FS_O_NOFOLLOW or 0) as integer)
+    local opened = false
+    for _ = 1, MAX_STAGING_ATTEMPTS do
+      local candidate = source_text.join_path(
+        parent_dir, ".titan-dts-gen-" .. random_staging_suffix() .. ".tmp")
+      if hooks ~= nil and hooks.before_open_staging ~= nil then
+        hooks.before_open_staging(candidate)
+      end
+      local opened_fd?, ocode = uv_open_fd(candidate, open_flags, 438)
+      if ocode == 0 and opened_fd ~= nil then
+        fd = opened_fd
+        staging_path = candidate
+        opened = true
+        break
+      elseif uv.err_name(ocode) ~= "EEXIST" then
+        return WriteOutcome.conflict(
+          "cannot create staging file in '" .. parent_dir .. "': " .. uv.strerror(ocode))
+      end
+    end
+    if not opened then
+      return WriteOutcome.conflict(
+        "exhausted exclusive staging attempts in '" .. parent_dir .. "'")
+    end
+  else
+    local template = source_text.join_path(parent_dir, ".titan-dts-gen-XXXXXX")
+    if hooks ~= nil and hooks.before_open_staging ~= nil then
+      hooks.before_open_staging(template)
+    end
+    local created?, mcode = uv_mkstemp_file(template)
+    if mcode < 0 or created == nil or created.path == "" then
+      return WriteOutcome.conflict(
+        "cannot create staging file in '" .. parent_dir .. "': " .. uv.strerror(mcode))
+    end
+    fd = created.fd
+    staging_path = created.path
+  end
+
+  local closed = false
+  local renamed = false
+  defer do
+    if not closed and fd >= 0 then uv_close_fd(fd) end
+    if not renamed and staging_path ~= "" then
+      do
+        fs.unlink(staging_path)
+      catch
+        if error is async.CancellationReason then raise end
+      end
+    end
+  end
+
+  local wcode = uv_write_fd(fd, contents)
+  if wcode < 0 then
+    return WriteOutcome.conflict(
+      "cannot write staging file for '" .. target .. "': " .. uv.strerror(wcode))
+  end
+
+  if ffi.VSCODE_TITAN_WINDOWS == 0 and existing_mode ~= nil then
+    local ccode = uv_fchmod_fd(fd, existing_mode)
+    if ccode < 0 then
+      return WriteOutcome.conflict(
+        "cannot preserve permissions on '" .. target .. "': " .. uv.strerror(ccode))
+    end
+  end
+
+  local close_code = uv_close_fd(fd)
+  closed = true
+  if close_code < 0 then
+    return WriteOutcome.conflict(
+      "cannot close staging file for '" .. target .. "': " .. uv.strerror(close_code))
+  end
+
+  if hooks ~= nil and hooks.before_rename ~= nil then
+    hooks.before_rename(target)
+  end
+
+  -- Post-hook revalidation: parent containment + target leaf identity (VSC-D3).
+  local real_parent? = realpath_normalized(parent_dir)
+  if real_parent == nil or
+     not source_text.path_within(owner_root.canonical, real_parent) or
+     not path_within_canonical_domain(real_parent, canonical_project_root,
+       excluded_children, nested_configs) then
+    return WriteOutcome.conflict(
+      "output parent '" .. parent_dir .. "' changed outside authorized workspace before commit")
+  end
+  local live?, live_err?, live_msg? = lstat_classified(target)
+  if live_err ~= nil then
+    return WriteOutcome.conflict(
+      "cannot revalidate '" .. target .. "' before commit (" .. live_err .. "): " ..
+      (live_msg or live_err))
+  end
+  if was_absent then
+    if live ~= nil then
+      return WriteOutcome.conflict(
+        "output '" .. target .. "' appeared concurrently before commit; refusing to overwrite")
+    end
+  else
+    if live == nil or live.kind ~= "file" or before_obs == nil or
+       not content_identity.same_observation(before_obs, observation_from_stat(live)) then
+      return WriteOutcome.conflict(
+        "output '" .. target .. "' changed concurrently before commit; refusing to overwrite")
+    end
+  end
+
+  do
+    fs.rename(staging_path, target)
+    renamed = true
+  catch
+    if error is async.CancellationReason then raise end
+    return WriteOutcome.conflict(
+      "cannot commit generated output '" .. target .. "': " .. strings.tostring(error))
+  end
+
+  local post?, _?, _? = lstat_classified(target)
+  if post ~= nil and post.kind == "file" then
+    return WriteOutcome.written(observation_from_stat(post))
+  end
+  return WriteOutcome.written(
+    content_identity.FileObservation("file", 0, 0, #contents, "written"))
+end
+
+-- Safe checked-leaf orphan unlink with post-hook revalidation (VSC-D3, VSC-D4).
+local function safe_unlink_orphan(
+    row: PersistedOutput,
+    expected_sentinel: string,
+    canonical_project_root: string,
+    excluded_children: {string},
+    nested_configs: {string},
+    hooks: Hooks?): boolean
+  local parent_dir = source_text.parent_directory(row.output_path)
+  local real_parent? = realpath_normalized(parent_dir)
+  if real_parent == nil or
+     not path_within_canonical_domain(real_parent, canonical_project_root,
+       excluded_children, nested_configs) then
+    return false
+  end
+
+  local before_inspect = inspect_checked_leaf(row.output_path, expected_sentinel, nil)
+  local before_obs: content_identity.FileObservation? = nil
+  case before_inspect
+  when sentinel_ok(obs) then before_obs = obs
+  else
+    return false
+  end
+  if before_obs == nil then return false end
+
+  if hooks ~= nil and hooks.before_unlink ~= nil then
+    hooks.before_unlink(row.output_path)
+  end
+
+  -- Revalidate parent + checked-leaf identity AFTER before_unlink hook (VSC-D3).
+  local post_parent? = realpath_normalized(parent_dir)
+  if post_parent == nil or
+     not path_within_canonical_domain(post_parent, canonical_project_root,
+       excluded_children, nested_configs) then
+    return false
+  end
+  local after_inspect = inspect_checked_leaf(row.output_path, expected_sentinel, nil)
+  case after_inspect
+  when sentinel_ok(after_obs) then
+    if not content_identity.same_observation(before_obs, after_obs) then
+      return false
+    end
+  else
+    return false
+  end
+
+  do
+    fs.unlink(row.output_path)
+    return true
+  catch
+    if error is async.CancellationReason then raise end
+    if error is async.OperationError and (error as async.OperationError).name == "ENOENT" then
+      return false
+    end
+    logging.emit("info", "dts.unlink_error", {
+      ["path"] = row.output_path,
+      ["message"] = strings.tostring(error),
+    })
+    return false
+  end
+end
+
+-- SQLite persistence helpers (always called in short Store leases, never around FS/Lua).
+local function load_persisted(store: workspace_store.Store): PersistedSnapshot
+  local access = store:acquire()
+  defer access:release()
+  local conn = access.connection
+  local state: PersistedSyncState? = nil
+  local srows = workspace_store.rows(conn,
+    "SELECT compiler_identity,domain_digest,topology_digest,had_errors " ..
+    "FROM main.dts_sync_state WHERE singleton=1")
+  if #srows == 1 then
+    local row = srows[1]
+    state = PersistedSyncState(
+      workspace_store.bytes(row, 1),
+      workspace_store.bytes(row, 2),
+      workspace_store.bytes(row, 3),
+      (row:get(4) as integer) ~= 0)
+  end
+
+  local inputs: {string: PersistedInput} = {}
+  local irows = workspace_store.rows(conn,
+    "SELECT logical_path,physical_path,owner_root,modified_seconds," ..
+    "modified_nanoseconds,size,physical_identity,sha256,has_error FROM main.dts_inputs")
+  for i = 1, #irows do
+    local row = irows[i]
+    local logical = workspace_store.bytes(row, 1)
+    local obs = content_identity.FileObservation(
+      "file", row:get(4) as integer, row:get(5) as integer,
+      row:get(6) as integer, workspace_store.bytes(row, 7))
+    inputs[logical] = PersistedInput(
+      logical, workspace_store.bytes(row, 2), workspace_store.bytes(row, 3),
+      obs, workspace_store.bytes(row, 8), (row:get(9) as integer) ~= 0)
+  end
+
+  local outputs: {string: PersistedOutput} = {}
+  local orows = workspace_store.rows(conn,
+    "SELECT output_path,source_dts_path,logical_dts_path,owner_root,kind," ..
+    "modified_seconds,modified_nanoseconds,size,physical_identity FROM main.dts_outputs")
+  for i = 1, #orows do
+    local row = orows[i]
+    local out_path = workspace_store.bytes(row, 1)
+    local obs = content_identity.FileObservation(
+      "file", row:get(6) as integer, row:get(7) as integer,
+      row:get(8) as integer, workspace_store.bytes(row, 9))
+    outputs[out_path] = PersistedOutput(
+      out_path, workspace_store.bytes(row, 2), workspace_store.bytes(row, 3),
+      workspace_store.bytes(row, 4), row:get(5) as integer, obs)
+  end
+
+  local diagnostics: {bridge.DtsDiagnostic} = {}
+  local drows = workspace_store.rows(conn,
+    "SELECT path,line,column_number,message FROM main.dts_diagnostics ORDER BY ordinal")
+  for i = 1, #drows do
+    local row = drows[i]
+    diagnostics[#diagnostics + 1] = bridge.DtsDiagnostic(
+      workspace_store.bytes(row, 1), row:get(2) as integer,
+      row:get(3) as integer, workspace_store.bytes(row, 4))
+  end
+
+  return PersistedSnapshot(state, inputs, outputs, diagnostics)
+end
+
+local function commit_persisted(
+    store: workspace_store.Store,
+    state: PersistedSyncState,
+    inputs: {PersistedInput},
+    outputs: {PersistedOutput},
+    diagnostics: {bridge.DtsDiagnostic})
+  local access = store:acquire()
+  defer access:release()
+  local conn = access.connection
+  conn:set_autocommit(false)
+  local committed = false
+  defer do
+    if not committed then conn:rollback() end
+  end
+
+  workspace_store.execute(conn, "DELETE FROM main.dts_sync_state")
+  workspace_store.execute(conn, "DELETE FROM main.dts_inputs")
+  workspace_store.execute(conn, "DELETE FROM main.dts_outputs")
+  workspace_store.execute(conn, "DELETE FROM main.dts_diagnostics")
+
+  workspace_store.execute(conn,
+    "INSERT INTO main.dts_sync_state VALUES(1,?,?,?,?)",
+    sqlite3.Blob(state.compiler_identity),
+    sqlite3.Blob(state.domain_digest),
+    sqlite3.Blob(state.topology_digest),
+    state.had_errors and 1 or 0)
+
+  if #inputs > 0 then
+    local ins = conn:prepare("INSERT INTO main.dts_inputs VALUES(?,?,?,?,?,?,?,?,?)")
+    defer ins:close()
+    for i = 1, #inputs do
+      local item = inputs[i]
+      ins:execute(
+        sqlite3.Blob(item.logical_path),
+        sqlite3.Blob(item.physical_path),
+        sqlite3.Blob(item.owner_root),
+        item.observation.modified_seconds,
+        item.observation.modified_nanoseconds,
+        item.observation.size,
+        sqlite3.Blob(item.observation.physical_identity),
+        sqlite3.Blob(item.sha256),
+        item.has_error and 1 or 0)
+    end
+  end
+
+  if #outputs > 0 then
+    local ins = conn:prepare("INSERT INTO main.dts_outputs VALUES(?,?,?,?,?,?,?,?,?)")
+    defer ins:close()
+    for i = 1, #outputs do
+      local item = outputs[i]
+      ins:execute(
+        sqlite3.Blob(item.output_path),
+        sqlite3.Blob(item.source_dts_path),
+        sqlite3.Blob(item.logical_dts_path),
+        sqlite3.Blob(item.owner_root),
+        item.kind,
+        item.observation.modified_seconds,
+        item.observation.modified_nanoseconds,
+        item.observation.size,
+        sqlite3.Blob(item.observation.physical_identity))
+    end
+  end
+
+  if #diagnostics > 0 then
+    local ins = conn:prepare("INSERT INTO main.dts_diagnostics VALUES(?,?,?,?,?)")
+    defer ins:close()
+    for i = 1, #diagnostics do
+      local d = diagnostics[i]
+      ins:execute(i, sqlite3.Blob(d.path), d.line, d.column, sqlite3.Blob(d.message))
+    end
+  end
+
+  conn:commit()
+  committed = true
+end
+
+local function mtime_ge(left: content_identity.FileObservation,
+                        right_sec: integer, right_nsec: integer): boolean
+  if left.modified_seconds ~= right_sec then
+    return left.modified_seconds > right_sec
+  end
+  return left.modified_nanoseconds >= right_nsec
+end
+
+local function collect_tracked_output_paths(outputs: {PersistedOutput}): {string}
+  local list: {string} = {}
+  for i = 1, #outputs do
+    list[#list + 1] = outputs[i].output_path
+    local real? = realpath_normalized(outputs[i].output_path)
+    if real ~= nil and real ~= outputs[i].output_path then
+      list[#list + 1] = real
+    end
+  end
+  return unique_sorted_strings(list)
+end
+
+local function collect_tracked_output_paths_map(
+    outputs: {string: PersistedOutput}): {string}
+  local list: {string} = {}
+  for _, item in iteration.pairs(outputs) do
+    list[#list + 1] = item.output_path
+    local real? = realpath_normalized(item.output_path)
+    if real ~= nil and real ~= item.output_path then
+      list[#list + 1] = real
+    end
+  end
+  return unique_sorted_strings(list)
+end
+
+local function canonicalize_child_roots(child_roots: {string}?): {string}
+  if child_roots == nil then return {} end
+  local out: {string} = {}
+  for i = 1, #child_roots do
+    local raw = child_roots[i]
+    if #raw > 0 then
+      local can = roots.canonical(raw)
+      out[#out + 1] = can
+      local norm?, _? = source_text.normalize_absolute_path(raw)
+      if norm ~= nil and norm ~= can then out[#out + 1] = norm end
+    end
+  end
+  return unique_sorted_strings(out)
+end
+
+--- Create one Runner owned by a project_service.Service instance.
+function create(excluded_child_roots: {string}?, hooks: Hooks?): Runner
+  return Runner {
+    excluded_child_roots = canonicalize_child_roots(excluded_child_roots),
+    dirty_paths = {},
+    dirty_path_count = 0,
+    force_rehash = false,
+    self_written_outputs = {},
+    hooks = hooks,
+    last_stats = nil,
+  }
+end
+
+--- Replace the excluded child roots list (called on router topology changes).
+function Runner:set_excluded_child_roots(child_roots: {string})
+  self.excluded_child_roots = canonicalize_child_roots(child_roots)
+  -- Drop self-written output cache entries inside newly excluded child roots.
+  for path, _ in iteration.pairs(self.self_written_outputs) do
+    if path_in_any_root(path, self.excluded_child_roots) then
+      self.self_written_outputs[path] = nil
+    end
+  end
+end
+
+--- Return the normalized excluded child roots currently held by this runner.
+function Runner:excluded_children(): {string}
+  local out: {string} = {}
+  for i = 1, #self.excluded_child_roots do out[i] = self.excluded_child_roots[i] end
+  return out
+end
+
+--- Record that a watcher set change or burst invalidated mtime-only warm witnesses.
+function Runner:mark_all_dirty()
+  self.force_rehash = true
+end
+
+--- Record one watcher-reported path change for warm SHA-256 revalidation.
+function Runner:mark_path_dirty(path: string)
+  if self.force_rehash then return end
+  if not self.dirty_paths[path] then
+    if self.dirty_path_count >= MAX_DIRTY_PATHS then
+      self.force_rehash = true
+      self.dirty_paths = {}
+      self.dirty_path_count = 0
+      return
+    end
+    self.dirty_paths[path] = true
+    self.dirty_path_count = self.dirty_path_count + 1
+  end
+end
+
+--- Return counters from the most recent sync() pass, if any.
+function Runner:last_sync_stats(): SyncStats?
+  return self.last_stats
+end
+
+local function Runner:consume_dirty_hints(): (boolean, {string: boolean})
+  local force = self.force_rehash
+  local paths_copy = self.dirty_paths
+  self.force_rehash = false
+  self.dirty_paths = {}
+  self.dirty_path_count = 0
+
+  -- Ignore single self-caused watcher hints whose live lstat still matches
+  -- the exact FileObservation committed by our own rename (prevents watch loops).
+  local filtered: {string: boolean} = {}
+  for path, _ in iteration.pairs(paths_copy) do
+    local expected? = self.self_written_outputs[path]
+    if expected ~= nil then
+      local live?, err?, _? = lstat_classified(path)
+      if err == nil and live ~= nil and live.kind == "file" and
+         content_identity.same_observation(expected, observation_from_stat(live)) then
+        self.self_written_outputs[path] = nil
+      else
+        self.self_written_outputs[path] = nil
+        filtered[path] = true
+      end
+    else
+      filtered[path] = true
+    end
+  end
+  return force, filtered
+end
+
+local function build_pre_write_work(
+    compiler: bridge.Compiler,
+    discovered: {DiscoveredDts},
+    planned_calls: integer): (PreWriteWork, integer)
+  local by_lower: {string: {DiscoveredDts}} = {}
+  for i = 1, #discovered do
+    local item = discovered[i]
+    local key = strings.lower(item.logical_path)
+    local bucket? = by_lower[key]
+    if bucket == nil then
+      bucket = {}
+      by_lower[key] = bucket
+    end
+    bucket[#bucket + 1] = item
+  end
+
+  local pre_diags: {bridge.DtsDiagnostic} = {}
+  local dup_paths: {string: boolean} = {}
+  local unique_logical: {string} = {}
+  local dts_by_logical: {string: DiscoveredDts} = {}
+
+  for i = 1, #discovered do
+    local item = discovered[i]
+    local bucket = by_lower[strings.lower(item.logical_path)]
+    if #bucket > 1 then
+      dup_paths[item.physical_path] = true
+      local others = strings.writer()
+      local first = true
+      for j = 1, #bucket do
+        if bucket[j].physical_path ~= item.physical_path then
+          if not first then others:write(", ") end
+          first = false
+          others:write("'" .. bucket[j].physical_path .. "'")
+        end
+      end
+      pre_diags[#pre_diags + 1] = bridge.DtsDiagnostic(
+        item.physical_path, 1, 1,
+        "duplicate logical declaration path '" .. item.logical_path ..
+        "' across configured source roots (collides with " .. others:drain() .. ")")
+    else
+      unique_logical[#unique_logical + 1] = item.logical_path
+      dts_by_logical[item.logical_path] = item
+    end
+  end
+
+  local planned_entries: {bridge.DtsPlannedEntry} = {}
+  local planned_by_dts: {string: bridge.DtsPlannedEntry} = {}
+  local active_outputs: {string: boolean} = {}
+  local output_owner: {string: DiscoveredDts} = {}
+  local output_kind: {string: integer} = {}
+
+  if #unique_logical > 0 then
+    local pass12 = compiler:plan_dts_project(unique_logical, nil)
+    planned_calls = planned_calls + 1
+    for i = 1, #pass12.entries do
+      local entry = pass12.entries[i]
+      planned_entries[#planned_entries + 1] = entry
+      planned_by_dts[entry.dts_path] = entry
+      local owner? = dts_by_logical[entry.dts_path]
+      if owner ~= nil then
+        local t_phys = source_text.join_path(owner.owner_root.lexical, entry.titan_path)
+        local j_phys = source_text.join_path(owner.owner_root.lexical, entry.js_path)
+        active_outputs[t_phys] = true
+        active_outputs[j_phys] = true
+        output_owner[entry.titan_path] = owner
+        output_owner[entry.js_path] = owner
+        output_kind[entry.titan_path] = KIND_TITAN
+        output_kind[entry.js_path] = KIND_JS
+      end
+    end
+  end
+
+  return PreWriteWork(
+    active_outputs, planned_entries, planned_by_dts,
+    output_owner, output_kind, pre_diags, dup_paths,
+    unique_logical, dts_by_logical), planned_calls
+end
+
+local function is_source_in_active_writable_scope(
+    source_path: string,
+    config: project_config.ProjectConfig,
+    canonical_project_root: string,
+    writable_roots: {WritableRoot},
+    excluded_children: {string},
+    nested_configs: {string}): boolean
+  if config.target ~= "browser" then return false end
+  if not source_text.path_within(canonical_project_root, source_path) then
+    -- Check if parent resolves inside canonical_project_root
+    local parent = source_text.parent_directory(source_path)
+    local real_parent? = realpath_normalized(parent)
+    if real_parent == nil or not source_text.path_within(canonical_project_root, real_parent) then
+      return false
+    end
+  end
+  if is_excluded_path(source_path, config.exclude, excluded_children, nested_configs) then
+    return false
+  end
+  local in_include = false
+  for i = 1, #config.include do
+    local norm?, _? = source_text.normalize_absolute_path(config.include[i])
+    if norm ~= nil and source_text.path_within(norm, source_path) then
+      in_include = true
+      break
+    end
+  end
+  if not in_include then return false end
+  local owner? = select_writable_root(source_path, writable_roots)
+  if owner == nil then return false end
+  local rel = relative_posix(owner.lexical, source_path)
+  if #rel == 0 or has_node_modules_segment(rel) then return false end
+  return true
+end
+
+local function read_all_dts_sources(
+    discovered: {DiscoveredDts},
+    work: PreWriteWork,
+    max_file_bytes: integer,
+    max_project_bytes: integer,
+    hooks: Hooks?): ({bridge.DtsInput}, {string: string}, {string: content_identity.FileObservation}, {string: boolean}, {bridge.DtsDiagnostic})
+  local inputs: {bridge.DtsInput} = {}
+  local sha_by_logical: {string: string} = {}
+  local obs_by_logical: {string: content_identity.FileObservation} = {}
+  local failed_read: {string: boolean} = {}
+  local diags: {bridge.DtsDiagnostic} = {}
+  local remaining_project = max_project_bytes
+
+  for i = 1, #discovered do
+    local item = discovered[i]
+    if not work.duplicate_paths[item.physical_path] then
+      local budget = max_file_bytes
+      local capped_by_project = false
+      if remaining_project < budget then
+        budget = remaining_project
+        capped_by_project = true
+      end
+      if budget <= 0 then
+        failed_read[item.logical_path] = true
+        diags[#diags + 1] = bridge.DtsDiagnostic(
+          item.physical_path, 1, 1,
+          "project declaration sources exceed maximum total size (" ..
+          max_project_bytes .. " bytes)")
+      else
+        local outcome = read_checked_leaf(item.physical_path, budget, hooks)
+        case outcome
+        when ok(bytes, obs, _) then
+          remaining_project = remaining_project - #bytes
+          inputs[#inputs + 1] = bridge.DtsInput(item.logical_path, bytes)
+          sha_by_logical[item.logical_path] = content_identity.digest(bytes)
+          obs_by_logical[item.logical_path] = obs
+        when absent() then
+          failed_read[item.logical_path] = true
+          diags[#diags + 1] = bridge.DtsDiagnostic(
+            item.physical_path, 1, 1,
+            "declaration file disappeared during read")
+        when non_regular(kind) then
+          failed_read[item.logical_path] = true
+          diags[#diags + 1] = bridge.DtsDiagnostic(
+            item.physical_path, 1, 1,
+            "refusing to read non-regular " .. kind .. " declaration file")
+        when too_large(sz) then
+          failed_read[item.logical_path] = true
+          if capped_by_project and sz <= max_file_bytes then
+            diags[#diags + 1] = bridge.DtsDiagnostic(
+              item.physical_path, 1, 1,
+              "project declaration sources exceed maximum total size (" ..
+              max_project_bytes .. " bytes)")
+          else
+            diags[#diags + 1] = bridge.DtsDiagnostic(
+              item.physical_path, 1, 1,
+              "declaration file size (" .. sz .. " bytes) exceeds maximum (" ..
+              max_file_bytes .. " bytes)")
+          end
+        when unstable() then
+          failed_read[item.logical_path] = true
+          diags[#diags + 1] = bridge.DtsDiagnostic(
+            item.physical_path, 1, 1,
+            "declaration file changed repeatedly while reading")
+        when io_error(name, msg) then
+          failed_read[item.logical_path] = true
+          diags[#diags + 1] = bridge.DtsDiagnostic(
+            item.physical_path, 1, 1,
+            "cannot read declaration file (" .. name .. "): " .. msg)
+        end
+      end
+    end
+  end
+
+  return inputs, sha_by_logical, obs_by_logical, failed_read, diags
+end
+
+--- Run one synchronized .d.ts generation pass before project_discovery.
+-- Never holds a workspace Store lease across filesystem or Lua compiler work.
+function Runner:sync(
+    compiler: bridge.Compiler,
+    cache: workspace_cache.Cache,
+    config: project_config.ProjectConfig,
+    compiler_identity: string): SyncOutcome
+  local canonical_root = roots.canonical(config.project_root)
+  local excluded_children = self:excluded_children()
+
+  -- Native target or pre-0.6.4 compiler without titan-compiler.dts: clean no-op.
+  -- Drop tracking rows on target change away from browser without touching disk (VSC-D4).
+  if not compiler:has_dts() or config.target ~= "browser" then
+    local domain_digest = compute_domain_digest(
+      canonical_root, {}, excluded_children, {}, config)
+    local persisted = load_persisted(cache.store)
+    local has_tracked = false
+    for _, _ in iteration.pairs(persisted.outputs) do has_tracked = true; break end
+    if not has_tracked then
+      for _, _ in iteration.pairs(persisted.inputs) do has_tracked = true; break end
+    end
+    if has_tracked or #persisted.diagnostics > 0 then
+      commit_persisted(
+        cache.store,
+        PersistedSyncState(compiler_identity, domain_digest, "", false),
+        {}, {}, {})
+    end
+    local empty_domain = NavigationDomain(
+      canonical_root, {}, excluded_children, {}, domain_digest, {}, {})
+    local stats = SyncStats(0, 0, 0, 0, false, false, false, false)
+    self.last_stats = stats
+    return SyncOutcome({}, empty_domain, stats)
+  end
+
+  local max_file_bytes, max_project_bytes = compiler:dts_limits()
+  local titan_sentinel, js_sentinel = compiler:dts_sentinels()
+  local compiled_calls = 0
+  local planned_calls = 0
+  local files_written = 0
+  local files_unlinked = 0
+  local replan_triggered = false
+
+  local force_dirty, dirty_paths = self:consume_dirty_hints()
+
+  local attempt = 0
+  while attempt < 2 do
+    attempt = attempt + 1
+    local writable_roots = compute_writable_roots(config, canonical_root, excluded_children)
+    local discovered, nested_configs = discover_writable_dts(
+      config, canonical_root, writable_roots, excluded_children)
+    local domain_digest = compute_domain_digest(
+      canonical_root, writable_roots, excluded_children, nested_configs, config)
+
+    -- Short Store lease: read persisted sync tables.
+    local persisted = load_persisted(cache.store)
+
+    -- Pass 1-2 path planning (zero body parsing) to know exact active claimed outputs.
+    local work, next_planned = build_pre_write_work(compiler, discovered, planned_calls)
+    planned_calls = next_planned
+
+    -- Confirmed-absence AND unclaimed orphan cleanup (VSC-D3, VSC-D4 Section 6 #4).
+    local remaining_prev_outputs: {string: PersistedOutput} = {}
+    local any_orphan_changed = false
+    for out_path, row in iteration.pairs(persisted.outputs) do
+      if work.active_planned_outputs[out_path] then
+        -- Active planned input claims this output path: NEVER unlink (transfers ownership)!
+        remaining_prev_outputs[out_path] = row
+      else
+        any_orphan_changed = true
+        -- Check whether source_dts_path is still inside active writable scope AND confirmed ENOENT.
+        local in_scope = is_source_in_active_writable_scope(
+          row.source_dts_path, config, canonical_root, writable_roots,
+          excluded_children, nested_configs)
+        if in_scope then
+          local src_meta?, src_err?, _? = lstat_classified(row.source_dts_path)
+          if src_err == nil and src_meta == nil then
+            -- Confirmed ENOENT inside active writable scope AND unclaimed: safe unlink!
+            local expected_sent = row.kind == KIND_TITAN and titan_sentinel or js_sentinel
+            if safe_unlink_orphan(
+                row, expected_sent, canonical_root, excluded_children,
+                nested_configs, self.hooks) then
+              files_unlinked = files_unlinked + 1
+            end
+          end
+        end
+        -- Either unlinked or scope-lost/still-present: drop tracking row.
+      end
+    end
+
+    -- Case 1: Empty writable .d.ts set.
+    if #discovered == 0 then
+      local empty_domain = NavigationDomain(
+        canonical_root, writable_roots, excluded_children, nested_configs,
+        domain_digest, {}, {})
+      local already_empty = persisted.state ~= nil and
+        persisted.state.compiler_identity == compiler_identity and
+        persisted.state.domain_digest == domain_digest and
+        not any_orphan_changed and
+        #persisted.diagnostics == 0
+      if already_empty then
+        for _, _ in iteration.pairs(persisted.inputs) do already_empty = false; break end
+      end
+      if not already_empty then
+        commit_persisted(
+          cache.store,
+          PersistedSyncState(compiler_identity, domain_digest, "", false),
+          {}, {}, {})
+      end
+      local stats = SyncStats(
+        compiled_calls, planned_calls, files_written, files_unlinked,
+        already_empty, false, false, replan_triggered)
+      self.last_stats = stats
+      return SyncOutcome({}, empty_domain, stats)
+    end
+
+    -- Build project-wide collision inventory + topology_digest (including stems_to_check).
+    local topology = build_topology(
+      writable_roots, config, canonical_root, excluded_children,
+      nested_configs, work, titan_sentinel, js_sentinel)
+
+    -- Check whether any tracked output is dirty-hinted or changed on disk.
+    local outputs_match = true
+    local dts_obs_all_match = true
+    local dts_set_matches = false
+    local prev_state? = persisted.state
+
+    if prev_state ~= nil and
+       prev_state.compiler_identity == compiler_identity and
+       prev_state.domain_digest == domain_digest and
+       prev_state.topology_digest == topology.digest and
+       not any_orphan_changed then
+      local prev_count = 0
+      for _, _ in iteration.pairs(persisted.inputs) do prev_count = prev_count + 1 end
+      if prev_count == #discovered then
+        dts_set_matches = true
+        for i = 1, #discovered do
+          local d = discovered[i]
+          local p? = persisted.inputs[d.logical_path]
+          if p == nil or p.physical_path ~= d.physical_path or
+             p.owner_root ~= d.owner_root.canonical then
+            dts_set_matches = false
+            break
+          end
+          if not content_identity.same_observation(p.observation, d.observation) or
+             dirty_paths[d.physical_path] or force_dirty then
+            dts_obs_all_match = false
+          end
+        end
+      end
+
+      if dts_set_matches then
+        -- Verify every non-error input has BOTH outputs intact and matching persisted obs,
+        -- and every preserved output of a failed input also matches.
+        for i = 1, #discovered do
+          local d = discovered[i]
+          local p = persisted.inputs[d.logical_path]
+          local entry? = work.planned_by_dts[d.logical_path]
+          if not p.has_error then
+            if entry == nil then
+              outputs_match = false
+              break
+            end
+            local t_phys = source_text.join_path(d.owner_root.lexical, entry.titan_path)
+            local j_phys = source_text.join_path(d.owner_root.lexical, entry.js_path)
+            local pt? = remaining_prev_outputs[t_phys]
+            local pj? = remaining_prev_outputs[j_phys]
+            if pt == nil or pj == nil or
+               dirty_paths[t_phys] or dirty_paths[j_phys] then
+              outputs_match = false
+              break
+            end
+            local lt?, te?, _? = lstat_classified(t_phys)
+            local lj?, je?, _? = lstat_classified(j_phys)
+            if te ~= nil or je ~= nil or lt == nil or lj == nil or
+               lt.kind ~= "file" or lj.kind ~= "file" or
+               not content_identity.same_observation(pt.observation, observation_from_stat(lt)) or
+               not content_identity.same_observation(pj.observation, observation_from_stat(lj)) then
+              outputs_match = false
+              break
+            end
+          else
+            -- Check any preserved tracked outputs for this errored input.
+            for out_path, prow in iteration.pairs(remaining_prev_outputs) do
+              if prow.logical_dts_path == d.logical_path then
+                if dirty_paths[out_path] then
+                  outputs_match = false
+                  break
+                end
+                local lo?, oe?, _? = lstat_classified(out_path)
+                if oe ~= nil or lo == nil or lo.kind ~= "file" or
+                   not content_identity.same_observation(prow.observation, observation_from_stat(lo)) then
+                  outputs_match = false
+                  break
+                end
+              end
+            end
+            if not outputs_match then break end
+          end
+        end
+      end
+    end
+
+    -- Case 2: Authoritative Warm Witness Hit (covers BOTH clean AND unchanged had_errors!).
+    if dts_set_matches and dts_obs_all_match and outputs_match and not force_dirty then
+      local domain = NavigationDomain(
+        canonical_root, writable_roots, excluded_children, nested_configs,
+        domain_digest, topology.stem_dirs,
+        collect_tracked_output_paths_map(remaining_prev_outputs))
+      local stats = SyncStats(
+        compiled_calls, planned_calls, files_written, files_unlinked,
+        true, false, false, replan_triggered)
+      self.last_stats = stats
+      return SyncOutcome(persisted.diagnostics, domain, stats)
+    end
+
+    -- Case 3: Warm Content-Digest Revalidation (same-size/same-tick OR backwards mtime!).
+    -- NEVER uses warm mtime(output) >= max_dts_mtime!
+    if dts_set_matches and outputs_match and not dts_obs_all_match then
+      local all_digests_same = true
+      local updated_inputs: {PersistedInput} = {}
+      for i = 1, #discovered do
+        local d = discovered[i]
+        local p = persisted.inputs[d.logical_path]
+        if not content_identity.same_observation(p.observation, d.observation) or
+           dirty_paths[d.physical_path] or force_dirty then
+          local outcome = read_checked_leaf(d.physical_path, max_file_bytes, self.hooks)
+          case outcome
+          when ok(bytes, obs, _) then
+            if content_identity.digest(bytes) == p.sha256 then
+              updated_inputs[#updated_inputs + 1] = PersistedInput(
+                p.logical_path, p.physical_path, p.owner_root,
+                obs, p.sha256, p.has_error)
+            else
+              all_digests_same = false
+              break
+            end
+          else
+            all_digests_same = false
+            break
+          end
+        else
+          updated_inputs[#updated_inputs + 1] = p
+        end
+      end
+      if all_digests_same and prev_state ~= nil then
+        local out_list: {PersistedOutput} = {}
+        for _, item in iteration.pairs(remaining_prev_outputs) do
+          out_list[#out_list + 1] = item
+        end
+        commit_persisted(cache.store, prev_state, updated_inputs, out_list, persisted.diagnostics)
+        local domain = NavigationDomain(
+          canonical_root, writable_roots, excluded_children, nested_configs,
+          domain_digest, topology.stem_dirs, collect_tracked_output_paths(out_list))
+        local stats = SyncStats(
+          compiled_calls, planned_calls, files_written, files_unlinked,
+          false, true, false, replan_triggered)
+        self.last_stats = stats
+        return SyncOutcome(persisted.diagnostics, domain, stats)
+      end
+    end
+
+    -- Case 4: Cold Fresh-DB mtime Adoption (Main-approved heuristic, fresh DB ONLY!).
+    if prev_state == nil and cache:is_freshly_created_db() and #work.pre_diagnostics == 0 then
+      local full_plan = compiler:plan_dts_project(work.unique_logical_paths, topology.existing_files)
+      planned_calls = planned_calls + 1
+      if #full_plan.diagnostics == 0 and #full_plan.entries == #discovered then
+        local max_sec = discovered[1].observation.modified_seconds
+        local max_nsec = discovered[1].observation.modified_nanoseconds
+        for i = 2, #discovered do
+          local o = discovered[i].observation
+          if o.modified_seconds > max_sec or
+             (o.modified_seconds == max_sec and o.modified_nanoseconds > max_nsec) then
+            max_sec = o.modified_seconds
+            max_nsec = o.modified_nanoseconds
+          end
+        end
+
+        local can_adopt = true
+        local adopted_outputs: {PersistedOutput} = {}
+        for i = 1, #full_plan.entries do
+          local entry = full_plan.entries[i]
+          local owner = work.dts_by_logical[entry.dts_path]
+          local t_phys = source_text.join_path(owner.owner_root.lexical, entry.titan_path)
+          local j_phys = source_text.join_path(owner.owner_root.lexical, entry.js_path)
+          local ti = inspect_checked_leaf(t_phys, titan_sentinel, nil)
+          local ji = inspect_checked_leaf(j_phys, js_sentinel, nil)
+          local t_obs: content_identity.FileObservation? = nil
+          local j_obs: content_identity.FileObservation? = nil
+          case ti
+          when sentinel_ok(obs) then t_obs = obs
+          else
+          end
+          case ji
+          when sentinel_ok(obs) then j_obs = obs
+          else
+          end
+          if t_obs == nil or j_obs == nil or
+             not mtime_ge(t_obs, max_sec, max_nsec) or
+             not mtime_ge(j_obs, max_sec, max_nsec) then
+            can_adopt = false
+            break
+          end
+          adopted_outputs[#adopted_outputs + 1] = PersistedOutput(
+            t_phys, owner.physical_path, owner.logical_path,
+            owner.owner_root.canonical, KIND_TITAN, t_obs)
+          adopted_outputs[#adopted_outputs + 1] = PersistedOutput(
+            j_phys, owner.physical_path, owner.logical_path,
+            owner.owner_root.canonical, KIND_JS, j_obs)
+        end
+
+        if can_adopt then
+          -- Record authoritative sha256 digests via bounded fenced reads.
+          local _, sha_map, obs_map, failed_read, read_diags = read_all_dts_sources(
+            discovered, work, max_file_bytes, max_project_bytes, self.hooks)
+          local read_ok = #read_diags == 0
+          if read_ok then
+            for _, _ in iteration.pairs(failed_read) do read_ok = false; break end
+          end
+          if read_ok then
+            local adopted_inputs: {PersistedInput} = {}
+            for i = 1, #discovered do
+              local d = discovered[i]
+              adopted_inputs[#adopted_inputs + 1] = PersistedInput(
+                d.logical_path, d.physical_path, d.owner_root.canonical,
+                obs_map[d.logical_path] or d.observation,
+                sha_map[d.logical_path], false)
+            end
+            cache:clear_freshly_created()
+            commit_persisted(
+              cache.store,
+              PersistedSyncState(compiler_identity, domain_digest, topology.digest, false),
+              adopted_inputs, adopted_outputs, {})
+            local domain = NavigationDomain(
+              canonical_root, writable_roots, excluded_children, nested_configs,
+              domain_digest, topology.stem_dirs,
+              collect_tracked_output_paths(adopted_outputs))
+            local stats = SyncStats(
+              compiled_calls, planned_calls, files_written, files_unlinked,
+              false, false, true, replan_triggered)
+            self.last_stats = stats
+            return SyncOutcome({}, domain, stats)
+          end
+        end
+      end
+    end
+
+    -- Case 5: Full Regeneration (Slow Path).
+    cache:clear_freshly_created()
+    local all_diags: {bridge.DtsDiagnostic} = {}
+    for i = 1, #work.pre_diagnostics do all_diags[#all_diags + 1] = work.pre_diagnostics[i] end
+
+    local compile_inputs, sha_map, obs_map, failed_dts, read_diags = read_all_dts_sources(
+      discovered, work, max_file_bytes, max_project_bytes, self.hooks)
+    for i = 1, #read_diags do all_diags[#all_diags + 1] = read_diags[i] end
+
+    if self.hooks ~= nil and self.hooks.after_plan_before_compile ~= nil then
+      self.hooks.after_plan_before_compile()
+    end
+
+    -- Clone pre-compilation existing_files so committed_topology_digest certifies
+    -- ONLY pre-compile observations + our own committed self-writes (VSC-D1 Section 6 #2).
+    local committed_existing: {string: string} = {}
+    for k, v in iteration.pairs(topology.existing_files) do committed_existing[k] = v end
+
+    local next_outputs_map: {string: PersistedOutput} = {}
+
+    if #compile_inputs > 0 then
+      local compiled = compiler:compile_dts(compile_inputs, topology.existing_files)
+      compiled_calls = compiled_calls + 1
+
+      for logical_fail, _ in iteration.pairs(compiled.failed_dts_paths) do
+        failed_dts[logical_fail] = true
+      end
+
+      -- Map logical diagnostic paths back to owning physical .d.ts paths (VSC-D5).
+      local fallback_path = config.config_file or config.project_root
+      if #discovered > 0 then fallback_path = discovered[1].physical_path end
+      for i = 1, #compiled.diagnostics do
+        local d = compiled.diagnostics[i]
+        local owner? = work.dts_by_logical[d.path]
+        local phys = owner ~= nil and owner.physical_path or fallback_path
+        all_diags[#all_diags + 1] = bridge.DtsDiagnostic(phys, d.line, d.column, d.message)
+      end
+
+      -- Write emitted .browser.titan files.
+      for i = 1, #compiled.titan_files do
+        local emitted = compiled.titan_files[i]
+        local owner? = work.output_owner[emitted.rel_path]
+        if owner ~= nil then
+          local _, perr? = ensure_output_parent_dir(
+            owner.owner_root, emitted.rel_path, canonical_root,
+            excluded_children, nested_configs)
+          if perr ~= nil then
+            failed_dts[owner.logical_path] = true
+            all_diags[#all_diags + 1] = bridge.DtsDiagnostic(owner.physical_path, 1, 1, perr)
+          else
+            local target = source_text.join_path(owner.owner_root.lexical, emitted.rel_path)
+            local res = write_atomic_exclusive(
+              target, emitted.contents, titan_sentinel,
+              owner.owner_root, canonical_root, excluded_children,
+              nested_configs, self.hooks)
+            case res
+            when unchanged(obs) then
+              committed_existing[emitted.rel_path] = "generated"
+              next_outputs_map[target] = PersistedOutput(
+                target, owner.physical_path, owner.logical_path,
+                owner.owner_root.canonical, KIND_TITAN, obs)
+            when written(obs) then
+              files_written = files_written + 1
+              committed_existing[emitted.rel_path] = "generated"
+              self.self_written_outputs[target] = obs
+              local real_t? = realpath_normalized(target)
+              if real_t ~= nil and real_t ~= target then
+                self.self_written_outputs[real_t] = obs
+              end
+              next_outputs_map[target] = PersistedOutput(
+                target, owner.physical_path, owner.logical_path,
+                owner.owner_root.canonical, KIND_TITAN, obs)
+            when conflict(msg) then
+              failed_dts[owner.logical_path] = true
+              all_diags[#all_diags + 1] = bridge.DtsDiagnostic(owner.physical_path, 1, 1, msg)
+            end
+          end
+        end
+      end
+
+      -- Write emitted .bindings.mjs files.
+      for i = 1, #compiled.js_files do
+        local emitted = compiled.js_files[i]
+        local owner? = work.output_owner[emitted.rel_path]
+        if owner ~= nil then
+          local _, perr? = ensure_output_parent_dir(
+            owner.owner_root, emitted.rel_path, canonical_root,
+            excluded_children, nested_configs)
+          if perr ~= nil then
+            failed_dts[owner.logical_path] = true
+            all_diags[#all_diags + 1] = bridge.DtsDiagnostic(owner.physical_path, 1, 1, perr)
+          else
+            local target = source_text.join_path(owner.owner_root.lexical, emitted.rel_path)
+            local res = write_atomic_exclusive(
+              target, emitted.contents, js_sentinel,
+              owner.owner_root, canonical_root, excluded_children,
+              nested_configs, self.hooks)
+            case res
+            when unchanged(obs) then
+              committed_existing[emitted.rel_path] = "generated"
+              next_outputs_map[target] = PersistedOutput(
+                target, owner.physical_path, owner.logical_path,
+                owner.owner_root.canonical, KIND_JS, obs)
+            when written(obs) then
+              files_written = files_written + 1
+              committed_existing[emitted.rel_path] = "generated"
+              self.self_written_outputs[target] = obs
+              local real_t? = realpath_normalized(target)
+              if real_t ~= nil and real_t ~= target then
+                self.self_written_outputs[real_t] = obs
+              end
+              next_outputs_map[target] = PersistedOutput(
+                target, owner.physical_path, owner.logical_path,
+                owner.owner_root.canonical, KIND_JS, obs)
+            when conflict(msg) then
+              failed_dts[owner.logical_path] = true
+              all_diags[#all_diags + 1] = bridge.DtsDiagnostic(owner.physical_path, 1, 1, msg)
+            end
+          end
+        end
+      end
+    end
+
+    -- Preserve previously generated outputs on disk for failed .d.ts inputs
+    -- (including transferred ownership when ui.canvas.d.ts -> invalid ui/canvas.d.ts, VSC-D4!).
+    for out_path, prow in iteration.pairs(remaining_prev_outputs) do
+      if next_outputs_map[out_path] == nil then
+        -- Find which current planned input claims this preserved output path.
+        for i = 1, #work.planned_entries do
+          local entry = work.planned_entries[i]
+          local owner = work.dts_by_logical[entry.dts_path]
+          local t_phys = source_text.join_path(owner.owner_root.lexical, entry.titan_path)
+          local j_phys = source_text.join_path(owner.owner_root.lexical, entry.js_path)
+          if out_path == t_phys or out_path == j_phys then
+            local live?, lerr?, _? = lstat_classified(out_path)
+            if lerr == nil and live ~= nil and live.kind == "file" then
+              next_outputs_map[out_path] = PersistedOutput(
+                out_path, owner.physical_path, owner.logical_path,
+                owner.owner_root.canonical,
+                out_path == t_phys and KIND_TITAN or KIND_JS,
+                observation_from_stat(live))
+            end
+            break
+          end
+        end
+      end
+    end
+
+    -- VSC-D1 Section 6 #2: compute committed_topology_digest STRICTLY from
+    -- pre-compile existing_files + our own committed writes, and check whether
+    -- live disk diverged mid-compile (e.g., concurrent sibling foo.titan).
+    local committed_digest = compute_topology_digest(committed_existing, work.duplicate_paths)
+    local live_post = build_topology(
+      writable_roots, config, canonical_root, excluded_children,
+      nested_configs, work, titan_sentinel, js_sentinel)
+
+    local next_inputs: {PersistedInput} = {}
+    for i = 1, #discovered do
+      local d = discovered[i]
+      local has_err = work.duplicate_paths[d.physical_path] == true or
+        failed_dts[d.logical_path] == true
+      next_inputs[#next_inputs + 1] = PersistedInput(
+        d.logical_path, d.physical_path, d.owner_root.canonical,
+        obs_map[d.logical_path] or d.observation,
+        sha_map[d.logical_path] or "", has_err)
+    end
+    local next_outputs: {PersistedOutput} = {}
+    for _, item in iteration.pairs(next_outputs_map) do
+      next_outputs[#next_outputs + 1] = item
+    end
+    local sorted_diags = dedupe_diagnostics(all_diags)
+    local had_errors = #sorted_diags > 0
+
+    -- Commit ONLY committed_digest (never certifying unchecked live_post!).
+    commit_persisted(
+      cache.store,
+      PersistedSyncState(compiler_identity, domain_digest, committed_digest, had_errors),
+      next_inputs, next_outputs, sorted_diags)
+
+    if live_post.digest ~= committed_digest then
+      -- Concurrent external topology mutation detected mid-compile!
+      replan_triggered = true
+      if attempt == 1 then
+        force_dirty = true
+      else
+        self:mark_all_dirty()
+        local domain = NavigationDomain(
+          canonical_root, writable_roots, excluded_children, nested_configs,
+          domain_digest, live_post.stem_dirs, collect_tracked_output_paths(next_outputs))
+        local stats = SyncStats(
+          compiled_calls, planned_calls, files_written, files_unlinked,
+          false, false, false, replan_triggered)
+        self.last_stats = stats
+        return SyncOutcome(sorted_diags, domain, stats)
+      end
+    else
+      local domain = NavigationDomain(
+        canonical_root, writable_roots, excluded_children, nested_configs,
+        domain_digest, live_post.stem_dirs, collect_tracked_output_paths(next_outputs))
+      local stats = SyncStats(
+        compiled_calls, planned_calls, files_written, files_unlinked,
+        false, false, false, replan_triggered)
+      self.last_stats = stats
+      return SyncOutcome(sorted_diags, domain, stats)
+    end
+  end
+
+  -- Unreachable fallback.
+  local fallback_domain = NavigationDomain(
+    canonical_root, {}, excluded_children, {}, "", {}, {})
+  local fallback_stats = SyncStats(
+    compiled_calls, planned_calls, files_written, files_unlinked,
+    false, false, false, replan_triggered)
+  self.last_stats = fallback_stats
+  return SyncOutcome({}, fallback_domain, fallback_stats)
+end

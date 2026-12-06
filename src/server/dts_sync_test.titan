@@ -1,0 +1,722 @@
+foreign import "compiler_io_platform.h"
+foreign import "utime.h"
+local fs = import "fs"
+local lua = import "lua"
+local os = import "os"
+local strings = import "string"
+local test = import "test"
+local bridge = import "server.compiler_bridge"
+local compiler_io = import "server.compiler_io"
+local content_identity = import "server.content_identity"
+local diagnostics = import "server.diagnostics"
+local dts_sync = import "server.dts_sync"
+local features = import "server.semantic_features"
+local project_config = import "server.project_config"
+local project_service = import "server.project_service"
+local published_diagnostics = import "server.published_diagnostics"
+local roots = import "server.roots"
+local source_text = import "server.source_text"
+local stores = import "server.workspace_store"
+local test_paths = import "server.test_paths"
+local test_runtime = import "server.test_runtime"
+local workspace_cache = import "server.workspace_cache"
+
+local function make_temp_dir(): string
+  local dir = test_paths.temporary_name()
+  fs.unlink(dir)
+  fs.mkdir(dir)
+  return test_paths.canonical_path(dir)
+end
+
+local function remove_tree(path: string)
+  local meta? = fs.lstat(path)
+  if meta == nil then return end
+  if meta.kind == "directory" then
+    local names = fs.list(path)
+    for i = 1, #names do
+      remove_tree(path .. "/" .. names[i])
+    end
+    fs.rmdir(path)
+  else
+    fs.unlink(path)
+  end
+end
+
+local function set_mtime(path: string, seconds: integer)
+  local times = foreign utimbuf.new()
+  times.actime = seconds
+  times.modtime = seconds
+  test.assert(ffi.utime(path, times) == 0, "failed to set mtime on " .. path)
+end
+
+local function make_symlink(target: string, link: string): boolean
+  local strategy = compiler_io.create()
+  local res: {string: value}
+  if ffi.VSCODE_TITAN_WINDOWS ~= 0 then
+    local fixture? = os.getenv("TITAN_COMPILER_IO_PROCESS_FIXTURE")
+    if fixture == nil or #fixture == 0 then return false end
+    res = strategy:run({[1] = fixture, [2] = "symbolic-link", [3] = target, [4] = link}, nil)
+  else
+    res = strategy:run({[1] = "ln", [2] = "-s", [3] = target, [4] = link}, nil)
+  end
+  return res["ok"] == true
+end
+
+local function browser_config(
+    root: string,
+    include_dirs: {string}?,
+    exclude_dirs: {string}?,
+    source_roots: {string}?): project_config.ProjectConfig
+  local inc = include_dirs or {root}
+  local exc = exclude_dirs or ({} as {string})
+  local srcs = source_roots or {root}
+  return project_config.ProjectConfig.new(
+    root, root .. "/titan-config.lua", inc, exc, srcs,
+    test_paths.sdk_binary_root(), {}, nil, nil, nil, false, "browser")
+end
+
+local function native_config(root: string): project_config.ProjectConfig
+  return project_config.ProjectConfig.new(
+    root, root .. "/titan-config.lua", {root}, {}, {root},
+    test_paths.sdk_binary_root(), {}, nil, nil, nil, false, "native")
+end
+
+local const SIMPLE_DTS = [[
+/** Simple counter host API. */
+declare function bump(n: number): number;
+]]
+
+local const UPDATED_DTS = [[
+/** Simple counter host API. */
+declare function bump(n: number): string;
+]]
+
+-- Exact same byte length as SIMPLE_DTS for same-size/same-tick test.
+local const SAME_SIZE_DTS = [[
+/** Simple counter host API. */
+declare function jump(n: number): number;
+]]
+
+local const BROKEN_DTS = [[
+declare function broken(a: , b: number): void;
+]]
+
+function test_dts_origin_parser_accepts_valid_and_rejects_malformed(_context: test.Context)
+  local three? = bridge.parse_dts_origin("dom.d.ts:10:3")
+  test.assert(three ~= nil and three.rel_path == "dom.d.ts" and
+              three.line == 10 and three.column == 3 and three.end_column == nil,
+              "3-part @dts_origin tag failed to parse")
+  local four? = bridge.parse_dts_origin("  sub/three.d.ts:86:3:14 \n")
+  test.assert(four ~= nil and four.rel_path == "sub/three.d.ts" and
+              four.line == 86 and four.column == 3 and four.end_column == 14,
+              "4-part @dts_origin tag failed to parse")
+  local with_colon? = bridge.parse_dts_origin("dir/a:b.d.ts:4:2:9")
+  test.assert(with_colon ~= nil and with_colon.rel_path == "dir/a:b.d.ts" and
+              with_colon.line == 4 and with_colon.column == 2 and with_colon.end_column == 9,
+              "@dts_origin failed to preserve colon inside relative path")
+  local bad = {
+    "", "dom.d.ts", "dom.d.ts:1", "dom.d.ts:0:1", "dom.d.ts:1:0",
+    "dom.d.ts:2:5:3", "/abs/dom.d.ts:1:1", "a\\b.d.ts:1:1",
+    "a//b.d.ts:1:1", "a.titan:1:1", "a\0.d.ts:1:1", "dom.d.ts/:1:1",
+  }
+  for i = 1, #bad do
+    test.assert(bridge.parse_dts_origin(bad[i]) == nil,
+      "malformed @dts_origin was accepted: " .. bad[i])
+  end
+end
+
+function test_dts_sync_lifecycle_warm_witness_rehash_cold_adoption_and_errors(
+    _context: test.Context)
+  test_runtime.run(function ()
+    local compiler = bridge.load()
+    test.assert(compiler:has_dts(), "Titan 0.6.4 SDK must expose titan-compiler.dts")
+    local titan_sentinel, js_sentinel = compiler:dts_sentinels()
+
+    local root = make_temp_dir()
+    defer remove_tree(root)
+    local dts_path = root .. "/foo.d.ts"
+    local titan_path = root .. "/foo.browser.titan"
+    local js_path = root .. "/foo.bindings.mjs"
+    fs.write_file(dts_path, SIMPLE_DTS)
+    set_mtime(dts_path, 1700000100)
+
+    -- Native target must be a complete no-op.
+    local native_cache = workspace_cache.open(root, "dts-native-v1")
+    local runner = dts_sync.create(nil, nil)
+    local native_res = runner:sync(compiler, native_cache, native_config(root), "comp-v1")
+    test.assert(#native_res.diagnostics == 0 and native_res.stats.compiled_calls == 0 and
+                fs.lstat(titan_path) == nil and fs.lstat(js_path) == nil,
+                "native target unexpectedly ran dts_sync")
+    native_cache.store:close()
+    remove_tree(root .. "/.titan-ls")
+
+    -- Initial browser sync on fresh DB compiles and writes both outputs with sentinels.
+    local cache = workspace_cache.open(root, "dts-browser-v1")
+    test.assert(cache:is_freshly_created_db(), "brand new DB was not marked freshly_created")
+    local cfg = browser_config(root)
+    local r1 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(#r1.diagnostics == 0 and r1.stats.compiled_calls == 1 and
+                r1.stats.files_written == 2,
+                "initial browser dts_sync did not emit both outputs")
+    test.assert(not cache:is_freshly_created_db(),
+                "freshly_created flag survived initial sync")
+    local titan_bytes = fs.read_file(titan_path)
+    local js_bytes = fs.read_file(js_path)
+    test.assert(strings.sub(titan_bytes, 1, #titan_sentinel) == titan_sentinel and
+                strings.sub(js_bytes, 1, #js_sentinel) == js_sentinel,
+                "generated outputs missing required generator sentinel")
+    test.assert(strings.find(titan_bytes, "@dts_origin", 1, true) ~= nil,
+                "generated .browser.titan missing @dts_origin provenance tags")
+
+    -- Second unchanged pass hits warm witness (0 compiles, 0 writes).
+    local r2 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(#r2.diagnostics == 0 and r2.stats.warm_witness_hit and
+                r2.stats.compiled_calls == 0 and r2.stats.files_written == 0,
+                "unchanged second sync missed warm witness")
+
+    -- Backwards mtime with identical bytes hits warm digest revalidation (0 compiles).
+    set_mtime(dts_path, 1699999000)
+    local r3 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(#r3.diagnostics == 0 and r3.stats.warm_digest_hit and
+                r3.stats.compiled_calls == 0,
+                "backwards mtime with unchanged bytes did not hit warm digest fast path")
+
+    -- Same-size, same-tick in-place edit with watcher dirty hint forces SHA-256 revalidation.
+    test.assert(#SIMPLE_DTS == #SAME_SIZE_DTS, "same-size test inputs diverged in length")
+    fs.write_file(dts_path, SAME_SIZE_DTS)
+    set_mtime(dts_path, 1699999000)
+    runner:mark_path_dirty(dts_path)
+    local r4 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(#r4.diagnostics == 0 and r4.stats.compiled_calls == 1 and
+                strings.find(fs.read_file(titan_path), "function jump", 1, true) ~= nil,
+                "same-size same-tick edit with dirty hint failed to regenerate")
+
+    -- Backwards mtime with DIFFERENT bytes (git checkout to older commit) regenerates!
+    fs.write_file(dts_path, UPDATED_DTS)
+    set_mtime(dts_path, 1699998000)
+    local r5 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(#r5.diagnostics == 0 and r5.stats.compiled_calls == 1 and
+                strings.find(fs.read_file(titan_path), "function bump", 1, true) ~= nil,
+                "backwards mtime with changed bytes failed to regenerate")
+
+    -- Deleted .bindings.mjs (Section 6 #2b) triggers regeneration and restores it!
+    fs.unlink(js_path)
+    local r6 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(#r6.diagnostics == 0 and r6.stats.compiled_calls == 1 and
+                fs.lstat(js_path) ~= nil,
+                "deleted .bindings.mjs did not trigger regeneration")
+
+    -- Invalid .d.ts surfaces dts-bindgen diagnostics, preserves prior outputs, AND
+    -- reuses cached diagnostics on unchanged second pull (VSC-D1)!
+    local prev_titan = fs.read_file(titan_path)
+    fs.write_file(dts_path, BROKEN_DTS)
+    set_mtime(dts_path, 1700000500)
+    local r7 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(#r7.diagnostics > 0 and r7.diagnostics[1].path == dts_path and
+                r7.stats.compiled_calls == 1 and fs.read_file(titan_path) == prev_titan,
+                "broken .d.ts did not preserve previous output or locate diagnostic")
+    local r8 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(#r8.diagnostics == #r7.diagnostics and r8.stats.warm_witness_hit and
+                r8.stats.compiled_calls == 0,
+                "unchanged errored .d.ts recompiled instead of reusing cached diagnostics")
+
+    -- Restore valid .d.ts before testing fresh-DB cold adoption vs upgrade rebuild.
+    fs.write_file(dts_path, SIMPLE_DTS)
+    set_mtime(dts_path, 1700000600)
+    local r9 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(#r9.diagnostics == 0 and r9.stats.compiled_calls == 1,
+                "restoring valid .d.ts did not clear errors")
+    set_mtime(titan_path, 1700000700)
+    set_mtime(js_path, 1700000700)
+    cache.store:close()
+
+    -- Compiler upgrade (existing DB rebuilt with new compatibility string):
+    -- freshly_created_db MUST be false, so cold adoption is disabled!
+    local upgraded = workspace_cache.open(root, "dts-browser-v2")
+    test.assert(not upgraded:is_freshly_created_db(),
+                "rebuilt DB after compiler upgrade was falsely marked freshly_created")
+    local r10 = dts_sync.create(nil, nil):sync(compiler, upgraded, cfg, "comp-v2")
+    test.assert(not r10.stats.cold_adoption_hit and r10.stats.compiled_calls == 1,
+                "compiler upgrade wrongly adopted pre-existing outputs")
+    upgraded.store:close()
+
+    -- Genuinely fresh DB (.titan-ls absent) with newer valid sentinel outputs -> cold adoption!
+    remove_tree(root .. "/.titan-ls")
+    set_mtime(dts_path, 1700000600)
+    set_mtime(titan_path, 1700000800)
+    set_mtime(js_path, 1700000800)
+    local fresh = workspace_cache.open(root, "dts-browser-v2")
+    defer fresh.store:close()
+    test.assert(fresh:is_freshly_created_db(), "removed .titan-ls did not open as fresh DB")
+    local r11 = dts_sync.create(nil, nil):sync(compiler, fresh, cfg, "comp-v2")
+    test.assert(#r11.diagnostics == 0 and r11.stats.cold_adoption_hit and
+                r11.stats.compiled_calls == 0 and r11.stats.files_written == 0,
+                "fresh DB cold adoption did not skip unnecessary compile")
+  end)
+end
+
+function test_dts_sync_collisions_stem_dir_and_concurrent_mid_compile_replan(
+    _context: test.Context)
+  test_runtime.run(function ()
+    local compiler = bridge.load()
+    local root = make_temp_dir()
+    defer remove_tree(root)
+    local cfg = browser_config(root)
+    local cache = workspace_cache.open(root, "dts-collisions")
+    defer cache.store:close()
+
+    local dts_path = root .. "/foo.d.ts"
+    local titan_path = root .. "/foo.browser.titan"
+    local js_path = root .. "/foo.bindings.mjs"
+    fs.write_file(dts_path, SIMPLE_DTS)
+
+    local runner = dts_sync.create(nil, nil)
+    local r1 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(#r1.diagnostics == 0 and fs.lstat(titan_path) ~= nil,
+                "initial clean sync failed")
+
+    -- Section 6 #2a: adding stem directory foo/ with an entry after generation MUST
+    -- invalidate topology_digest and surface a collision diagnostic!
+    fs.mkdir(root .. "/foo")
+    fs.write_file(root .. "/foo/extra.txt", "hello\n")
+    local r2 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(#r2.diagnostics > 0 and r2.stats.compiled_calls == 1,
+                "adding stem directory foo/ did not invalidate witness or report collision")
+    remove_tree(root .. "/foo")
+
+    -- Removing stem directory restores clean sync.
+    local r3 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(#r3.diagnostics == 0, "removing stem collision did not recover")
+
+    -- Adding a hand-written foo.titan after foo.d.ts was generated invalidates topology!
+    local sibling_titan = root .. "/foo.titan"
+    fs.write_file(sibling_titan, "function x(): integer return 1 end\n")
+    local r4 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(#r4.diagnostics > 0 and r4.stats.compiled_calls == 1,
+                "adding hand-written foo.titan did not trigger collision diagnostic")
+    fs.unlink(sibling_titan)
+    local r5 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(#r5.diagnostics == 0, "removing foo.titan did not recover")
+
+    -- Section 6 #2c: concurrent mid-compile injection of foo.titan MUST NOT certify
+    -- live post-write topology; it triggers replan_triggered and reports collision!
+    fs.write_file(dts_path, UPDATED_DTS)
+    set_mtime(dts_path, 1700001000)
+    local injected = false
+    local hooked_runner = dts_sync.create(nil, dts_sync.Hooks {
+      after_plan_before_compile = function ()
+        if not injected then
+          injected = true
+          fs.write_file(sibling_titan, "function raced(): integer return 2 end\n")
+        end
+      end,
+    })
+    local r6 = hooked_runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(injected and r6.stats.replan_triggered and #r6.diagnostics > 0,
+                "mid-compile foo.titan race was certified instead of replanning")
+  end)
+end
+
+function test_dts_sync_authority_bounds_safety_and_orphan_ownership_transfer(
+    _context: test.Context)
+  test_runtime.run(function ()
+    local compiler = bridge.load()
+    local outer = make_temp_dir()
+    defer remove_tree(outer)
+    local proj = outer .. "/proj"
+    local external = outer .. "/external"
+    local nested_cfg = proj .. "/nested_cfg"
+    local child_root = proj .. "/child_ws"
+    fs.mkdir(proj)
+    fs.mkdir(external)
+    fs.mkdir(nested_cfg)
+    fs.mkdir(child_root)
+
+    -- External source_module_root outside project_root MUST never be mutated (VSC-D2).
+    fs.write_file(external .. "/ext.d.ts", SIMPLE_DTS)
+    -- Layer 1 nested titan-config.lua MUST never be mutated.
+    fs.write_file(nested_cfg .. "/titan-config.lua", "target = 'native'\n")
+    fs.write_file(nested_cfg .. "/sub.d.ts", SIMPLE_DTS)
+    -- Layer 2 excluded child workspace root MUST never be mutated.
+    fs.write_file(child_root .. "/child.d.ts", SIMPLE_DTS)
+    -- Hand-written non-generated destination MUST be refused without clobbering (VSC-D3).
+    local user_titan = proj .. "/hand.browser.titan"
+    fs.write_file(user_titan, "-- hand-authored file\nfunction keep(): integer return 7 end\n")
+    fs.write_file(proj .. "/hand.d.ts", SIMPLE_DTS)
+    -- Dotted .d.ts name creates missing ui/ parent safely inside proj (VSC-D6).
+    local dotted_dts = proj .. "/ui.canvas.d.ts"
+    fs.write_file(dotted_dts, SIMPLE_DTS)
+
+    local cfg = browser_config(proj, {proj, external}, {}, {proj, external})
+    local cache = workspace_cache.open(proj, "dts-safety")
+    defer cache.store:close()
+    local runner = dts_sync.create({child_root}, nil)
+    local r1 = runner:sync(compiler, cache, cfg, "comp-v1")
+
+    test.assert(fs.lstat(external .. "/ext.browser.titan") == nil,
+                "external source_module_root was mutated outside project_root")
+    test.assert(fs.lstat(nested_cfg .. "/sub.browser.titan") == nil,
+                "Layer 1 nested titan-config.lua subtree was mutated")
+    test.assert(fs.lstat(child_root .. "/child.browser.titan") == nil,
+                "Layer 2 excluded child root was mutated")
+    test.assert(fs.read_file(user_titan) ==
+                "-- hand-authored file\nfunction keep(): integer return 7 end\n",
+                "hand-authored .browser.titan was overwritten")
+    local has_hand_diag = false
+    for i = 1, #r1.diagnostics do
+      if r1.diagnostics[i].path == proj .. "/hand.d.ts" then has_hand_diag = true end
+    end
+    test.assert(has_hand_diag, "hand-authored destination collision produced no diagnostic")
+
+    -- Dotted ui.canvas.d.ts created ui/canvas.browser.titan and ui/canvas.bindings.mjs!
+    local ui_titan = proj .. "/ui/canvas.browser.titan"
+    local ui_js = proj .. "/ui/canvas.bindings.mjs"
+    test.assert(fs.lstat(ui_titan) ~= nil and fs.lstat(ui_js) ~= nil,
+                "dotted ui.canvas.d.ts did not create parent dir and outputs")
+    local prev_ui_titan = fs.read_file(ui_titan)
+    local prev_ui_js = fs.read_file(ui_js)
+    set_mtime(ui_titan, 1700001234)
+    set_mtime(ui_js, 1700001234)
+
+    -- Section 6 #4 (VSC-D4 ownership transfer): rename ui.canvas.d.ts -> INVALID ui/canvas.d.ts!
+    -- Both outputs are claimed by the new input, so neither may be unlinked AND their
+    -- exact bytes + mtime must survive alongside the dts-bindgen diagnostic!
+    fs.unlink(dotted_dts)
+    local moved_dts = proj .. "/ui/canvas.d.ts"
+    fs.write_file(moved_dts, BROKEN_DTS)
+    local r2 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(r2.stats.files_unlinked == 0 and
+                fs.lstat(ui_titan) ~= nil and fs.lstat(ui_js) ~= nil and
+                fs.read_file(ui_titan) == prev_ui_titan and
+                fs.read_file(ui_js) == prev_ui_js and
+                fs.lstat(ui_titan).modified_seconds == 1700001234 and
+                fs.lstat(ui_js).modified_seconds == 1700001234,
+                "ownership transfer ui.canvas.d.ts -> invalid ui/canvas.d.ts lost prior outputs")
+    local has_moved_diag = false
+    for i = 1, #r2.diagnostics do
+      if r2.diagnostics[i].path == moved_dts then has_moved_diag = true end
+    end
+    test.assert(has_moved_diag, "invalid ui/canvas.d.ts did not report diagnostic")
+
+    -- Exclude ui/canvas.d.ts (scope loss, NOT deletion): outputs MUST remain on disk!
+    local excluded_cfg = browser_config(proj, {proj}, {proj .. "/ui"}, {proj})
+    local r3 = runner:sync(compiler, cache, excluded_cfg, "comp-v1")
+    test.assert(r3.stats.files_unlinked == 0 and
+                fs.lstat(ui_titan) ~= nil and fs.lstat(ui_js) ~= nil,
+                "excluding ui/ deleted generated outputs instead of only dropping tracking")
+
+    -- Re-include ui/canvas.d.ts (valid), then delete it inside active writable scope -> unlinks both!
+    fs.write_file(moved_dts, SIMPLE_DTS)
+    local active_cfg = browser_config(proj, {proj}, {}, {proj})
+    local r4 = runner:sync(compiler, cache, active_cfg, "comp-v1")
+    test.assert(fs.lstat(ui_titan) ~= nil and fs.lstat(ui_js) ~= nil,
+                "re-included ui/canvas.d.ts did not regenerate")
+    fs.unlink(moved_dts)
+    local r5 = runner:sync(compiler, cache, active_cfg, "comp-v1")
+    test.assert(r5.stats.files_unlinked == 2 and
+                fs.lstat(ui_titan) == nil and fs.lstat(ui_js) == nil,
+                "deleting active ui/canvas.d.ts did not cleanly unlink both generated outputs")
+  end)
+end
+
+function test_dts_sync_checked_leaf_symlinks_and_post_hook_revalidation(
+    _context: test.Context)
+  test_runtime.run(function ()
+    local compiler = bridge.load()
+    local outer = make_temp_dir()
+    defer remove_tree(outer)
+    local proj = outer .. "/proj"
+    fs.mkdir(proj)
+    local secret = outer .. "/outside_secret.txt"
+    fs.write_file(secret, "DO NOT TOUCH OUTSIDE\n")
+
+    local probe_link = outer .. "/probe_link"
+    if not make_symlink(secret, probe_link) then
+      test.skip("symlinks unavailable in this environment")
+    end
+    fs.unlink(probe_link)
+
+    -- 1. Pre-existing symlink at destination (VSC-D3 Section 6 #3): refused before open, secret intact.
+    local dest_link = proj .. "/sym.browser.titan"
+    test.assert(make_symlink(secret, dest_link), "could not create destination symlink")
+    fs.write_file(proj .. "/sym.d.ts", SIMPLE_DTS)
+    local cfg = browser_config(proj)
+    local cache = workspace_cache.open(proj, "dts-sym")
+    defer cache.store:close()
+    local runner = dts_sync.create(nil, nil)
+    local r1 = runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(#r1.diagnostics > 0 and fs.read_file(secret) == "DO NOT TOUCH OUTSIDE\n",
+                "symlink destination was followed or overwritten")
+    fs.unlink(dest_link)
+    fs.unlink(proj .. "/sym.d.ts")
+
+    -- 2. Post-hook before_rename race: target replaced by symlink before rename -> refused & temp cleaned!
+    local race_dts = proj .. "/race.d.ts"
+    local race_titan = proj .. "/race.browser.titan"
+    fs.write_file(race_dts, SIMPLE_DTS)
+    local swapped = false
+    local race_runner = dts_sync.create(nil, dts_sync.Hooks {
+      before_rename = function (target: string)
+        if not swapped and target == race_titan then
+          swapped = true
+          test.assert(make_symlink(secret, race_titan), "could not plant symlink before rename")
+        end
+      end,
+    })
+    local r2 = race_runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(swapped and #r2.diagnostics > 0 and
+                fs.lstat(race_titan).kind == "symlink" and
+                fs.read_file(secret) == "DO NOT TOUCH OUTSIDE\n",
+                "before_rename symlink race was not blocked by post-hook revalidation")
+    -- Verify zero leftover .titan-dts-gen-* staging files!
+    local leftover = fs.list(proj)
+    for i = 1, #leftover do
+      test.assert(strings.sub(leftover[i], 1, 15) ~= ".titan-dts-gen-",
+        "leftover staging temp file after refused commit: " .. leftover[i])
+    end
+    fs.unlink(race_titan)
+    fs.unlink(race_dts)
+
+    -- 3. Post-hook before_unlink race: orphan replaced by symlink before unlink -> refused!
+    local orph_dts = proj .. "/orph.d.ts"
+    local orph_titan = proj .. "/orph.browser.titan"
+    fs.write_file(orph_dts, SIMPLE_DTS)
+    runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(fs.lstat(orph_titan) ~= nil, "orphan fixture did not generate")
+    fs.unlink(orph_dts)
+    local unlink_swapped = false
+    local unlink_runner = dts_sync.create(nil, dts_sync.Hooks {
+      before_unlink = function (target: string)
+        if not unlink_swapped and target == orph_titan then
+          unlink_swapped = true
+          fs.unlink(orph_titan)
+          test.assert(make_symlink(secret, orph_titan), "could not plant symlink before unlink")
+        end
+      end,
+    })
+    unlink_runner:sync(compiler, cache, cfg, "comp-v1")
+    test.assert(unlink_swapped and fs.lstat(orph_titan) ~= nil and
+                fs.lstat(orph_titan).kind == "symlink" and
+                fs.read_file(secret) == "DO NOT TOUCH OUTSIDE\n",
+                "before_unlink symlink replacement was not rejected by post-hook revalidation")
+  end)
+end
+
+function test_dts_navigation_definition_implementation_rename_and_containment(
+    _context: test.Context)
+  test_runtime.run(function ()
+    local outer = make_temp_dir()
+    defer remove_tree(outer)
+    local proj = outer .. "/proj"
+    local child = proj .. "/child"
+    fs.mkdir(proj)
+    fs.mkdir(child)
+
+    -- Create CRLF .d.ts inside workspace and a forbidden .d.ts outside + inside excluded child.
+    local dts_file = proj .. "/dom.d.ts"
+    fs.write_file(dts_file, "export interface Box {\r\n  setRotation(x: number): void;\r\n}\r\n")
+    fs.write_file(outer .. "/outside.d.ts", "export declare function secret(): void;\n")
+    fs.write_file(child .. "/child.d.ts", "export declare function hidden(): void;\n")
+
+    local gen_file = proj .. "/dom.browser.titan"
+    local gen_source =
+      "-- Generated by titan-dts-gen from dom.d.ts -- do not edit by hand.\n" ..
+      "function set_rotation()\nend\n" ..
+      "function escaped_fn()\nend\n" ..
+      "function child_fn()\nend\n"
+    local caller_file = proj .. "/app.titan"
+    local caller_source =
+      "local x = set_rotation\n" ..
+      "local y = escaped_fn\n" ..
+      "local z = child_fn\n"
+
+    local loc = function (f: string, l: integer, c: integer): bridge.SourceLocation
+      return bridge.SourceLocation.new(f, l, c)
+    end
+    local span = function (f: string, l: integer, c1: integer, c2: integer): bridge.SourceSpan
+      return bridge.SourceSpan.new(loc(f, l, c1), loc(f, l, c2))
+    end
+    local occ = function (f: string, l: integer, c1: integer, c2: integer, name: string,
+                          decl_id: string, role: bridge.OccurrenceRole,
+                          origin: bridge.DtsOrigin?): bridge.SymbolOccurrence
+      return bridge.SymbolOccurrence {
+        name = name,
+        declaration_id = decl_id,
+        role = role,
+        location = loc(f, l, c1),
+        exact_span = span(f, l, c1, c2),
+        is_local = false,
+        visibility = bridge.DeclarationVisibility.exported(),
+        dts_origin = origin,
+      }
+    end
+
+    local gen_syms = {
+      occ(gen_file, 2, 10, 22, "set_rotation", "dom:set_rotation",
+          bridge.OccurrenceRole.definition(), bridge.DtsOrigin("dom.d.ts", 2, 3, 14)),
+      occ(gen_file, 4, 10, 20, "escaped_fn", "dom:escaped_fn",
+          bridge.OccurrenceRole.definition(), bridge.DtsOrigin("../outside.d.ts", 1, 1, 6)),
+      occ(gen_file, 6, 10, 18, "child_fn", "dom:child_fn",
+          bridge.OccurrenceRole.definition(), bridge.DtsOrigin("child/child.d.ts", 1, 1, 6)),
+    }
+    local caller_syms = {
+      occ(caller_file, 1, 11, 23, "set_rotation", "dom:set_rotation",
+          bridge.OccurrenceRole.reference(), nil),
+      occ(caller_file, 2, 11, 21, "escaped_fn", "dom:escaped_fn",
+          bridge.OccurrenceRole.reference(), nil),
+      occ(caller_file, 3, 11, 19, "child_fn", "dom:child_fn",
+          bridge.OccurrenceRole.reference(), nil),
+    }
+
+    local projects = {
+      bridge.ProjectModule.new("dom", {bridge.SourceFile.new(gen_file, gen_source)}),
+      bridge.ProjectModule.new("app", {bridge.SourceFile.new(caller_file, caller_source)}),
+    }
+    local snapshots = {
+      bridge.ModuleSnapshot.new("dom",
+        bridge.Provenance.project_source(gen_file, {gen_file}),
+        nil, {}, gen_syms, {}, {}, nil, nil),
+      bridge.ModuleSnapshot.new("app",
+        bridge.Provenance.project_source(caller_file, {caller_file}),
+        nil, {}, caller_syms, {}, {}, nil, nil),
+    }
+
+    local prepared = features.prepare(projects, snapshots)
+    local store = stores.open(":memory:")
+    defer store:close()
+    do
+      local access = store:acquire()
+      defer access:release()
+      features.initialize_schema(access.connection)
+      prepared:publish(access.connection)
+      stores.execute(access.connection,
+        "UPDATE main.store_state SET published_generation=1 WHERE singleton=1")
+    end
+
+    local domain = dts_sync.NavigationDomain(
+      roots.canonical(proj),
+      {dts_sync.WritableRoot(proj, roots.canonical(proj))},
+      {roots.canonical(child)},
+      {},
+      "domain-v1", {}, {})
+    local view = features.open(store, 1, domain)
+
+    -- Valid @dts_origin: definition -> dom.d.ts line 1 (0-based), col 2..13; implementation -> dom.browser.titan!
+    local def? = view:definition(caller_file, source_text.Position(0, 12))
+    local impl? = view:implementation(caller_file, source_text.Position(0, 12))
+    local expected_dts_uri? = source_text.path_to_file_uri(dts_file)
+    local expected_gen_uri? = source_text.path_to_file_uri(gen_file)
+    local def_desc = "nil"
+    if def ~= nil then
+      def_desc = def.uri .. " [" .. def.range.start.line .. ":" .. def.range.start.character ..
+        ".." .. def.range.finish.line .. ":" .. def.range.finish.character .. "]"
+    end
+    test.assert(def ~= nil and def.uri == expected_dts_uri and
+                def.range.start.line == 1 and def.range.start.character == 2 and
+                def.range.finish.line == 1 and def.range.finish.character == 13,
+                "definition on generated symbol did not jump to exact CRLF .d.ts span (got " ..
+                def_desc .. ", expected " .. (expected_dts_uri or "nil") .. ")")
+    test.assert(impl ~= nil and impl.uri == expected_gen_uri and
+                impl.range.start.line == 1,
+                "implementation on generated symbol did not jump to .browser.titan")
+
+    -- Traversal ../outside.d.ts and excluded child/child.d.ts MUST fail closed to .browser.titan!
+    local esc_def? = view:definition(caller_file, source_text.Position(1, 12))
+    test.assert(esc_def ~= nil and esc_def.uri == expected_gen_uri,
+                "../outside.d.ts traversal escaped workspace containment")
+    local child_def? = view:definition(caller_file, source_text.Position(2, 12))
+    test.assert(child_def ~= nil and child_def.uri == expected_gen_uri,
+                "excluded child .d.ts escaped child-root exclusion")
+
+    -- Rename targeting generated .browser.titan declaration MUST be rejected!
+    local cand?, rerr? = view:rename(caller_file, source_text.Position(0, 12), "renamed")
+    test.assert(cand == nil and rerr ~= nil and
+                strings.find(rerr.message, "generated .browser.titan", 1, true) ~= nil,
+                "rename on generated .browser.titan symbol was not rejected")
+  end)
+end
+
+function test_dts_diagnostics_publication_and_persistence(_context: test.Context)
+  test_runtime.run(function ()
+    local root = make_temp_dir()
+    defer remove_tree(root)
+    local dts_file = root .. "/bad.d.ts"
+    fs.write_file(dts_file, "export declare function x(a: ): void;\n")
+    local diag = bridge.DtsDiagnostic(dts_file, 1, 30, "expected type")
+    local snap = project_service.Snapshot.new(
+      1, browser_config(root), {}, {root}, {}, {}, {}, {diag}, nil)
+    local pubs = diagnostics.from_snapshot(snap)
+    local uri? = source_text.path_to_file_uri(dts_file)
+    test.assert(#pubs == 1 and pubs[1].uri == uri and #pubs[1].items == 1,
+                "dts_bindgen diagnostic did not publish on .d.ts URI")
+    test.assert(pubs[1].items[1].range.start.line == 0 and
+                pubs[1].items[1].range.start.character == 29,
+                "dts_bindgen diagnostic lost 0-based line/column anchor")
+
+    -- Persist and reload via published_diagnostics (Kind code 5 round-trip).
+    local store = stores.open(":memory:")
+    defer store:close()
+    do
+      local access = store:acquire()
+      defer access:release()
+      published_diagnostics.initialize_schema(access.connection)
+      published_diagnostics.publish(access.connection, pubs)
+      stores.execute(access.connection,
+        "UPDATE main.store_state SET published_generation=1 WHERE singleton=1")
+    end
+    local reloaded = published_diagnostics.read(store, 1)
+    test.assert(#reloaded == 1 and #reloaded[1].items == 1 and
+                reloaded[1].items[1].message == "expected type",
+                "dts_bindgen diagnostic failed SQLite round-trip")
+  end)
+end
+
+function test_dts_pre_064_compiler_fallback_and_broken_dts_error(_context: test.Context)
+  test_runtime.run(function ()
+    -- Ensure base compiler modules are loaded before temporarily hiding titan-compiler.dts.
+    local baseline = bridge.load()
+    test.assert(baseline:has_dts(), "baseline 0.6.4 SDK must expose titan-compiler.dts")
+    -- Run in isolated package.path/package.loaded state restored in defer.
+    local save_restore = lua.load([[
+      local mode = ...
+      if mode == "hide" then
+        _G.__dts_test_saved_loaded = package.loaded["titan-compiler.dts"]
+        _G.__dts_test_saved_preload = package.preload["titan-compiler.dts"]
+        _G.__dts_test_saved_path = package.path
+        package.loaded["titan-compiler.dts"] = nil
+        package.preload["titan-compiler.dts"] = nil
+        package.path = "/nonexistent-pre064/?.lua"
+      elseif mode == "broken" then
+        package.loaded["titan-compiler.dts"] = nil
+        package.preload["titan-compiler.dts"] = function()
+          error("corrupted titan-compiler.dts syntax error")
+        end
+      elseif mode == "restore" then
+        package.loaded["titan-compiler.dts"] = _G.__dts_test_saved_loaded
+        package.preload["titan-compiler.dts"] = _G.__dts_test_saved_preload
+        package.path = _G.__dts_test_saved_path
+        _G.__dts_test_saved_loaded = nil
+        _G.__dts_test_saved_preload = nil
+        _G.__dts_test_saved_path = nil
+      end
+    ]], "=dts_sync_test.toggle", nil) as function (string): ()
+
+    defer save_restore("restore")
+
+    -- 1. Absent titan-compiler.dts (pre-0.6.4): loads cleanly with has_dts() == false.
+    save_restore("hide")
+    local pre064 = bridge.load()
+    test.assert(not pre064:has_dts(),
+                "absent titan-compiler.dts did not fall back to has_dts() == false")
+
+    -- 2. Present but broken titan-compiler.dts: raises BridgeError (does NOT silently disable!).
+    save_restore("broken")
+    local raised = false
+    do
+      bridge.load()
+    catch
+      raised = error is bridge.BridgeError
+    end
+    test.assert(raised, "broken titan-compiler.dts was silently ignored instead of raising BridgeError")
+  end)
+end

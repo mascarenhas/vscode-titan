@@ -15,6 +15,7 @@ local sql = import "server.workspace_store"
 local header_store = import "server.header_store"
 local compiler_io = import "server.compiler_io"
 local content_identity = import "server.content_identity"
+local dts_sync = import "server.dts_sync"
 foreign import "compiler_io_clock.h"
 
 local function phase(name: string, cpu: float, wall: float)
@@ -520,9 +521,17 @@ local function project_restoration(compiler: bridge.Compiler,
   end)
 end
 
+local default_excluded_child_roots: {string} = {}
+
+--- Configure process-level excluded child roots used by default on project load.
+function set_excluded_child_roots(child_roots: {string})
+  default_excluded_child_roots = {...child_roots}
+end
+
 local function load_or_raise(project_root: string,
     progress_listener: bridge.ProgressListener?,
-    snapshot_listener: service.SnapshotListener?): (service.Service?, service.Error?, Restoration?)
+    snapshot_listener: service.SnapshotListener?,
+    supplied_dts_runner: dts_sync.Runner?): (service.Service?, service.Error?, Restoration?)
   local cpu = logging.clock()
   local wall = ffi.vscode_titan_monotonic_ms()
   local compiler: bridge.Compiler?
@@ -591,6 +600,12 @@ local function load_or_raise(project_root: string,
   local failure?: service.Error
   cpu = logging.clock()
   wall = ffi.vscode_titan_monotonic_ms()
+  local runner = supplied_dts_runner or dts_sync.create(default_excluded_child_roots, nil)
+  local active_cache = cache
+  local dts_sync_fn: service.DtsSynchronizer = function (
+      current: config.ProjectConfig): dts_sync.SyncOutcome
+    return runner:sync(compiler, active_cache, current, inventory)
+  end
   loaded, failure = service.create {
     settings = settings,
     installed_binary_modules_root = installed_root,
@@ -599,6 +614,8 @@ local function load_or_raise(project_root: string,
     header_restater = restater,
     store = cache.store,
     selected_inventory_directory = selected_inventory_directory,
+    dts_runner = runner,
+    dts_sync_fn = dts_sync_fn,
   }
   if loaded == nil then return nil, failure, nil end
   phase("input_validation", cpu, wall)
@@ -678,10 +695,12 @@ local function load_or_raise(project_root: string,
   return loaded, nil, restoring
 end
 
-function load(project_root: string, progress_listener: bridge.ProgressListener?,
-              snapshot_listener: service.SnapshotListener?):
+function load_with_dts(project_root: string,
+    progress_listener: bridge.ProgressListener?,
+    snapshot_listener: service.SnapshotListener?,
+    dts_runner: dts_sync.Runner?):
     (service.Service?, service.Error?, Restoration?)
-  return load_or_raise(project_root, progress_listener, snapshot_listener)
+  return load_or_raise(project_root, progress_listener, snapshot_listener, dts_runner)
 catch
   if error is async.CancellationReason then raise end
   if error is bridge.BridgeError then
@@ -693,4 +712,10 @@ catch
     return nil, service.Error(project_root, (error as sqlite3.Error).message), nil
   end
   return nil, service.Error(project_root, strings.tostring(error)), nil
+end
+
+function load(project_root: string, progress_listener: bridge.ProgressListener?,
+              snapshot_listener: service.SnapshotListener?):
+    (service.Service?, service.Error?, Restoration?)
+  return load_with_dts(project_root, progress_listener, snapshot_listener, nil)
 end

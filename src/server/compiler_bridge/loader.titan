@@ -25,6 +25,34 @@ local function make_type_of(): TypeOfFunction
   return candidate as TypeOfFunction
 end
 
+local function probe_lua_module_present(module_name: string): boolean
+  local probe = lua.load(
+    "local name = ...\n" ..
+    "if package.loaded[name] then return true end\n" ..
+    "if package.preload[name] ~= nil then return true end\n" ..
+    "return package.searchpath(name, package.path) ~= nil\n",
+    "=compiler_bridge.probe_module", nil) as function (string): value
+  return probe(module_name) == true
+end
+
+local function load_optional_dts_module(require_function: RequireFunction,
+                                        type_of: TypeOfFunction): {string: value}?
+  if not probe_lua_module_present(DTS_MODULE) then
+    return nil
+  end
+  local dts = require_compiler_module(require_function, type_of, DTS_MODULE)
+  checked_function(dts, DTS_MODULE, "plan_project", type_of)
+  checked_function(dts, DTS_MODULE, "compile_project", type_of)
+  checked_function(dts, DTS_MODULE, "output_paths_for", type_of)
+  required_string(dts["GENERATOR_TITAN_SENTINEL"], DTS_MODULE,
+    "dts.GENERATOR_TITAN_SENTINEL")
+  required_string(dts["GENERATOR_JS_SENTINEL"], DTS_MODULE,
+    "dts.GENERATOR_JS_SENTINEL")
+  required_integer(dts["MAX_FILE_BYTES"], DTS_MODULE, "dts.MAX_FILE_BYTES")
+  required_integer(dts["MAX_PROJECT_BYTES"], DTS_MODULE, "dts.MAX_PROJECT_BYTES")
+  return dts
+end
+
 local function require_driver_module(module_name: string): value
   return lua.require(module_name)
 catch
@@ -306,11 +334,13 @@ local function load_with(require_function: RequireFunction,
     embedded_identity = browser.provider
     provider_file = browser.provider.path
   end
+  local dts? = load_optional_dts_module(require_function, type_of)
   return Compiler {
     parser = parser,
     checker = checker,
     types = types,
     driver = driver,
+    dts = dts,
     type_of = type_of,
     interface_inventory = interface_inventory,
     embedded_provider_file = provider_file,

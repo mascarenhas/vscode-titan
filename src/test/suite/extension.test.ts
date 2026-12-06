@@ -799,18 +799,26 @@ suite("Titan extension", () => {
                 return [];
               }
             );
+            await middleware.provideImplementation!(
+              document, new vscode.Position(0, 0),
+              cancellation.token, () => {
+                routed.push(`${owner}:implementation`);
+                return [];
+              }
+            );
           }
         } finally {
           cancellation.dispose();
         }
         assert.deepEqual(routed, [
           "inner:didOpen", "inner:didSave", "inner:didClose",
-          "inner:didChange", "inner:completion"
+          "inner:didChange", "inner:completion", "inner:implementation"
         ]);
         await exerciseSemanticProviders(document.uri);
 
         const expectedMethods = [
           "textDocument/definition",
+          "textDocument/implementation",
           "textDocument/references",
           "textDocument/hover",
           "textDocument/prepareRename",
@@ -1932,6 +1940,11 @@ async function exerciseSemanticProviders(uri: vscode.Uri): Promise<void> {
     Array<vscode.Location | vscode.LocationLink>
   >("vscode.executeDefinitionProvider", uri, position);
   assert.equal(definitions.length, 1);
+
+  const implementations = await vscode.commands.executeCommand<
+    Array<vscode.Location | vscode.LocationLink>
+  >("vscode.executeImplementationProvider", uri, position);
+  assert.equal(implementations.length, 1);
 
   const references = await vscode.commands.executeCommand<vscode.Location[]>(
     "vscode.executeReferenceProvider",

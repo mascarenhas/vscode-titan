@@ -12,6 +12,7 @@ local completion_service = import "server.completion_service"
 local coordinator = import "server.coordinator"
 local diagnostics = import "server.diagnostics"
 local dispatcher = import "server.dispatcher"
+local dts_sync = import "server.dts_sync"
 local document_buffers = import "server.document_buffers"
 local indexing_progress = import "server.indexing_progress"
 local indexing_status = import "server.indexing_status"
@@ -47,6 +48,7 @@ local record View
   const dirty_signature: string
   const features: semantic_features.Features
   const configuration: string
+  const dts_domain_digest: string
 end
 
 local union RefreshOutcome
@@ -66,6 +68,13 @@ local record WatchFilter
   const cache_paths: const {string}
   const configuration_paths: {string: boolean}
   const known_directories: {string: boolean}
+  const browser_target: boolean
+  const canonical_project_root: string
+  const writable_source_roots: const {string}
+  const excluded_child_roots: const {string}
+  const nested_config_boundaries: const {string}
+  const dts_stem_dirs: const {string}
+  const dts_tracked_outputs: {string: boolean}
 end
 
 -- A raw create hint does not carry a file kind. Own possible new-directory
@@ -131,6 +140,7 @@ record Application
   local const buffers: document_buffers.BufferStore
   local completion: completion_service.Service?
   local const progress: indexing_progress.Reporter
+  local excluded_child_roots: {string}
 end
 
 -- Source-imported application tests use these counters to assert coalescing and
@@ -183,12 +193,19 @@ end
 
 --- Create a workspace application with injectable project loading and rename analysis.
 function create(project_root: string, loader: ProjectLoader?,
-    rename_analyzer: RenameAnalyzer?): Application
+    rename_analyzer: RenameAnalyzer?,
+    excluded_child_roots: {string}?): Application
   if ffi.VSCODE_TITAN_WINDOWS ~= 0 and
      source_text.is_absolute_path(project_root) then
     local normalized?, normalize_error? = source_text.normalize_absolute_path(project_root)
     if normalized == nil then raise normalize_error end
     project_root = normalized
+  end
+  local initial_excluded: {string} = {}
+  if excluded_child_roots ~= nil then
+    for index = 1, #excluded_child_roots do
+      initial_excluded[index] = excluded_child_roots[index]
+    end
   end
   return Application {
     project_root = project_root,
@@ -205,6 +222,7 @@ function create(project_root: string, loader: ProjectLoader?,
     diagnostic_publisher = diagnostics.create(),
     buffers = document_buffers.create(),
     progress = indexing_progress.create(),
+    excluded_child_roots = initial_excluded,
   }
 end
 
@@ -235,6 +253,33 @@ function Application:set_client_channel(
     requests: outbound_requests.OutboundRequests?,
     capabilities: lsp.CapabilitiesReader?)
   self.progress:configure(requests, capabilities)
+end
+
+--- Update excluded child workspace roots synchronously before a child worker starts.
+function Application:set_excluded_child_roots(child_roots: {string})
+  if self.closed then return end
+  self.excluded_child_roots = {...child_roots}
+  project_loader.set_excluded_child_roots(self.excluded_child_roots)
+  local svc? = self.service
+  if svc ~= nil then
+    svc:set_excluded_child_roots(self.excluded_child_roots)
+  end
+  -- Wait for any in-flight refresh (and any active dts_sync write) to complete
+  -- before replying, then trigger a boundary-reconciling scan.
+  local active? = self.refresh_task
+  if active ~= nil then
+    async.join(active)
+  end
+  if self.closed then return end
+  local current_svc? = self.service
+  if current_svc ~= nil then
+    current_svc:set_excluded_child_roots(self.excluded_child_roots)
+    self:note_saved_change()
+    local reconciling? = self.refresh_task
+    if reconciling ~= nil then
+      async.join(reconciling)
+    end
+  end
 end
 
 function Application:set_diagnostics_listener(listener: diagnostics.Listener?)
@@ -343,6 +388,8 @@ function Application:handle(
     request: dispatcher.SemanticRequest): dispatcher.SemanticOutcome
   if request.method == "textDocument/definition" then
     return self:handle_definition(request)
+  elseif request.method == "textDocument/implementation" then
+    return self:handle_implementation(request)
   elseif request.method == "textDocument/references" then
     return self:handle_references(request)
   elseif request.method == "textDocument/rename" then

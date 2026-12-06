@@ -132,6 +132,7 @@ function handleMessage(message, initializeDelayElapsed = false) {
           }
         } : {}),
         definitionProvider: true,
+        implementationProvider: true,
         referencesProvider: true,
         hoverProvider: true,
         renameProvider: { prepareProvider: true },
@@ -316,6 +317,7 @@ function argumentValue(flag) {
 
 function isSemanticMethod(method) {
   return method === "textDocument/definition" ||
+    method === "textDocument/implementation" ||
     method === "textDocument/references" ||
     method === "textDocument/hover" ||
     method === "textDocument/prepareRename" ||
@@ -331,7 +333,8 @@ function respondToSemanticRequest(message) {
   };
   const location = { uri, range };
 
-  if (message.method === "textDocument/definition") {
+  if (message.method === "textDocument/definition" ||
+      message.method === "textDocument/implementation") {
     respond(message.id, location);
   } else if (message.method === "textDocument/references") {
     respond(message.id, [location]);

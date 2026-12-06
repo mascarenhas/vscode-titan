@@ -12,6 +12,7 @@ import {
   DEFAULT_SERVER_LOG_LEVEL,
   createInitializationOptions,
   createServerLaunchOptions,
+  descendantWorkspaceRoots,
   ensureServerExecutable,
   formatServerStartup,
   formatStartupError,
@@ -177,6 +178,16 @@ class TitanClientManager {
     return this.operation;
   }
 
+  private async resolveWorkspacePhysicalPath(
+    folder: vscode.WorkspaceFolder
+  ): Promise<string> {
+    try {
+      return await resolvePhysicalWorkspaceRoot(folder.uri.fsPath);
+    } catch {
+      return folder.uri.fsPath;
+    }
+  }
+
   private async synchronizeClients(
     changedFolders: readonly vscode.WorkspaceFolder[] = []
   ): Promise<void> {
@@ -184,14 +195,29 @@ class TitanClientManager {
     const expected = new Set(
       workspaceFolders.map((folder) => folder.uri.toString())
     );
+    const changedPhysical = await Promise.all(
+      changedFolders.map((folder) => this.resolveWorkspacePhysicalPath(folder))
+    );
+    const folderByKey = new Map(
+      workspaceFolders.map((folder) => [folder.uri.toString(), folder])
+    );
 
     for (const [key, client] of this.clients) {
-      // Middleware ownership changes immediately with the workspace topology.
-      // Restart ancestors so their old buffer sessions are discarded and the
-      // language client opens every document now owned by the new topology.
-      // Keep each event's changed roots even when several events are queued.
-      if (!expected.has(key) || changedFolders.some((folder) =>
-        isNestedWorkspace(vscode.Uri.parse(key), folder.uri))) {
+      // Middleware ownership and excludedChildRoots change immediately with the
+      // workspace topology (both lexical and physical containment). Restart
+      // ancestors so old sessions stop before a new child claims its subtree.
+      let restartAncestor = !expected.has(key) || changedFolders.some((folder) =>
+        isNestedWorkspace(vscode.Uri.parse(key), folder.uri));
+      if (!restartAncestor && changedPhysical.length > 0) {
+        const existingFolder = folderByKey.get(key);
+        if (existingFolder !== undefined) {
+          const existingPhysical = await this.resolveWorkspacePhysicalPath(existingFolder);
+          restartAncestor = descendantWorkspaceRoots(
+            existingPhysical, changedPhysical
+          ).length > 0;
+        }
+      }
+      if (restartAncestor) {
         await this.stopClient(key, client);
       }
     }
@@ -203,20 +229,25 @@ class TitanClientManager {
       return;
     }
 
+    const allPhysicalRoots = await Promise.all(
+      workspaceFolders.map((folder) => this.resolveWorkspacePhysicalPath(folder))
+    );
+
     // One broken workspace must not hold the lifecycle queue or prevent other
     // roots from acquiring their own clients. Each start is independently
     // bounded and owns its cleanup before this synchronization completes.
     await Promise.all(workspaceFolders.map(async (folder) => {
       const key = folder.uri.toString();
       if (!this.clients.has(key)) {
-        await this.startClient(folder, key);
+        await this.startClient(folder, key, allPhysicalRoots);
       }
     }));
   }
 
   private async startClient(
     folder: vscode.WorkspaceFolder,
-    key: string
+    key: string,
+    allPhysicalRoots: readonly string[]
   ): Promise<void> {
     const workspaceOutput = new WorkspaceLogOutputChannel(
       this.outputChannel,
@@ -268,13 +299,18 @@ class TitanClientManager {
         serverConfiguration.logLevel
       );
       const documentSelector = createWorkspaceDocumentSelector(folder);
+      const excludedChildRoots = descendantWorkspaceRoots(
+        physicalWorkspaceRoot,
+        allPhysicalRoots
+      );
       const clientOptions: LanguageClientOptions = {
+        documentSelector,
         initializationOptions: createInitializationOptions(
           completionConfiguration,
-          [physicalWorkspaceRoot]
+          [physicalWorkspaceRoot],
+          excludedChildRoots
         ),
         diagnosticCollectionName: diagnosticCollectionName(folder),
-        documentSelector,
         middleware: createWorkspaceMiddleware(folder),
         outputChannel: workspaceOutput,
         revealOutputChannelOn: RevealOutputChannelOn.Error,

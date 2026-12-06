@@ -228,7 +228,7 @@ function validateDiagnosticPublication(params) {
       // that set it, before any worker exists.
       assert.equal(diagnostic.severity, 1);
     } else {
-      assert.ok(["syntax", "type", "compiler"].includes(diagnostic.code));
+      assert.ok(["syntax", "type", "compiler", "dts-bindgen"].includes(diagnostic.code));
       assert.equal(diagnostic.severity, 1);
     }
     assert.equal(diagnostic.source, "Titan");
@@ -514,6 +514,7 @@ async function testLifecycle() {
     assert.deepEqual(initialized.result, {
       capabilities: {
         definitionProvider: true,
+        implementationProvider: true,
         referencesProvider: true,
         renameProvider: true,
         hoverProvider: true,

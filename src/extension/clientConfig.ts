@@ -72,6 +72,50 @@ export interface InitializationOptions {
    * not already own.
    */
   trustedRoots: string[];
+  /**
+   * Canonical physical paths of strict descendant workspace folders owned by
+   * separate per-folder LanguageClient processes. The router forwards these as
+   * `--exclude-child-root` so a parent browser-target worker never writes or
+   * unlinks `.d.ts` outputs inside a child folder.
+   */
+  excludedChildRoots?: string[];
+}
+
+function normalizeDirectoryForContainment(
+  directory: string,
+  platform: NodeJS.Platform
+): string {
+  const normalized = platform === "win32"
+    ? path.win32.normalize(directory).replace(/\\/g, "/").toLowerCase()
+    : path.posix.normalize(directory);
+  if (normalized.length > 1 && normalized.endsWith("/") &&
+      !(platform === "win32" && normalized.length === 3 && normalized[1] === ":")) {
+    return normalized.slice(0, -1);
+  }
+  return normalized;
+}
+
+export function descendantWorkspaceRoots(
+  parentPhysicalRoot: string,
+  allPhysicalRoots: readonly string[],
+  platform: NodeJS.Platform = process.platform
+): string[] {
+  const parent = normalizeDirectoryForContainment(parentPhysicalRoot, platform);
+  const prefix = parent.endsWith("/") ? parent : `${parent}/`;
+  const seen = new Set<string>();
+  const descendants: string[] = [];
+  for (const candidate of allPhysicalRoots) {
+    if (typeof candidate !== "string" || candidate.length === 0) {
+      continue;
+    }
+    const normalized = normalizeDirectoryForContainment(candidate, platform);
+    if (normalized !== parent && normalized.startsWith(prefix) && !seen.has(normalized)) {
+      seen.add(normalized);
+      descendants.push(candidate);
+    }
+  }
+  descendants.sort();
+  return descendants;
 }
 
 /**
@@ -82,7 +126,8 @@ export interface InitializationOptions {
  */
 export function createInitializationOptions(
   completion: CompletionConfiguration,
-  trustedRoots: readonly string[]
+  trustedRoots: readonly string[],
+  excludedChildRoots: readonly string[] = []
 ): InitializationOptions {
   if (!Array.isArray(trustedRoots) ||
       trustedRoots.some((root) => typeof root !== "string" || root.length === 0)) {
@@ -90,11 +135,21 @@ export function createInitializationOptions(
       "trustedRoots must be an array of absolute directory paths"
     );
   }
-  return {
+  if (!Array.isArray(excludedChildRoots) ||
+      excludedChildRoots.some((root) => typeof root !== "string" || root.length === 0)) {
+    throw new ServerConfigurationError(
+      "excludedChildRoots must be an array of absolute directory paths"
+    );
+  }
+  const options: InitializationOptions = {
     insertCallSnippets: completion.insertCallSnippets,
     pullDiagnostics: false,
     trustedRoots: [...trustedRoots]
   };
+  if (excludedChildRoots.length > 0) {
+    options.excludedChildRoots = [...excludedChildRoots];
+  }
+  return options;
 }
 
 export interface ServerLaunchOptions {

@@ -9,11 +9,13 @@ local wire = import "server.wire"
 local lsp = import "server.lsp_types"
 local project_service = import "server.project_service"
 local source_text = import "server.source_text"
+local dts_sync = import "server.dts_sync"
 
 union Kind
   compiler(bridge.DiagnosticKind)
   unmapped_source()
   inactive_variant()
+  dts_bindgen()
 end
 
 --- One normalized compiler diagnostic with saved-source coordinates.
@@ -73,6 +75,7 @@ local function diagnostic_code(kind: Kind): string
     end
   when unmapped_source() then return "unmapped-source"
   when inactive_variant() then return "inactive-variant"
+  when dts_bindgen() then return "dts-bindgen"
   end
 end
 
@@ -81,6 +84,7 @@ local function diagnostic_severity(kind: Kind): integer
   when compiler() then return 1
   when unmapped_source() then return 2
   when inactive_variant() then return 3
+  when dts_bindgen() then return 1
   end
 end
 
@@ -233,6 +237,56 @@ local function build(snapshot: project_service.Snapshot,
         publications[#publications + 1] = Publication(uri, {
           Item(kind, issue.message, source_text.Span(position, position)),
         })
+      end
+    end
+  end
+  if #snapshot.dts_diagnostics > 0 then
+    local dts_order: {string} = {}
+    local dts_by_path: {string: {bridge.DtsDiagnostic}} = {}
+    for index = 1, #snapshot.dts_diagnostics do
+      local item = snapshot.dts_diagnostics[index]
+      local bucket? = dts_by_path[item.path]
+      if bucket == nil then
+        bucket = {}
+        dts_by_path[item.path] = bucket
+        dts_order[#dts_order + 1] = item.path
+      end
+      bucket[#bucket + 1] = item
+    end
+    local max_bytes = 4 * 1024 * 1024
+    for p_idx = 1, #dts_order do
+      local file_path = dts_order[p_idx]
+      local list = dts_by_path[file_path]
+      local coords: source_text.CoordinateIndex? = nil
+      local read_res = dts_sync.read_checked_leaf(file_path, max_bytes, nil)
+      case read_res
+      when ok(bytes, _, _) then
+        coords = coordinate_index_for(bytes, yield_now)
+      else
+      end
+      local items: {Item} = {}
+      local seen: {string: boolean} = {}
+      for d_idx = 1, #list do
+        local diag = list[d_idx]
+        local pos = source_text.Position(0, 0)
+        if coords ~= nil then
+          local off? = coords:offset_for_lf_byte_position(diag.line, diag.column)
+          if off ~= nil then
+            local mapped? = coords:position_for_offset(off)
+            if mapped ~= nil then pos = mapped end
+          end
+        end
+        local candidate = Item(
+          Kind.dts_bindgen(), diag.message, source_text.Span(pos, pos))
+        local key = candidate:key()
+        if not seen[key] then
+          seen[key] = true
+          items[#items + 1] = candidate
+        end
+      end
+      local uri? = source_text.path_to_file_uri(file_path)
+      if uri ~= nil and #items > 0 then
+        publications[#publications + 1] = Publication(uri, items)
       end
     end
   end
