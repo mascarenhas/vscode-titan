@@ -651,6 +651,62 @@ function test_dts_sync_checked_leaf_symlinks_and_post_hook_revalidation(
                 strings.find(gr.diagnostics[1].message, "exceeds maximum", 1, true) ~= nil and
                 fs.lstat(proj .. "/grow.browser.titan") == nil,
                 "after_lstat_before_read bounded growth was not rejected cleanly (VSC-C9)")
+    fs.unlink(grow_dts)
+
+    -- 7. POSIX FIFO swap between lstat and open MUST NOT block (FS_O_NONBLOCK) in either
+    -- read_checked_leaf or inspect_checked_leaf.
+    if ffi.VSCODE_TITAN_WINDOWS == 0 then
+      local strategy = compiler_io.create()
+      local fifo_dts = proj .. "/fifo_in.d.ts"
+      fs.write_file(fifo_dts, SIMPLE_DTS)
+      local swapped_in = false
+      local fifo_in_runner = dts_sync.create(nil, dts_sync.Hooks {
+        after_lstat_before_read = function (target: string)
+          if not swapped_in and target == fifo_dts then
+            swapped_in = true
+            fs.unlink(fifo_dts)
+            local mk = strategy:run({[1] = "mkfifo", [2] = fifo_dts}, nil)
+            test.assert(mk["ok"] == true, "could not create input FIFO")
+          end
+        end,
+      })
+      local fifo_in_res = fifo_in_runner:sync(compiler, cache, cfg, "comp-v1")
+      test.assert(swapped_in and #fifo_in_res.diagnostics > 0 and
+                  fs.lstat(proj .. "/fifo_in.browser.titan") == nil,
+                  "FIFO swap before input open was not rejected non-blockingly")
+      fs.unlink(fifo_dts)
+
+      local fifo_out_dts = proj .. "/fifo_out.d.ts"
+      local fifo_out_titan = proj .. "/fifo_out.browser.titan"
+      fs.write_file(fifo_out_dts, SIMPLE_DTS)
+      local init_res = runner:sync(compiler, cache, cfg, "comp-v1")
+      test.assert(#init_res.diagnostics == 0 and fs.lstat(fifo_out_titan) ~= nil,
+                  "fifo_out initial generation failed")
+      fs.write_file(fifo_out_dts, UPDATED_DTS)
+      set_mtime(fifo_out_dts, 1700003000)
+      local swapped_out = false
+      local fifo_out_runner = dts_sync.create(nil, dts_sync.Hooks {
+        fail_inspect_leaf = function (target: string): string?
+          if not swapped_out and target == fifo_out_titan then
+            swapped_out = true
+            fs.unlink(fifo_out_titan)
+            local mk = strategy:run({[1] = "mkfifo", [2] = fifo_out_titan}, nil)
+            test.assert(mk["ok"] == true, "could not create output FIFO")
+          end
+          return nil
+        end,
+      })
+      local fifo_out_res = fifo_out_runner:sync(compiler, cache, cfg, "comp-v1")
+      test.assert(swapped_out and #fifo_out_res.diagnostics > 0 and
+                  fs.lstat(fifo_out_titan) ~= nil and
+                  fs.lstat(fifo_out_titan).kind == "other",
+                  "FIFO swap before destination inspect open was not rejected non-blockingly")
+      fs.unlink(fifo_out_titan)
+      fs.unlink(fifo_out_dts)
+      if fs.lstat(proj .. "/fifo_out.bindings.mjs") ~= nil then
+        fs.unlink(proj .. "/fifo_out.bindings.mjs")
+      end
+    end
   end)
 end
 
