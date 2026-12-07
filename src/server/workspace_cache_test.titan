@@ -1,4 +1,5 @@
 foreign import "compiler_io_platform.h"
+local async = import "async"
 local fs = import "fs"
 local sqlite3 = import "sqlite3"
 local strings = import "string"
@@ -14,6 +15,12 @@ local published_diagnostics = import "server.published_diagnostics"
 local graph = import "server.project_graph"
 local headers = import "server.header_store"
 local completion = import "server.completion_store"
+local os = import "os"
+local project_loader = import "server.project_loader"
+local project_service = import "server.project_service"
+local semantic_index = import "server.semantic_index"
+local source_text = import "server.source_text"
+local test_paths = import "server.test_paths"
 foreign import "utime.h"
 
 local function new_root(): string
@@ -76,7 +83,7 @@ end
 function test_workspace_cache_missing_semantic_table_rebuilds_materialized_view(
     _context: test.Context)
   test_runtime.run(function ()
-    local missing_tables = {"semantic_hovers", "semantic_files",
+    local missing_tables = {"semantic_hovers", "semantic_files", "semantic_dts_origins",
       "completion_members", "completion_descriptors", "completion_configuration"}
     for index = 1, #missing_tables do
       local cache = caches.memory("missing-table")
@@ -637,8 +644,8 @@ function test_workspace_cache_rebuilds_the_previous_schema_before_graph_use(
     test.assert(#reopened:project_payloads() == 0,"previous graph schema survived a cache reopen")
     local access = reopened.store:acquire()
     defer access:release()
-    test.assert(sql.scalar_integer(access.connection,"PRAGMA main.user_version") == 1,
-      "rebuild did not install workspace schema 1")
+    test.assert(sql.scalar_integer(access.connection,"PRAGMA main.user_version") == 2,
+      "rebuild did not install workspace schema 2")
     test.assert(sql.scalar_integer(access.connection,
       "SELECT count(*) FROM pragma_table_info('completion_descriptors') WHERE name='provider_witness'") == 1,
       "v8 completion layout survived discard")
@@ -968,5 +975,141 @@ function test_workspace_cache_native_windows_root_directories(context: test.Cont
   context:run("unc_root", function(_child: test.Context)
     test.assert(caches.directory("//server/share") == "//server/share/.titan-ls",
                 "UNC cache location lost its share prefix")
+  end)
+end
+
+local function publish_service_for_test(
+    svc: project_service.Service,
+    snap: project_service.Snapshot): (integer, boolean)
+  local store = svc:workspace_store()
+  local plan: semantic_index.PublicationPlan? = nil
+  do
+    local access = store:acquire()
+    defer access:release()
+    local rows = sql.rows(access.connection,
+      "SELECT name,revision,state FROM main.graph_modules WHERE provenance=0 ORDER BY name")
+    local modules: {semantic_index.ModulePublication} = {}
+    for i = 1, #rows do
+      local row = rows[i]
+      modules[i] = semantic_index.ModulePublication(
+        row:get(1) as string, row:get(2) as integer, row:get(3) as integer)
+    end
+    plan = semantic_index.publication_plan(access.connection, modules)
+  end
+  local warm_reuse = svc:prepare_publication(snap)
+  local prepared: features.PreparedView? = nil
+  if not warm_reuse then
+    local projects: {bridge.ProjectModule} = {}
+    local snapshots: {bridge.ModuleSnapshot} = {}
+    local replaced: {string: boolean} = {}
+    for i = 1, #plan.replaced_modules do replaced[plan.replaced_modules[i]] = true end
+    for i = 1, #snap.project_modules do
+      local m = snap.project_modules[i]
+      projects[i] = m:compiler_input()
+      case m.analysis_state
+      when clean() then
+        if replaced[m.module_name] and m.compiler_snapshot ~= nil then
+          snapshots[#snapshots + 1] = m.compiler_snapshot
+        end
+      else
+      end
+    end
+    prepared = features.prepare_update(projects, snapshots, plan, async.yield)
+  end
+  local access = store:acquire()
+  defer access:release()
+  local conn = access.connection
+  local gen = sql.scalar_integer(conn,
+    "SELECT published_generation FROM main.store_state WHERE singleton=1")
+  if not warm_reuse then gen = gen + 1 end
+  conn:set_autocommit(false)
+  features.initialize_schema(conn)
+  published_diagnostics.initialize_schema(conn)
+  if prepared ~= nil then prepared:publish(conn) end
+  svc:publish_prepared(conn)
+  sql.execute(conn,
+    "UPDATE main.store_state SET published_generation=? WHERE singleton=1", gen)
+  conn:commit()
+  svc:publication_committed()
+  return gen, warm_reuse
+end
+
+-- VSC-C9: Dropping main.semantic_dts_origins must trigger recovery on reopen and
+-- restore real textDocument/definition navigation to the source .d.ts file!
+function test_workspace_cache_recovers_dropped_dts_origins_and_restores_definition_navigation(
+    _context: test.Context)
+  local sdk? = os.getenv("TITAN_ROOT")
+  if sdk == nil or #sdk == 0 then
+    test.skip("TITAN_ROOT is not set")
+  end
+  test_runtime.run(function ()
+    local has_browser_sdk = false
+    do
+      has_browser_sdk = fs.lstat(sdk .. "/lib/titan-browser/0.6/titan.a") ~= nil
+    catch
+      if error is async.CancellationReason then raise end
+      has_browser_sdk = false
+    end
+    if not has_browser_sdk then
+      test.skip("browser SDK pack not installed in TITAN_ROOT")
+    end
+    local prev_root? = bridge.compiler_root()
+    local prev_target? = bridge.analysis_target()
+    defer bridge.select_compiler_root(prev_root, prev_target)
+    bridge.select_compiler_root(sdk, "browser")
+    local root = test_paths.canonical_path(new_root())
+    defer cleanup(root)
+    local src = root .. "/src"
+    fs.mkdir(src)
+    fs.write_file(root .. "/titan-config.lua",
+      'include = { "./src" }\nsource_module_roots = { "./src" }\ntarget = "browser"\n')
+    local dts_path = src .. "/dom.d.ts"
+    local main_path = src .. "/main.browser.titan"
+    fs.write_file(dts_path,
+      "interface Widget {\n  spin(speed: number): void;\n}\n" ..
+      "/** @titan-root roots.widget */\ndeclare const widget: Widget;\n")
+    fs.write_file(main_path,
+      'local dom = import "dom"\nfunction go(): integer\n  dom.widget():spin(2.0)\n  return 1\nend\n')
+
+    -- First load: generates dom.browser.titan, publishes semantic_dts_origins, navigates to dom.d.ts.
+    local svc1?, err1?, rest1? = project_loader.load(root)
+    test.assert(svc1 ~= nil and err1 == nil,
+      "initial browser project_loader.load failed")
+    if rest1 ~= nil then rest1:finish(svc1) end
+    svc1:refresh()
+    local snap1 = svc1:latest()
+    local gen1, _ = publish_service_for_test(svc1, snap1)
+    local feat1 = features.open(svc1:workspace_store(), gen1, snap1.dts_domain)
+    local def1? = feat1:definition(main_path, source_text.Position(2, 16))
+    local expected_dts_uri?, _? = source_text.path_to_file_uri(dts_path)
+    test.assert(def1 ~= nil and def1.uri == expected_dts_uri and def1.range.start.line == 1,
+      "initial browser definition did not resolve to dom.d.ts:2")
+    svc1:close()
+
+    -- Corrupt SQLite cache directly by dropping ONLY main.semantic_dts_origins
+    -- while keeping compatibility metadata, semantic_occurrences, and disk files intact!
+    do
+      local raw_store = sql.open(caches.directory(root) .. "/index.sqlite3")
+      defer raw_store:close()
+      local access = raw_store:acquire()
+      defer access:release()
+      sql.execute(access.connection, "DROP TABLE main.semantic_dts_origins")
+    end
+
+    -- Reopen: must detect missing semantic_dts_origins, refuse warm reuse, rebuild, and restore .d.ts navigation!
+    local svc2?, err2?, rest2? = project_loader.load(root)
+    test.assert(svc2 ~= nil and err2 == nil,
+      "reopened browser project_loader.load failed after DROP TABLE semantic_dts_origins")
+    defer svc2:close()
+    if rest2 ~= nil then rest2:finish(svc2) end
+    svc2:refresh()
+    local snap2 = svc2:latest()
+    local gen2, warm2 = publish_service_for_test(svc2, snap2)
+    test.assert(not warm2,
+      "dropped semantic_dts_origins was wrongly treated as a reusable warm publication")
+    local feat2 = features.open(svc2:workspace_store(), gen2, snap2.dts_domain)
+    local def2? = feat2:definition(main_path, source_text.Position(2, 16))
+    test.assert(def2 ~= nil and def2.uri == expected_dts_uri and def2.range.start.line == 1,
+      "reopened browser definition did not recover dom.d.ts navigation after DROP TABLE semantic_dts_origins")
   end)
 end

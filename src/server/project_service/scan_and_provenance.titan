@@ -573,32 +573,56 @@ local function Service:accept_discovery(loaded: project_config.ProjectConfig,
   return snapshot
 end
 
-local function Service:scan_or_raise(): Snapshot
+local record PreparedScan
+  const config: project_config.ProjectConfig
+  const discovery: project_discovery.Discovery
+  const dts_diagnostics: {compiler_bridge.DtsDiagnostic}
+  const dts_domain: dts_sync.NavigationDomain?
+end
+
+local function Service:prepare_scan_outside_store(): PreparedScan
+  -- Phase 0: Load and validate config BEFORE any dts_sync or Store lease (VSC-D4).
   local loaded?, config_error? = project_config.load(
     self.project_root, self.installed_binary_modules_root,
     self.selected_inventory_directory)
   if loaded == nil then
-    return fail<|Snapshot|>(config_error.path, config_error.message)
+    return fail<|PreparedScan|>(config_error.path, config_error.message)
   end
   if loaded.target ~= self.current_config.target then
-    return fail<|Snapshot|>(loaded.config_file or self.project_root,
+    return fail<|PreparedScan|>(loaded.config_file or self.project_root,
       "analysis target changed; restart this root's language-server worker")
   end
+  -- Phases 1-6: Synchronize .d.ts outputs strictly outside any Store lease.
+  local next_dts_diags: {compiler_bridge.DtsDiagnostic} = self.dts_diagnostics
+  local next_dts_domain: dts_sync.NavigationDomain? = self.dts_domain
+  local sync_fn? = self.dts_sync_fn
+  if sync_fn ~= nil then
+    local synced = sync_fn(loaded)
+    next_dts_diags = synced.diagnostics
+    next_dts_domain = synced.domain
+  end
+  -- Phase 7: Discover project .titan modules against the exact same loaded snapshot.
   local found?, discovery_error? = project_discovery.discover(
     loaded.include, loaded.exclude, loaded.source_module_roots, loaded.target)
   if found == nil then
-    return fail<|Snapshot|>(discovery_error.path, discovery_error.message)
+    return fail<|PreparedScan|>(discovery_error.path, discovery_error.message)
   end
+  return PreparedScan(loaded, found, next_dts_diags, next_dts_domain)
+end
 
-  return self:accept_discovery(loaded, found)
+local function Service:apply_prepared_scan(prepared: PreparedScan): Snapshot
+  self.dts_diagnostics = prepared.dts_diagnostics
+  self.dts_domain = prepared.dts_domain
+  return self:accept_discovery(prepared.config, prepared.discovery)
 end
 
 --- Reconcile saved filesystem inputs into project state before selecting compiler work.
 function Service:scan(): (Snapshot?, Error?)
-  local access = self.store:acquire()
-  defer access:release()
   do
-    return self:scan_or_raise(), nil
+    local prepared = self:prepare_scan_outside_store()
+    local access = self.store:acquire()
+    defer access:release()
+    return self:apply_prepared_scan(prepared), nil
   catch
     if error is async.CancellationReason then raise end
     return nil, service_error(self.project_root, error)

@@ -85,6 +85,8 @@ export function createWorkspaceMiddleware(
       owns(document) ? next(document, position, context, token) : undefined,
     provideDefinition: (document, position, token, next) =>
       owns(document) ? next(document, position, token) : undefined,
+    provideImplementation: (document, position, token, next) =>
+      owns(document) ? next(document, position, token) : undefined,
     provideReferences: (document, position, options, token, next) =>
       owns(document)
         ? next(document, position, options, token)

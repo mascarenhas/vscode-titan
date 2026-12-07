@@ -1,20 +1,29 @@
 -- Worker process spawn, crash accounting, settings revalidation, idle eviction, and shutdown.
 
 local function Slot:wake()
-  local waiter? = self.waiter
-  self.waiter = nil
-  if waiter ~= nil then waiter:resume(self.token) end
+  if #self.waiters == 0 then return end
+  local waiter = self.waiters[1]
+  for index = 1, #self.waiters - 1 do
+    self.waiters[index] = self.waiters[index + 1]
+  end
+  self.waiters[#self.waiters] = nil
+  waiter:resume(self.token)
 end
 
 local function Slot:wait_settled()
   while self.transitioning do
-    if self.waiter ~= nil then
-      raise "router slot already has a waiting caller"
-    end
     local current = async.running()
-    self.waiter = current
+    self.waiters[#self.waiters + 1] = current
     local detach = function ()
-      if self.waiter == current then self.waiter = nil end
+      for index = 1, #self.waiters do
+        if self.waiters[index] == current then
+          for shift = index, #self.waiters - 1 do
+            self.waiters[shift] = self.waiters[shift + 1]
+          end
+          self.waiters[#self.waiters] = nil
+          return
+        end
+      end
     end
     defer detach()
     async.suspend(self.token, detach)
@@ -165,6 +174,7 @@ local function Router:forget_released(slot: Slot)
   end
   self.order = kept
   logging.emit("info", "root.forget", {["root"] = path})
+  self:enqueue_exclusion_sync(path)
 end
 
 --- Stop one slot's worker process, settling its waiters.
@@ -346,8 +356,193 @@ local function Router:worker_initialize_params(root_path: string): wire.Object
   return params
 end
 
+local function Router:excluded_children_for(parent_path: string): {string}
+  local seen: {string: boolean} = {}
+  local result: {string} = {}
+  local add_if_child = function (candidate: string)
+    if candidate ~= parent_path and roots.contains(parent_path, candidate) and
+       not seen[candidate] then
+      seen[candidate] = true
+      result[#result + 1] = candidate
+    end
+  end
+  for index = 1, #self.client_excluded_child_roots do
+    add_if_child(self.client_excluded_child_roots[index])
+  end
+  local entries = self.registry:list()
+  for index = 1, #entries do
+    local entry = entries[index]
+    local slot? = self.slots[entry.path]
+    if entry:claimed() or (slot ~= nil and slot.worker ~= nil) then
+      add_if_child(entry.path)
+    end
+  end
+  -- Insertion sort for deterministic worker arguments and request payloads.
+  for index = 2, #result do
+    local current = result[index]
+    local pos = index - 1
+    while pos >= 1 and result[pos] > current do
+      result[pos + 1] = result[pos]
+      pos = pos - 1
+    end
+    result[pos + 1] = current
+  end
+  return result
+end
+
+local function Router:kill_worker_locked(slot: Slot, reason: string)
+  local worker? = slot.worker
+  slot.worker = nil
+  defer slot:clear_worker_diagnostics(self)
+  slot.worker_pid = nil
+  slot.titan_root = nil
+  slot.probe_prefix = nil
+  local status? = slot.indexing_status
+  if status ~= nil and
+     indexing_status.state_name(status.state) == "indexing" then
+    slot.indexing_status = nil
+  end
+  slot.replay_diagnostics = false
+  if worker ~= nil then
+    self.retired[#self.retired + 1] = worker
+    slot.stopping = true
+    defer slot.stopping = false
+    worker:terminate()
+  end
+  self:fail_forwarded(slot.root.path,
+    "Titan worker for " .. slot.root.path .. " stopped: " .. reason)
+  for index = 1, #self.overlay_order do
+    local overlay = self.overlays[self.overlay_order[index]]
+    if overlay.owner == slot.root.path then
+      overlay.owner = nil
+    end
+  end
+  self:forget_outbound(slot.root.path)
+  slot.state = WorkerState.evicted()
+  logging.emit("info", "root.stop", {
+    ["root"] = slot.root.path,
+    ["reason"] = reason,
+  })
+end
+
+-- Synchronize excluded child roots on every live ancestor worker outside any
+-- worker stdout reader callback (VSC-C1). Acquires ancestor slot transitions
+-- bottom-up (strictly shorter ancestor paths), checks ReplyOutcome, and kills
+-- + fails any unresponsive or refusing ancestor BEFORE granting child authority.
+local function Router:sync_ancestor_exclusions(child_path: string)
+  local ancestors: {string} = {}
+  local root_paths = self:root_paths()
+  for index = 1, #root_paths do
+    local candidate_path = root_paths[index]
+    if candidate_path ~= child_path and roots.contains(candidate_path, child_path) then
+      ancestors[#ancestors + 1] = candidate_path
+    end
+  end
+  -- Order deepest ancestor first (strict bottom-up transition order, cycle-free).
+  for index = 2, #ancestors do
+    local current = ancestors[index]
+    local pos = index - 1
+    while pos >= 1 and #ancestors[pos] < #current do
+      ancestors[pos + 1] = ancestors[pos]
+      pos = pos - 1
+    end
+    ancestors[pos + 1] = current
+  end
+
+  local timeout = self.options.exclusion_sync_timeout_ms or EXCLUSION_SYNC_TIMEOUT_MILLISECONDS
+  if timeout <= 0 then timeout = EXCLUSION_SYNC_TIMEOUT_MILLISECONDS end
+
+  for index = 1, #ancestors do
+    if self.closed then return end
+    local candidate_path = ancestors[index]
+    local ancestor? = self.slots[candidate_path]
+    if ancestor ~= nil then
+      ancestor:begin_transition()
+      defer ancestor:end_transition()
+      if not self.closed and self:still_owned(ancestor) and ancestor.worker ~= nil then
+        local worker = ancestor.worker
+        local gen = ancestor.generation
+        local children = self:excluded_children_for(candidate_path)
+        local encoded: wire.Array = {}
+        for c_idx = 1, #children do encoded[c_idx] = children[c_idx] end
+        local params: wire.Object = {["roots"] = encoded}
+        local outcome = worker:request("titan/setExcludedChildRoots", params, timeout)
+        case outcome
+        when answered() then
+          -- Generation-fenced ACK confirmed; ancestor now excludes child_path.
+        when failed(error_value) then
+          if ancestor.generation == gen and ancestor.worker == worker then
+            local reason = "rejected excluded child handoff: " .. wire.encode(error_value)
+            logging.emit("error", "router.exclude_sync_failed", {
+              ["root"] = candidate_path,
+              ["child"] = child_path,
+              ["message"] = reason,
+            })
+            self:kill_worker_locked(ancestor, reason)
+            self:fail_slot(ancestor, "Titan worker for " .. candidate_path .. " " .. reason)
+          end
+        when unavailable(message) then
+          if ancestor.generation == gen and ancestor.worker == worker then
+            local reason = "excluded child handoff unavailable: " .. message
+            logging.emit("error", "router.exclude_sync_failed", {
+              ["root"] = candidate_path,
+              ["child"] = child_path,
+              ["message"] = reason,
+            })
+            self:kill_worker_locked(ancestor, reason)
+            self:fail_slot(ancestor, "Titan worker for " .. candidate_path .. " " .. reason)
+          end
+        end
+      end
+    end
+  end
+end
+
+-- Background drainer for discovery-triggered exclusion handoffs so WorkerProcess
+-- stdout notification callbacks never wait synchronously on their own reader (VSC-C1).
+local function Router:drain_exclusion_syncs(): nil
+  defer do
+    self.exclusion_sync_task = nil
+  end
+  -- Yield first so the calling stdout notification listener returns to read_messages.
+  async.yield()
+  while not self.closed and #self.pending_exclusion_syncs > 0 do
+    local batch = self.pending_exclusion_syncs
+    self.pending_exclusion_syncs = {}
+    self.pending_exclusion_set = {}
+    for index = 1, #batch do
+      if self.closed then return nil end
+      do
+        self:sync_ancestor_exclusions(batch[index])
+      catch
+        if error is async.CancellationReason then raise end
+        logging.emit("error", "router.exclude_sync_failed", {
+          ["child"] = batch[index],
+          ["message"] = failure_message(error),
+        })
+      end
+    end
+  end
+  return nil
+end
+
+local function Router:enqueue_exclusion_sync(child_path: string)
+  if self.closed then return end
+  if not self.pending_exclusion_set[child_path] then
+    self.pending_exclusion_set[child_path] = true
+    self.pending_exclusion_syncs[#self.pending_exclusion_syncs + 1] = child_path
+  end
+  if self.exclusion_sync_task == nil then
+    self.exclusion_sync_task = async.run(self:drain_exclusion_syncs)
+  end
+end
+
 local function Router:start_worker(slot: Slot,
                                    settings: root_settings.Settings): boolean
+  -- Ensure any live ancestor worker acknowledges child exclusion (or is killed
+  -- and failed) BEFORE this child worker spawns (VSC-D2, VSC-C1).
+  self:sync_ancestor_exclusions(slot.root.path)
+  if not self:still_owned(slot) then return false end
   local arguments: {string} = {"--worker", "--root", slot.root.path}
   local compiler_root? = settings.compiler_root
   if compiler_root ~= nil then
@@ -358,6 +553,11 @@ local function Router:start_worker(slot: Slot,
   -- tracked selector while the router is accepting a different generation.
   arguments[#arguments + 1] = "--target"
   arguments[#arguments + 1] = settings.target or "native"
+  local excluded_children = self:excluded_children_for(slot.root.path)
+  for index = 1, #excluded_children do
+    arguments[#arguments + 1] = "--exclude-child-root"
+    arguments[#arguments + 1] = excluded_children[index]
+  end
   local probe = root_settings.probe_prefix(
     self.options.probe_prefix, slot.root.path)
   slot.generation = slot.generation + 1
@@ -675,11 +875,22 @@ end
 local function Router:stop_housekeeping()
   local task? = self.housekeeping
   self.housekeeping = nil
-  if task == nil then return end
-  if not task:status():has_finished() then
-    task:cancel(async.CancellationReason.simple("router stopping"))
+  if task ~= nil then
+    if not task:status():has_finished() then
+      task:cancel(async.CancellationReason.simple("router stopping"))
+    end
+    async.join(task)
   end
-  async.join(task)
+  local sync_task? = self.exclusion_sync_task
+  self.exclusion_sync_task = nil
+  self.pending_exclusion_syncs = {}
+  self.pending_exclusion_set = {}
+  if sync_task ~= nil then
+    if not sync_task:status():has_finished() then
+      sync_task:cancel(async.CancellationReason.simple("router stopping"))
+    end
+    async.join(sync_task)
+  end
 end
 
 local function Router:shutdown_all()

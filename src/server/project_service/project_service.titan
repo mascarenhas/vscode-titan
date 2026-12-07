@@ -15,6 +15,7 @@ local metadata = import "server.project_metadata"
 local sql = import "server.workspace_store"
 local content_identity = import "server.content_identity"
 local workspace_cache = import "server.workspace_cache"
+local dts_sync = import "server.dts_sync"
 
 record Error
   const path: string
@@ -63,6 +64,8 @@ record Snapshot
   const project_modules: {ProjectModule}
   const external_modules: {ExternalModule}
   const dirty_modules: {string}
+  const dts_diagnostics: {compiler_bridge.DtsDiagnostic}
+  const dts_domain: dts_sync.NavigationDomain?
 end
 
 -- project_modules is the immutable saved-file catalog available to the bridge;
@@ -96,6 +99,7 @@ type HeaderRestater = function ({compiler_bridge.CHeaderDependency},
 -- scan-to-registration gap, and publishes that post-registration snapshot
 -- before analysis.
 type SnapshotListener = function (Snapshot): ()
+type DtsSynchronizer = function (project_config.ProjectConfig): dts_sync.SyncOutcome
 
 --- Transaction hooks coordinating project metadata and scalar semantic publication.
 record PublicationHooks
@@ -147,6 +151,10 @@ record Service
   local publication_hooks: PublicationHooks?
   local const selected_inventory_directory: string?
   local configuration_identity: string
+  local dts_runner: dts_sync.Runner?
+  local dts_sync_fn: DtsSynchronizer?
+  local dts_diagnostics: {compiler_bridge.DtsDiagnostic}
+  local dts_domain: dts_sync.NavigationDomain?
 end
 
 local function fail<|T|>(path: string, message: string): T
@@ -463,6 +471,8 @@ local function Service:latest_inner(): Snapshot
     project_modules = projects,
     external_modules = externals,
     dirty_modules = self.graph:dirty_modules(),
+    dts_diagnostics = {...self.dts_diagnostics},
+    dts_domain = self.dts_domain,
   }
 end
 
@@ -531,11 +541,42 @@ function Service:semantic_configuration(): string
   return self.configuration_identity
 end
 
+--- Mark all .d.ts inputs dirty after a watcher reset or burst.
+function Service:mark_dts_all_dirty()
+  if self.dts_runner ~= nil then self.dts_runner:mark_all_dirty() end
+end
+
+--- Mark one watcher-reported path dirty for warm SHA-256 revalidation.
+function Service:mark_dts_path_dirty(path: string)
+  if self.dts_runner ~= nil then self.dts_runner:mark_path_dirty(path) end
+end
+
+--- Update the excluded child roots enforced by this service's dts_sync runner.
+function Service:set_excluded_child_roots(child_roots: {string})
+  if self.dts_runner ~= nil then
+    self.dts_runner:set_excluded_child_roots(child_roots)
+  end
+end
+
+--- Return counters from the most recent dts_sync pass, if any.
+function Service:dts_sync_stats(): dts_sync.SyncStats?
+  if self.dts_runner ~= nil then return self.dts_runner:last_sync_stats() end
+  return nil
+end
+
 local function create_or_raise(settings: project_config.ProjectConfig,
     installed_binary_modules_root: string, analyzer: Analyzer,
     external_resolver: ExternalResolver?, header_restater: HeaderRestater?,
-    existing_store: sql.Store?, selected_inventory_directory: string?): Service
+    existing_store: sql.Store?, selected_inventory_directory: string?,
+    dts_runner: dts_sync.Runner?, dts_sync_fn: DtsSynchronizer?): Service
   local loaded = settings:copy()
+  local initial_dts_diags: {compiler_bridge.DtsDiagnostic} = {}
+  local initial_dts_domain: dts_sync.NavigationDomain? = nil
+  if dts_sync_fn ~= nil then
+    local synced = dts_sync_fn(loaded)
+    initial_dts_diags = synced.diagnostics
+    initial_dts_domain = synced.domain
+  end
   local found?, discovery_error? = project_discovery.discover(
     loaded.include, loaded.exclude, loaded.source_module_roots, loaded.target)
   if found == nil then
@@ -572,6 +613,10 @@ local function create_or_raise(settings: project_config.ProjectConfig,
     analysis_active = false,
     selected_inventory_directory = selected_inventory_directory,
     configuration_identity = "",
+    dts_runner = dts_runner,
+    dts_sync_fn = dts_sync_fn,
+    dts_diagnostics = initial_dts_diags,
+    dts_domain = initial_dts_domain,
   }
   service:accept_discovery(loaded, found)
   initialized = true
@@ -586,9 +631,11 @@ end
 function create(settings: project_config.ProjectConfig,
     installed_binary_modules_root: string, analyzer: Analyzer,
     external_resolver: ExternalResolver?, header_restater: HeaderRestater?,
-    store: sql.Store?, selected_inventory_directory: string?): (Service?, Error?)
+    store: sql.Store?, selected_inventory_directory: string?,
+    dts_runner: dts_sync.Runner?, dts_sync_fn: DtsSynchronizer?): (Service?, Error?)
   return create_or_raise(settings, installed_binary_modules_root,
-    analyzer, external_resolver, header_restater, store, selected_inventory_directory), nil
+    analyzer, external_resolver, header_restater, store,
+    selected_inventory_directory, dts_runner, dts_sync_fn), nil
 catch
   if error is async.CancellationReason then raise end
   return nil, service_error(settings.project_root, error)

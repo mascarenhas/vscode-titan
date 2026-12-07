@@ -76,7 +76,8 @@ local function serve(root: string): integer
      mode ~= "shutdown-hang" and mode ~= "shutdown-exit" and
      mode ~= "refresh-blocked" and mode ~= "replay-exit" and
      mode ~= "replay-unavailable" and mode ~= "progress-controlled" and
-     mode ~= "nested-diagnostics" then
+     mode ~= "nested-diagnostics" and mode ~= "exclude-refuse" and
+     mode ~= "exclude-hang" then
     raise "unknown worker fixture scenario: " .. mode
   end
   local diagnostic_root = root
@@ -85,6 +86,7 @@ local function serve(root: string): integer
   notify("titan/workerInfo", { ["pid"] = os.pid() })
   local reader = framing.reader()
   local replay_count = 0
+  local exclude_ack_count = 0
   local progress_step = 0
   local pending_pull: value = nil
   while true do
@@ -154,6 +156,17 @@ local function serve(root: string): integer
         pending_pull = nil
       end
       answer(id, wire.null())
+    elseif method == "textDocument/hover" and mode == "nested-diagnostics" then
+      answer(id, exclude_ack_count)
+    elseif method == "titan/setExcludedChildRoots" then
+      if mode == "exclude-refuse" then
+        if id ~= nil then reject(id, "fixture refused child exclusion") end
+      elseif mode == "exclude-hang" then
+        -- Intentionally withhold reply to verify timeout + fail-closed retirement.
+      else
+        exclude_ack_count = exclude_ack_count + 1
+        if id ~= nil then answer(id, wire.null()) end
+      end
     elseif method == "shutdown" then
       if mode == "shutdown-exit" then return 0 end
       if mode ~= "shutdown-hang" then answer(id, wire.null()) end
@@ -174,10 +187,18 @@ function main(args: {string}): integer
       executable = os.exepath(), root = fs.pwd(),
     })
   end
-  if #args ~= 5 or args[1] ~= "--worker" or args[2] ~= "--root" or
+  if #args < 5 or args[1] ~= "--worker" or args[2] ~= "--root" or
      args[4] ~= "--target" or args[5] ~= "native" then
-    io.print("expected --router or --worker --root <scenario-directory> --target native")
+    io.print("expected --router or --worker --root <scenario-directory> --target native [--exclude-child-root <dir>]...")
     return 2
+  end
+  local idx = 6
+  while idx <= #args do
+    if args[idx] ~= "--exclude-child-root" or idx + 1 > #args then
+      io.print("expected --router or --worker --root <scenario-directory> --target native [--exclude-child-root <dir>]...")
+      return 2
+    end
+    idx = idx + 2
   end
   return serve(args[3])
 end

@@ -207,9 +207,53 @@ local function build_watch_filter(snapshot: project_service.Snapshot):
     end
   end
 
+  local browser_target = snapshot.config.target == "browser"
+  local canonical_root = canonical_directory(snapshot.config.project_root)
+  local writable_sources: {string} = {}
+  local excluded_children: {string} = {}
+  local nested_configs: {string} = {}
+  local stem_dirs: {string} = {}
+  local tracked_outputs: {string: boolean} = {}
+  local domain? = snapshot.dts_domain
+  if domain ~= nil then
+    canonical_root = domain.canonical_project_root
+    for index = 1, #domain.writable_roots do
+      local sr = domain.writable_roots[index]
+      writable_sources[#writable_sources + 1] = sr.lexical
+      if sr.canonical ~= sr.lexical then
+        writable_sources[#writable_sources + 1] = sr.canonical
+      end
+    end
+    for index = 1, #domain.excluded_child_roots do
+      excluded_children[index] = domain.excluded_child_roots[index]
+    end
+    for index = 1, #domain.nested_config_boundaries do
+      nested_configs[index] = domain.nested_config_boundaries[index]
+    end
+    for index = 1, #domain.dts_stem_dirs do
+      stem_dirs[index] = domain.dts_stem_dirs[index]
+    end
+    for index = 1, #domain.dts_tracked_outputs do
+      tracked_outputs[domain.dts_tracked_outputs[index]] = true
+    end
+  elseif browser_target then
+    for index = 1, #snapshot.config.source_module_roots do
+      local sr = snapshot.config.source_module_roots[index]
+      local can = roots.canonical(sr)
+      if source_text.path_within(canonical_root, can) then
+        writable_sources[#writable_sources + 1] = sr
+        if can ~= sr then writable_sources[#writable_sources + 1] = can end
+      end
+    end
+  end
+
   local frozen_includes = include_roots as const {string}
   local frozen_sources = source_roots as const {string}
   local frozen_excluded = excluded_paths as const {string}
+  local frozen_writable = writable_sources as const {string}
+  local frozen_children = excluded_children as const {string}
+  local frozen_nested = nested_configs as const {string}
+  local frozen_stems = stem_dirs as const {string}
   return WatchFilter {
     include_roots = frozen_includes,
     source_roots = frozen_sources,
@@ -219,6 +263,13 @@ local function build_watch_filter(snapshot: project_service.Snapshot):
       canonical_includes),
     configuration_paths = configuration_paths,
     known_directories = known_directories,
+    browser_target = browser_target,
+    canonical_project_root = canonical_root,
+    writable_source_roots = frozen_writable,
+    excluded_child_roots = frozen_children,
+    nested_config_boundaries = frozen_nested,
+    dts_stem_dirs = frozen_stems,
+    dts_tracked_outputs = tracked_outputs,
   }
 end
 
@@ -227,7 +278,8 @@ end
 -- its conventional configuration path observable from before the first load;
 -- a later save can then repair the project without requiring an unrelated LSP
 -- request to retry indexing.
-local function provisional_watch_filter(project_root: string): WatchFilter
+local function provisional_watch_filter(
+    project_root: string, excluded_child_roots: {string}?): WatchFilter
   local expected_config = source_text.join_path(project_root, "titan-config.lua")
   local configuration_paths: {string: boolean} = {}
   configuration_paths[expected_config] = true
@@ -238,7 +290,17 @@ local function provisional_watch_filter(project_root: string): WatchFilter
   local known_directories: {string: boolean} = {}
   known_directories[project_root] = true
   known_directories[canonical_root] = true
+  local children: {string} = {}
+  if excluded_child_roots ~= nil then
+    for index = 1, #excluded_child_roots do
+      local raw = excluded_child_roots[index]
+      children[#children + 1] = raw
+      local can = roots.canonical(raw)
+      if can ~= raw then children[#children + 1] = can end
+    end
+  end
   local frozen_roots = include_roots as const {string}
+  local frozen_children = children as const {string}
   local root_includes: const {string} = {project_root}
   local root_canonical: const {string} = {canonical_root}
   return WatchFilter {
@@ -249,6 +311,13 @@ local function provisional_watch_filter(project_root: string): WatchFilter
       project_root, root_includes, root_canonical),
     configuration_paths = configuration_paths,
     known_directories = known_directories,
+    browser_target = bridge.analysis_target() == "browser",
+    canonical_project_root = canonical_root,
+    writable_source_roots = frozen_roots,
+    excluded_child_roots = frozen_children,
+    nested_config_boundaries = {},
+    dts_stem_dirs = {},
+    dts_tracked_outputs = {},
   }
 end
 
@@ -276,6 +345,33 @@ local function WatchFilter:disposition(
       return WatchDisposition.irrelevant()
     end
   end
+  if self.browser_target then
+    -- Tracked generated outputs (.browser.titan and .bindings.mjs) are always relevant
+    -- so deleting or modifying a tracked JS output triggers regeneration (VSC-D1).
+    if self.dts_tracked_outputs[path] then
+      return WatchDisposition.relevant()
+    end
+    local in_child_boundary = false
+    for index = 1, #self.excluded_child_roots do
+      if source_text.path_within(self.excluded_child_roots[index], path) then
+        in_child_boundary = true
+        break
+      end
+    end
+    if not in_child_boundary then
+      -- Watch nested titan-config.lua creation/deletion inside canonical_project_root (Layer 1).
+      if source_text.leaf_name(path) == "titan-config.lua" and
+         source_text.path_within(self.canonical_project_root, path) then
+        return WatchDisposition.relevant()
+      end
+      -- Watch active planned module-stem directories for collision creation/removal (VSC-D1).
+      for index = 1, #self.dts_stem_dirs do
+        if source_text.path_within(self.dts_stem_dirs[index], path) then
+          return WatchDisposition.relevant()
+        end
+      end
+    end
+  end
   for index = 1, #self.include_roots do
     local include_root = self.include_roots[index]
     if source_text.path_within(include_root, path) then
@@ -285,6 +381,36 @@ local function WatchFilter:disposition(
            include_root, source_text.parent_directory(path),
            self.source_roots) then
         return WatchDisposition.relevant()
+      end
+      if self.browser_target and
+         (source_text.dts_source_path(path) or
+          source_text.bindings_mjs_path_ci(path) or
+          source_text.titan_source_path_ci(path)) then
+        local blocked = false
+        for c_idx = 1, #self.excluded_child_roots do
+          if source_text.path_within(self.excluded_child_roots[c_idx], path) then
+            blocked = true
+            break
+          end
+        end
+        if not blocked then
+          for n_idx = 1, #self.nested_config_boundaries do
+            if source_text.path_within(self.nested_config_boundaries[n_idx], path) then
+              blocked = true
+              break
+            end
+          end
+        end
+        if not blocked and
+           (source_text.path_within(self.canonical_project_root, path) or
+            source_text.path_within(self.canonical_project_root, canonical_file_path(path))) and
+           mapped_source_path(path, self.writable_source_roots) and
+           included_directory_path(
+             include_root, source_text.parent_directory(path),
+             self.writable_source_roots) and
+           strings.find(path, "/node_modules/") == nil then
+          return WatchDisposition.relevant()
+        end
       end
       -- A configured source-root ancestor may itself end in .titan. Treat its
       -- creation as a possible directory, so an actual unmapped regular file
@@ -392,14 +518,40 @@ local function Application:watch_callback(
   local relevant = batch.watch_set_changed
   local possible_directories: {string} = {}
   local filter? = self.watch_filter
-  if not relevant and filter ~= nil then
+  local svc? = self.service
+  if batch.watch_set_changed and svc ~= nil then
+    svc:mark_dts_all_dirty()
+  end
+  if filter ~= nil then
     for index = 1, #batch.changes do
-      case filter:disposition(batch.changes[index])
+      local change = batch.changes[index]
+      case filter:disposition(change)
       when relevant() then
         relevant = true
-        break
+        if svc ~= nil and filter.browser_target then
+          local changed_path = project_watcher.change_path(change)
+          if source_text.dts_source_path(changed_path) or
+             source_text.browser_titan_path(changed_path) or
+             source_text.bindings_mjs_path(changed_path) or
+             filter.dts_tracked_outputs[changed_path] then
+            svc:mark_dts_path_dirty(changed_path)
+            local canonical_changed = canonical_file_path(changed_path)
+            if canonical_changed ~= changed_path then
+              svc:mark_dts_path_dirty(canonical_changed)
+            end
+          else
+            for stem_idx = 1, #filter.dts_stem_dirs do
+              if source_text.path_within(filter.dts_stem_dirs[stem_idx], changed_path) then
+                svc:mark_dts_all_dirty()
+                break
+              end
+            end
+          end
+        end
       when possible_directory(path) then
-        possible_directories[#possible_directories + 1] = path
+        if not relevant then
+          possible_directories[#possible_directories + 1] = path
+        end
       when irrelevant() then
       end
     end
@@ -408,6 +560,7 @@ local function Application:watch_callback(
     -- code changes that invariant, prefer a bounded extra refresh to losing a
     -- saved-file invalidation.
     relevant = true
+    if svc ~= nil then svc:mark_dts_all_dirty() end
   end
   local queued_directory_probes = 0
   if not relevant then
@@ -441,7 +594,7 @@ local function Application:ensure_provisional_watcher()
   if self.closed or self.watcher ~= nil then return end
   -- Publish the filter before starting the poll Task so even a callback on the
   -- first scheduler turn classifies project-root noise conservatively.
-  self.watch_filter = provisional_watch_filter(self.project_root)
+  self.watch_filter = provisional_watch_filter(self.project_root, self.excluded_child_roots)
   self.watcher = project_watcher.start(
     project_watcher.DirectoryScope({}, {self.project_root}),
     self:watch_callback)

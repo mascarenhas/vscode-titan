@@ -21,6 +21,7 @@ import {
   ServerConfigurationError,
   createInitializationOptions,
   createServerLaunchOptions,
+  descendantWorkspaceRoots,
   ensureServerExecutable,
   formatServerStartup,
   formatStartupError,
@@ -102,6 +103,40 @@ describe("server configuration", () => {
         }
       );
     }
+  });
+
+  test("forwards sorted deduplicated excludedChildRoots when non-empty", () => {
+    const descendants = descendantWorkspaceRoots(
+      "/work/parent",
+      ["/work/parent", "/work/parent/child-b", "/work/parent/child-a", "/work/parent/child-a/", "/work/sibling", "/work/parent-other"],
+      "linux"
+    );
+    assert.deepEqual(descendants, ["/work/parent/child-a", "/work/parent/child-b"]);
+    const options = createInitializationOptions(
+      { insertCallSnippets: true },
+      ["/work/parent"],
+      descendants
+    );
+    assert.deepEqual(options, {
+      insertCallSnippets: true,
+      pullDiagnostics: false,
+      trustedRoots: ["/work/parent"],
+      excludedChildRoots: ["/work/parent/child-a", "/work/parent/child-b"]
+    });
+    assert.throws(
+      () => createInitializationOptions({ insertCallSnippets: true }, ["/work/parent"], [""]),
+      (error: unknown) => error instanceof ServerConfigurationError &&
+        /excludedChildRoots must be an array of absolute directory paths/.test(error.message)
+    );
+  });
+
+  test("normalizes Windows drive paths when computing descendantWorkspaceRoots", () => {
+    const descendants = descendantWorkspaceRoots(
+      "C:\\Work\\Parent\\",
+      ["c:/work/parent", "C:\\Work\\Parent\\Child", "C:/Work/ParentSibling", "D:\\Work\\Parent\\Child"],
+      "win32"
+    );
+    assert.deepEqual(descendants, ["C:\\Work\\Parent\\Child"]);
   });
 
   test("normalizes a configured path and copies arguments", () => {

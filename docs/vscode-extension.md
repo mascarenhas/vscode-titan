@@ -49,9 +49,9 @@ a trusted local or remote workspace folder to activate language support.
 
 ### Saved-file intelligence and unsaved buffers
 
-Definition, references, rename, folding, and **Problems** diagnostics operate on
-saved files on disk. Save edits before expecting updated diagnostics or
-cross-file navigation.
+Definition, implementation, references, rename, folding, and **Problems**
+diagnostics operate on saved files on disk. Save edits before expecting updated
+diagnostics or cross-file navigation.
 
 - **Responsive indexing:** Read-only requests answer immediately while indexing
   runs. Before the first saved generation completes, they return ordinary empty
@@ -65,7 +65,9 @@ cross-file navigation.
   entries.
 - **Rename safety:** Rename joins or starts an explicit refresh and verifies
   saved files on disk after preflight, ensuring edits apply against the newest
-  stable generation.
+  stable generation. Renaming a symbol declared in a generated `.browser.titan`
+  module is refused; edit the source `.d.ts` declaration (or its `@titan-rename`
+  directive) instead.
 - **Out-of-scope navigation:** FFI definition navigation, external-source
   navigation, and watching external source trees are excluded from editor
   navigation.
@@ -89,6 +91,8 @@ functions, and supported foreign callables; function-valued variables display
 their bare function type. Record, union, and interface hovers summarize members
 visible at that occurrence. Module hovers summarize visible top-level members
 without expanding nominal types recursively.
+Declarations generated from `.d.ts` files display their source provenance and
+documentation in hover.
 
 LDoc-style comments (`--- ...`) attached to modules (marked with `@module`),
 top-level declarations, record fields, union variants, and interface methods
@@ -222,6 +226,37 @@ When a browser root also sets `compiler_root`, that SDK must supply its own
 matching `lib/titan-browser/0.6/{analysis-target,absent-modules,titan.a}`. An
 incomplete or mismatched SDK fails that root without borrowing the VSIX pack.
 
+When running against a Titan `0.6.4` or newer compiler, browser roots also
+automatically watch `.d.ts` files inside `source_module_roots` within the
+workspace root (skipping `node_modules`, excluded paths, and nested project
+directories) and synchronize generated `.browser.titan` and `.bindings.mjs`
+bindings before each analysis pass. On pre-`0.6.4` compilers, binding
+synchronization is skipped automatically without affecting ordinary browser
+editing.
+
+- **Incremental caching:** The server caches file metadata and content digests
+  so unchanged `.d.ts` files avoid unnecessary regeneration. On a fresh
+  workspace cache, it adopts existing up-to-date generated outputs when their
+  timestamps are at least as new as every `.d.ts` input.
+- **Definition vs. Implementation:** For symbols declared in generated bindings,
+  **Go to Definition** jumps to the source declaration span in the `.d.ts` file,
+  while **Go to Implementation** jumps to the generated `.browser.titan`
+  declaration. For non-generated symbols, **Go to Implementation** falls back to
+  the Titan declaration.
+- **Diagnostics and rename:** Binding planning, parsing, conflict, and emission
+  errors appear in **Problems** on the owning `.d.ts` file. Renaming a generated
+  declaration is refused so edits never drift from the `.d.ts` source.
+- **Safe orphan cleanup and isolation:** Deleting a `.d.ts` file removes its
+  tracked generated outputs only after confirming they still carry the
+  generated-file header, never overwriting or deleting user-authored files.
+  Separate nested workspace folders and subdirectories containing their own
+  `titan-config.lua` remain isolated so an enclosing browser root never writes
+  or deletes generated `.browser.titan` or `.bindings.mjs` files inside a child
+  project. See
+  [Chapter 4: `.d.ts` binding synchronization](sqlite-backend-storage.md#dts-binding-synchronization)
+  and [Chapter 5: Generated `.d.ts` navigation](semantic-features.md#generated-dts-navigation)
+  for implementation details.
+
 ### Per-root SDK overrides (`titan-config.local.lua`)
 
 To point a checkout at a machine-specific Titan SDK without modifying tracked
@@ -265,9 +300,12 @@ starts one server session per VS Code workspace folder.
 - **Multi-root and nested folders:** Each workspace folder owns its own server
   process, and in nested multi-root layouts VS Code's most specific workspace
   folder owns each document's requests (`createWorkspaceMiddleware` in
-  [`src/extension/workspaceUris.ts`](../src/extension/workspaceUris.ts)). Adding
-  or removing a nested folder restarts enclosing folder clients so open buffers
-  transfer cleanly.
+  [`src/extension/workspaceUris.ts`](../src/extension/workspaceUris.ts)). Enclosing
+  folder clients exclude nested workspace folders from browser binding
+  generation so a parent browser root never writes or deletes generated
+  `.browser.titan` or `.bindings.mjs` files inside a child folder. Adding or
+  removing a nested folder restarts enclosing folder clients so open buffers and
+  exclusion boundaries transfer cleanly.
 - **Symlinked workspace roots:** Opening a workspace folder through a directory
   symlink resolves its physical root once and maps returned protocol locations
   back to the lexical workspace URI (`createWorkspaceUriConverters` in

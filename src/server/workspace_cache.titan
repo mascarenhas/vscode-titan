@@ -12,11 +12,16 @@ local bridge = import "server.compiler_bridge"
 local logging = import "server.logging"
 local headers = import "server.header_store"
 
-local const SCHEMA_VERSION = 1
+local const SCHEMA_VERSION = 2
 
 local const SCHEMA_STATEMENTS: const {string} = {
   "CREATE TABLE IF NOT EXISTS main.project_snapshots(module BLOB PRIMARY KEY,payload BLOB NOT NULL,revision INTEGER NOT NULL) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS main.compiler_inputs(path BLOB PRIMARY KEY,observation BLOB NOT NULL,fingerprint BLOB NOT NULL) WITHOUT ROWID",
+  "CREATE TABLE IF NOT EXISTS main.dts_sync_state(singleton INTEGER PRIMARY KEY CHECK (singleton=1),compiler_identity BLOB NOT NULL,domain_digest BLOB NOT NULL,topology_digest BLOB NOT NULL,fast_topology_digest BLOB NOT NULL,had_errors INTEGER NOT NULL,has_operational_error INTEGER NOT NULL) WITHOUT ROWID",
+  "CREATE TABLE IF NOT EXISTS main.dts_inputs(physical_path BLOB PRIMARY KEY,logical_path BLOB NOT NULL,owner_root BLOB NOT NULL,modified_seconds INTEGER NOT NULL,modified_nanoseconds INTEGER NOT NULL,size INTEGER NOT NULL,physical_identity BLOB NOT NULL,sha256 BLOB NOT NULL,error_kind INTEGER NOT NULL,planned_module_slash BLOB NOT NULL,planned_titan_path BLOB NOT NULL,planned_js_path BLOB NOT NULL) WITHOUT ROWID",
+  "CREATE INDEX IF NOT EXISTS main.dts_inputs_logical ON dts_inputs(logical_path)",
+  "CREATE TABLE IF NOT EXISTS main.dts_outputs(output_path BLOB PRIMARY KEY,source_dts_path BLOB NOT NULL,logical_dts_path BLOB NOT NULL,owner_root BLOB NOT NULL,kind INTEGER NOT NULL,modified_seconds INTEGER NOT NULL,modified_nanoseconds INTEGER NOT NULL,size INTEGER NOT NULL,physical_identity BLOB NOT NULL) WITHOUT ROWID",
+  "CREATE TABLE IF NOT EXISTS main.dts_diagnostics(ordinal INTEGER PRIMARY KEY,path BLOB NOT NULL,line INTEGER NOT NULL,column_number INTEGER NOT NULL,message BLOB NOT NULL) WITHOUT ROWID",
 }
 
 type ProjectPayload = bridge.ProjectPayload
@@ -89,6 +94,7 @@ record Cache
   local inventory_reads: integer
   local inventory_hashes: integer
   local inventory_reused: integer
+  local freshly_created: boolean
 end
 
 local function metadata(connection: sqlite3.Connection, key: string): string?
@@ -107,7 +113,8 @@ end
 
 -- Nil means a disposable schema/root/compiler compatibility mismatch. The
 -- caller closes this attempt before replacing the workspace cache file.
-local function open_compatible(path: string, compatibility: string?): Cache?
+local function open_compatible(path: string, compatibility: string?,
+                               freshly_created: boolean): Cache?
   local store = sql.open(path)
   local accepted = false
   defer do if not accepted then store:close() end end
@@ -152,6 +159,7 @@ local function open_compatible(path: string, compatibility: string?): Cache?
     inventory_reads = 0,
     inventory_hashes = 0,
     inventory_reused = 0,
+    freshly_created = freshly_created,
   }
 end
 
@@ -176,10 +184,11 @@ local function disk_cache(root: string, compatibility: string?): Cache
   if existing_file ~= nil and existing_file.kind ~= "file" then
     raise "cache database is not a regular file"
   end
+  local is_fresh = existing_file == nil
   local cached?: Cache
   local rebuild = false
   do
-    cached = open_compatible(path, compatibility)
+    cached = open_compatible(path, compatibility, is_fresh)
     rebuild = cached == nil
   catch
     if error is async.CancellationReason then raise end
@@ -198,7 +207,7 @@ local function disk_cache(root: string, compatibility: string?): Cache
       if metadata.kind ~= "file" then raise "cache database is not a regular file" end
       fs.unlink(path)
     end
-    cached = open_compatible(path, compatibility)
+    cached = open_compatible(path, compatibility, false)
   end
   if cached == nil then raise "cannot initialize workspace cache schema" end
   return cached
@@ -219,7 +228,7 @@ catch
   logging.emit("info", "cache.memory_fallback", {
     ["root"] = root, ["message"] = "Workspace persistence is unavailable: " .. reason,
   })
-  return open_compatible(":memory:", compatibility)
+  return open_compatible(":memory:", compatibility, false)
 end
 
 --- Open or rebuild a persistent workspace cache using its compatibility identity.
@@ -235,7 +244,17 @@ function open_for_inventory(root: string): Cache
 end
 
 function memory(compatibility: string): Cache
-  return open_compatible(":memory:",compatibility)
+  return open_compatible(":memory:", compatibility, false)
+end
+
+--- Report whether this cache opened a genuinely fresh database on disk (never rebuilt or upgraded).
+function Cache:is_freshly_created_db(): boolean
+  return self.freshly_created
+end
+
+--- Mark that this workspace database is no longer eligible for fresh-DB cold adoption.
+function Cache:clear_freshly_created()
+  self.freshly_created = false
 end
 
 local function inventory_stat(metadata: fs.Stat?): (string,string)
@@ -432,10 +451,10 @@ function Cache:rebuild(replacement_compatibility: string?): Cache
   local replacement?: Cache
   do
     if self.path ~= ":memory:" then fs.unlink(self.path) end
-    replacement = open_compatible(self.path,compatibility)
+    replacement = open_compatible(self.path, compatibility, false)
   catch
     if error is async.CancellationReason then raise end
-    replacement = open_compatible(":memory:",compatibility)
+    replacement = open_compatible(":memory:", compatibility, false)
   end
   replacement.pending = self.pending
   replacement.inventory = self.inventory
@@ -534,9 +553,9 @@ function Cache:unpublished_projects(): {string}
   local complete = sql.scalar_integer(connection,
     "SELECT count(*) FROM main.sqlite_master WHERE type='table' AND name IN (" ..
     "'semantic_projects','semantic_files','semantic_summaries','semantic_occurrences'," ..
-    "'semantic_hovers','semantic_folds','completion_configuration','completion_roots'," ..
-    "'completion_descriptors','completion_source_files','completion_imports'," ..
-    "'completion_header_inputs','completion_members')") == 13
+    "'semantic_dts_origins','semantic_hovers','semantic_folds','completion_configuration'," ..
+    "'completion_roots','completion_descriptors','completion_source_files','completion_imports'," ..
+    "'completion_header_inputs','completion_members')") == 14
   local query = "SELECT g.name FROM main.graph_modules AS g " ..
     "WHERE g.provenance=0 AND g.state=2"
   if complete then
@@ -637,9 +656,10 @@ local function reusable_publication(connection: sqlite3.Connection,key: string):
     sql.scalar_integer(connection,
       "SELECT count(*) FROM main.sqlite_master WHERE type='table' AND name IN (" ..
       "'semantic_projects','semantic_files','semantic_summaries','semantic_occurrences'," ..
-      "'semantic_hovers','semantic_folds','semantic_diagnostic_publications','semantic_diagnostic_items'," ..
-      "'completion_configuration','completion_roots','completion_descriptors','completion_source_files'," ..
-      "'completion_imports','completion_header_inputs','completion_members')") == 15 and
+      "'semantic_dts_origins','semantic_hovers','semantic_folds','semantic_diagnostic_publications'," ..
+      "'semantic_diagnostic_items','completion_configuration','completion_roots'," ..
+      "'completion_descriptors','completion_source_files','completion_imports'," ..
+      "'completion_header_inputs','completion_members')") == 16 and
     sql.scalar_integer(connection,
       "SELECT count(*) FROM main.completion_configuration WHERE singleton=1") == 1 and
     sql.scalar_integer(connection,
