@@ -19,7 +19,7 @@ modules from an installed Titan SDK.
 
 Download the prebuilt platform VSIX (and `SHA256SUMS`) for your system from the
 [latest GitHub Release](https://github.com/mascarenhas/vscode-titan/releases/latest)
-(version `0.1.0` ships `titan-linux-x64.vsix`, `titan-linux-arm64.vsix`,
+(version `0.1.1` ships `titan-linux-x64.vsix`, `titan-linux-arm64.vsix`,
 `titan-darwin-arm64.vsix`, `titan-darwin-x64.vsix`, `titan-win32-x64.vsix`, and
 `SHA256SUMS`), verify its checksum, install it, and open any trusted workspace
 folder containing `.titan` files:
