@@ -238,6 +238,9 @@ describe("Titan language configuration", () => {
     ]) {
       assert.match(deferredBlock, increasesIndent);
     }
+    assert.match("  in scope do", increasesIndent);
+    assert.match("  defer in scope do", increasesIndent);
+    assert.match("  in control.active_token do -- adopt", increasesIndent);
     assert.doesNotMatch("defer cleanup()", increasesIndent);
     assert.doesNotMatch("function: integer = 1", increasesIndent);
     assert.doesNotMatch("record = 2", increasesIndent);
