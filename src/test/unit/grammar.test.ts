@@ -463,6 +463,86 @@ describe("Titan TextMate grammar", () => {
     }
   });
 
+  test("switches between C and Titan scopes across foreign in-do-catch-else blocks", () => {
+    const lines = tokenizeLines([
+      "local foreign function on_event(handle: *EventHandle): int",
+      "  local raw = handle.data as *Control",
+      "  in raw.active_token do",
+      "    local count: integer = 1",
+      "    local box = foreign Box { x = count, end = 2 }",
+      "    local fn = function(n: integer): integer",
+      "      if n > 0 then return n else return 0 end",
+      "    end",
+      "    case result",
+      "    when ok(v) then return v",
+      "    else return 0",
+      "    end",
+      "  catch",
+      "    local fallback: string = \"failed\"",
+      "    obj:else()",
+      "  else",
+      "    local dropped: int = 1",
+      "    if dropped > 0 then",
+      "      raw.aborts = raw.aborts + dropped",
+      "    else",
+      "      raw.aborts = raw.aborts + 1",
+      "    end",
+      "  end",
+      "  local rc: int = 0",
+      "  return rc",
+      "end",
+      "local foreign function adopt_without_else(tok: titan_scope_token): void",
+      "  in tok do",
+      "    local ok: boolean = true",
+      "  catch",
+      "    local err: string = \"err\"",
+      "  end",
+      "  local tail_c: int = 0",
+      "end",
+      "local foreign function in_as_name(cb: function(in): void, node: *KeywordNode): void",
+      "  local x = node.in",
+      "  ffi.visit { in = 1 }",
+      "  local y: int = 0",
+      "end",
+      "local after: integer = 3"
+    ]);
+
+    // Header expression is raw C, `do` and `catch` bodies are ordinary Titan.
+    assertScope(lines[1], "Control", "entity.name.type.titan");
+    assertScope(lines[2], "in", "keyword.control.titan");
+    assertScope(lines[2], "do", "keyword.control.titan");
+    assertScope(lines[3], "integer", "storage.type.primitive.titan");
+    assertNoScope(lines[3], "integer", "entity.name.type.titan");
+    assertScope(lines[4], "foreign", "storage.modifier.titan");
+    assertScope(lines[4], "Box", "entity.name.type.titan");
+    assertScope(lines[4], "x = count", "variable.other.member.titan");
+    assertScope(lines[4], "end = 2", "variable.other.member.titan");
+    assertScope(lines[5], "integer):", "storage.type.primitive.titan");
+    assertScope(lines[13], "string", "storage.type.primitive.titan");
+    assertNoScope(lines[13], "string", "entity.name.type.titan");
+    assertScope(lines[14], "else()", "variable.other.member.titan");
+    // Top-level `else` returns to raw C; trailing C body remains inside the foreign function.
+    assertScope(lines[15], "else", "keyword.control.titan");
+    assertScope(lines[16], "int", "entity.name.type.titan");
+    assertScope(lines[23], "int", "entity.name.type.titan");
+    assertScope(lines[23], "int", foreignFunctionScope);
+    assertScope(lines[25], "end", foreignFunctionScope);
+    // Adopting block without `else` closes cleanly and returns to raw C.
+    assertScope(lines[28], "boolean", "storage.type.primitive.titan");
+    assertScope(lines[30], "string", "storage.type.primitive.titan");
+    assertScope(lines[32], "int", "entity.name.type.titan");
+    assertScope(lines[32], "int", foreignFunctionScope);
+    // `in` written as a C typedef, member, or named argument does not open an adopt block.
+    assertScope(lines[34], "in)", "entity.name.type.titan");
+    assertScope(lines[35], "in", "variable.other.member.titan");
+    assertScope(lines[36], "in =", "variable.other.member.titan");
+    assertScope(lines[37], "int", "entity.name.type.titan");
+    assertScope(lines[37], "int", foreignFunctionScope);
+    // After the final foreign function, ordinary Titan scopes resume cleanly.
+    assertNoScope(lines[39], "after", foreignFunctionScope);
+    assertScope(lines[39], "integer", "storage.type.primitive.titan");
+  });
+
   test("keeps block words as names across comments, type prefixes and line breaks", () => {
     // Compiles after typedefs of `repeat` and `end` and a header declaring
     // `KeywordNode { int repeat; }` and `visit(int start, int end)`.

@@ -149,10 +149,12 @@ body (for example `local count: *int = context as *int`), while
 `foreign T.new()`, `foreign T.new_array(N)`, `foreign T.sizeof`, and
 `foreign T.alignof` keep their prefix. The TextMate grammar colors unprefixed C
 types after `:` and `as` (including multiword primitives such as
-`unsigned long`) using a single-line scanner that matches `if`, `do`, and
-`repeat` blocks to their closing `end` or `until` while ignoring keywords used
+`unsigned long`) using a single-line scanner that matches `if`, `do`, `in ... do`,
+and `repeat` blocks to their closing `end` or `until` while ignoring keywords used
 as member names, named-argument labels, or C typedef names (even across comments
-or line breaks). Three line-scanner limits apply:
+or line breaks). Inside a state-adopting `in <token> do ... catch ... [else ...] end`
+block, the `do` and `catch` bodies return to ordinary Titan highlighting and an
+optional `else` branch returns to unprefixed C types. Three line-scanner limits apply:
 
 1. The header must write `foreign function Name` on one line separated only by
    spaces, or no foreign-function region opens.

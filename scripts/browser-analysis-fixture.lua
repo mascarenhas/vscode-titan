@@ -8,7 +8,6 @@ package.path = share .. "?.lua;" .. share .. "?/init.lua"
 package.cpath = sdk .. "/lib/lua/5.5/?." .. native
 
 local compiler_io = require "titan-compiler.io"
-local incremental = require "titan-compiler.incremental"
 local driver = require "titan-compiler.driver"
 local path = require "titan-compiler.path"
 local profile = require "titan-compiler.browsertarget"
@@ -112,9 +111,8 @@ if mode == "encode" then
         assert((not rebuilt.metadata and not source.metadata) or
             (rebuilt.metadata and source.metadata and rebuilt.metadata.payload == source.metadata.payload),
             member.display_name .. ": public metadata disagrees with source archive")
-        assert(incremental.digest({}, "wasm", rebuilt.fingerprint) ==
-            incremental.digest({}, "wasm", source.fingerprint),
-            member.display_name .. ": Wasm fingerprint disagrees with source archive")
+        local ok, reason = metadata.fingerprint_matches(rebuilt.fingerprint, source.fingerprint)
+        assert(ok, member.display_name .. ": Wasm fingerprint disagrees with source archive (" .. tostring(reason) .. ")")
     end
     local rebuilt, published = linking_symbols(archive), linking_symbols(original)
     for _, category in ipairs({"defined", "imported"}) do
