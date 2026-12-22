@@ -14,20 +14,15 @@ contract. Use GitHub Project 2 as the live Kanban record.
 Read the sibling `../titan/.agents/skills/titan-programmer/SKILL.md` before any
 Titan source work. Add `titan-tester`, `titan-async`, `titan-ffi`, or
 `titan-pegs` when their boundaries apply. Use the installed SDK selected by
-`TITAN_PREFIX`, or by `titanc --print-root` on `PATH`, and its installed Lua
-paths. Prefix discovery is portable across Unix and Windows and uses the
-compiler's provider lookup through `package.cpath`. Consumer builds must not
-bootstrap Titan or require its checkout. Treat the SDK as immutable and keep
-compiler probes under `BUILD_ROOT/compiler-cache`. Packaging checks the required
-compiler/SDK inventory byte for byte, includes compiler dependencies installed
-with LuaRocks, and omits LuaRocks's own modules and unrelated packages. Keep
-upstream compiler test tools such as Busted and coverage modules in a separate
-test prefix; they are not part of the extension's compiler payload.
+`TITAN_PREFIX`, or by `titanc --print-root` on `PATH`. Consumer builds must not
+bootstrap Titan or require its checkout, and never modify the SDK. Building and
+C-header analysis also need LLVM/Clang 23. Keep test tools such as Busted out
+of an SDK that will be packaged.
 
 For packaging, provision the matching browser SDK (`luarocks install titan-browser`,
 or the offline companion archive) in the packaging SDK before running the
 consumer build. Follow
-[native-build.md](../../../docs/native-build.md#paired-browser-semantic-pack)
+[native-build.md](../../../docs/native-build.md#the-browser-target-pack)
 for exact verification, the scoped offline browser test and the pinned
 `wasi-sdk` 34 lane. Never package the small checked-in protocol fixture.
 
@@ -37,24 +32,27 @@ issues and record dependencies before implementation.
 
 ## Preserve the runtime boundary
 
-The deliverable is one native language-server executable over stdio. Select the
-static Titan standard-library provider so the server carries the Titan runtime,
-embedded Lua, and configured native dependencies.
+The deliverable is one native language-server executable over stdio. It links
+the SDK's `titan` and `titan-compiler` libraries dynamically and calls the
+compiler through typed imports, so there is no Lua boundary between them. Keep
+the boundary narrow all the same:
 
-The compiler is different: it remains external Lua source and must load normally
-from the embedded Lua state's `package.path` through `lua.require`.
-Export the embedded Lua C API from the executable so compiler dependencies on
-`package.cpath` bind to the same state; on ELF builds this requires the
-executable-export linker flag. Keep that dynamic boundary narrow:
+1. import `titan-compiler.*` only from `server.compiler_bridge` (tests may
+   import it to check the bridge against the compiler);
+2. convert compiler values to the bridge's own records before they leave it;
+3. never persist a compiler value;
+4. hold the `compiler_scheduler` permit while using the compiler.
 
-1. require the reviewed compiler module;
-2. cast the module or AST once to string/integer-keyed maps;
-3. validate required fields and tags;
-4. construct typed Titan records/unions;
-5. keep `value` out of the rest of the server.
+A library's public interface is what the SDK exports. When the server needs
+something the compiler does not export, ask for it in Titan instead of
+reaching into its Lua modules or reimplementing it; toolchain discovery in
+`loader.titan` is the one exception so far.
 
-Test missing, incompatible, and malformed compiler modules as startup/project
-errors. Do not solve discovery by embedding the compiler into the executable.
+The `.d.ts` bindings generator is still Lua (`dts.titan` calls it). It is the
+only code that needs `package.path`, `package.cpath` or `lua.require`.
+
+Test missing and incompatible SDKs as root failures: the message names the
+missing file and the other roots keep working.
 
 ## Keep the protocol reusable
 
@@ -76,52 +74,33 @@ errors. Do not solve discovery by embedding the compiler into the executable.
 
 ## Project and cache rules
 
-Match `titanc --tree` module discovery, including folder modules. Keep one
-shared graph with declared top-level member/type manifests and exact filesystem
-provenance. Project bodies exist only during fresh checking and semantic
-extraction; release them after accepted SQL publication and retain unchanged
-modules' SQL facts. External source and binary modules retain manifests and
-provenance only. Compiler-observed C-header dependency closures are metadata.
-Keep large compiler payloads out of foreign-key parent key indexes. Completion
-descriptors use a rowid table with a separate unique module key; update
-`SCHEMA_VERSION` (incompatible caches are discarded without migration) when
-changing that layout, and keep large interface BLOBs out of catalog eviction
-queries.
+Match `titanc --tree` module discovery, including folder modules. The compiler
+bridge keeps the modules a worker has checked and rechecks only what changed:
+an edit rechecks its own module, and its importers only if its public interface
+changed. SQLite keeps the facts of unchanged modules; an incompatible cache is
+discarded without migration, so raise `SCHEMA_VERSION` when a table changes.
+
+Declaration identities are names, never byte positions, because an importer's
+saved rows outlive edits to the file they refer to.
 
 Project watchers cover `.titan` creation, changes, and deletion. They never
 watch external trees. Revalidate an encountered external import from its exact
-source/provider provenance, including ordered C-header bytes and include-search
-candidates where applicable. Propagate invalidation through immediate importers
-only when a module's public manifest changed; stop when it did not.
+source/provider provenance, from where its name could now be found, and from
+its C-header bytes and include-search candidates. Propagate invalidation
+through immediate importers only when a module's public manifest changed.
 
 Definition navigation stays inside project source and excludes foreign
 declarations. Completion is a separate unsaved pipeline: preserve source-private
 visibility, actual receiver/ffi lookup and the distinct foreign type namespace.
 Read the sibling `titan-completion` skill when changing its compiler boundary.
-Capture committed completion descriptors with semantic publication; never use
-mutable graph work rows as a saved baseline. Selected static archives contribute
-complete sibling inventories; dynamic providers capture only exact observed
-members. Accumulate captures by physical provider across independent roots and
-fixed-point passes, replace recaptured ordinary groups completely, and release
-pending captures after publication or configuration changes. Validate pending
-provider identities from compiler observations; admit a fresh contextual-only
-DSO descriptor only when a clean compiled exposer and the worker's first
-possible mapping match the current scope-0 stamp, and retain an existing row
-across ordinary recaptures only when its stored `provider_witness` matches both
-the followed physical object and content digest—never from path match or
-ordinary selection alone, and never eclipsing a valid row with an ineligible
-recapture. Source overlap rejects the entire static provider. Retain embedded
-inventories during compatible warm startup. Test unrelated refresh, provider
-replacement/removal, timestamp-only touches, and warm restoration.
-Decode descriptors only during private preparation; selection reads indexed
-scalar facts under one connection
-lease. Add deterministic held/free compiler-permit tests and measure preparation
-separately from SQL selection. Include new compiler modules in staging and VSIX
-checks. Keep other navigation and diagnostics saved-file-only. Completion
+Capture the completion baseline with semantic publication; never use mutable
+graph work rows as a saved baseline. Selection reads indexed scalar facts under
+one connection lease. Add deterministic held/free compiler-permit tests and
+measure preparation separately from SQL selection. Keep other navigation and
+diagnostics saved-file-only. Completion
 callables retain declaration names and specialized types in scalar presentation;
 keep identifiers as labels/filter text and honor snippet/label-details capabilities
-and insertion preferences. Restore a private compiler fact observer before
-releasing its permit. Fresh hover publication requires exact session/version/contributor/generation
+and insertion preferences. Fresh hover publication requires exact session/version/contributor/generation
 identity. Retained hover keeps its original provenance and maps untouched spans
 conservatively through at most 64 edits per contributor, checking complete token
 bytes and boundaries. Superseded requests, edited tokens and reopened sessions
@@ -134,7 +113,7 @@ coordinates against differing dirty text.
 
 Keep tests beside the layer they prove:
 
-- Titan unit tests for JSON, framing, positions, typed AST conversion, graph
+- Titan unit tests for JSON, framing, positions, compiler conversion, graph
   behavior, and feature queries;
 - Titan transcript/integration tests for the compiled server;
 - JavaScript unit tests for client options, executable resolution, and manifest
@@ -143,7 +122,7 @@ Keep tests beside the layer they prove:
 
 Use focused gates during development and the Makefile's complete gate before
 delivery. For a direct focused `titanc` invocation, use `--tree src` with an
-owned `--output` directory; generated C/objects must not go beside authored
+owned `--output` directory; objects must not go beside authored
 Titan modules. Inspect the VSIX contents and
 the executable's native dependencies.
 Update Project status/priority/size with `gh`, then work in a focused branch,
@@ -162,8 +141,7 @@ it.
 ## Compiler syntax updates and architecture review
 
 Use the requested compiler release in CI; select a compatible installed
-SDK for local development. During prerelease development the compiler/server
-API stays at `1`; update both consumers and fixtures against the pinned metadata contract.
+SDK for local development.
 Treat source syntax, saved-source fixture strings, hover text, semantic spans,
 TextMate scopes and editor bracket/indent rules as separate migration surfaces.
 Assert scopes for each newly introduced identifier position, including contextual
@@ -173,19 +151,14 @@ Do not rewrite SQL, embedded Lua or other string payloads as Titan syntax.
 Compare production string payloads after automated migrations and validate the
 result with the compiler parser and semantic/protocol tests.
 
-Read the compiler's current AST/type definitions before adapting the typed
-bridge. Foreign type names live in a distinct C namespace and do not acquire
-ordinary Titan definition-navigation targets. Retain lexical traversal order
-and exclude compiler DAG backreferences when walking the saved AST.
-
-Use the driver's `analysis_only` resolver mode for source semantics. It returns
-checked source terms before runtime generic erasure, while preserving detached
-declared interfaces for manifests. Read specialized expression annotations for
-hover; do not replace them with generic declaration signatures or infer missing
-type arguments from source text. Native compilation still owns runtime lowering.
+Read the compiler's current `syntax`, `checker` and `types` modules before
+changing the bridge. Foreign type names live in a distinct C namespace and do
+not acquire ordinary Titan definition-navigation targets. Hover types come from
+the checked expression, including the type arguments it was applied to; do not
+infer missing ones from source text.
 
 For multi-part unions, follow [semantic-features.md](../../../docs/semantic-features.md).
-Traverse `parts`, case `bindings` and constructor `values`. Keep part identity
+Keep part identity
 qualified by its variant; a named-pattern alias is a separate local binding.
 A shorthand pattern selects a part and declares a local at the same span: rename
 must expand it to `alias = part` when either side changes. Preserve that dual
@@ -206,13 +179,12 @@ snapshot isolation. Prefer record-owned conversions over new forwarding layers.
 For performance changes, retain a fixed executable and isolated saved-source
 snapshots for both Titan and vscode-titan. Use the workspace-cache benchmark's
 `--startup-only` mode for cold and unchanged-process-restart comparisons. Record
-cache state, diagnostic success, warm work avoided, full background restoration,
-compiler/source revisions and host-load limits; an early READY notification is
-not full restoration. Keep failed runs as failed evidence.
+cache state, diagnostic success, warm work avoided, compiler/source revisions
+and host-load limits. Keep failed runs as failed evidence.
 
 GitHub-hosted CI runs one job each on Linux x64, macOS arm64, and Windows
 x64; see [the platform gates](../../../docs/native-build.md#continuous-integration).
-The jobs resolve the latest matching `0.6.x` `titan` and `titan-browser` rocks
+The jobs resolve the latest matching `0.7.x` `titan` and `titan-browser` rocks
 from LuaRocks `manifest-5.5`, provision pinned `wasi-sdk` 34.0, Binaryen 133,
 and Node 26 (`TITAN_NODE`), install a `validation` SDK, and verify both native
 and browser semantics on every run. Key the SDK cache on resolved LuaRocks
@@ -232,8 +204,8 @@ Use `make server-coverage`, or its `server-coverage-build` and
 `server-coverage-run` phases, with the exact pinned Titan compiler. Follow
 [coverage.md](../../../docs/coverage.md). `titanc --test --coverage` embeds its
 source inventory; ordinary aggregate execution resets counters and reports after
-successful tests and cleanup. Basic annotated reports need only matching GCC
-14+ and gcov. HTML, LCOV and Cobertura optionally use gcovr 8.4.
+successful tests and cleanup. The compiler writes the annotated, LCOV and
+Cobertura reports itself; no gcov or gcovr is involved.
 
 Discover project production roots from authored modules, including unused roots
 and folder contributors. Reserve `tests`, `test_*` and `*_test` basenames for
@@ -244,7 +216,7 @@ so a skipped production module cannot silently shrink the denominator. Do not
 maintain a hardcoded list of production module names.
 
 Compile in a separate source/build tree. Compiler-owned `.coverage` outputs are
-separate from ordinary C/objects, so release builds need no artifact swapping or
+separate from ordinary objects, so release builds need no artifact swapping or
 coverage cleanup. Repeated direct runs reset their own counters; independent
 concurrent sessions need separate trees. Preserve test exit status, run the
 native aggregate unfiltered, and join test-owned children before reporting.
@@ -261,17 +233,16 @@ percentage threshold.
 Read [native-build.md](../../../docs/native-build.md) before changing native
 build commands. One `titanc --tree src --output ... --source-first --incremental`
 invocation owns the requested module graph, object and link certification,
-folder membership and parallel scheduling. Make owns custom embedding
-generation, the pure-C process-fixture executable, test prerequisites, packaging
-and test execution, not module dependencies or SDK/header/configuration
+folder membership and parallel scheduling. Make owns test prerequisites,
+packaging and test execution, not module dependencies or SDK/header/configuration
 inventories. Native, protocol and coverage tests also require the framed Titan
 router-worker peer: Titan owns its graph in a separate output tree under
 `BUILD_ROOT`; its executable is never installed or packaged.
 
 Use `make -j2 server server-test-build`; `TITAN_JOBS` or `TITAN_FLAGS=--jobs=N`
 bounds the compiler, which joins supported parent Make jobservers.
-`server-objects` and `server-test-objects` stop before linking. Unix builds use
-`--static`; test builds add `--test --no-uv-bootstrap`. Use the ordinary
+`server-objects` and `server-test-objects` stop before linking. Test builds add
+`--test --no-uv-bootstrap`. Use the ordinary
 installed provider, including compiled `titan.test`, without installed test
 sources or a special support module. Pass native C helpers with `--c-source`
 and link-only policy through explicit compiler switches.
@@ -280,14 +251,7 @@ Keep server and test output trees separate, and keep test execution's two
 shards independent of compilation. The small incremental application smoke
 checks a no-op and leaf-body edit; exhaustive compiler certification contracts
 belong in Titan. Run the smoke and complete application gate before delivery.
-Ordinary server/package/installation builds default to production; test/verify
-goals select validation for the whole invocation. Ambient `TITAN_EXTRA_*` inputs
-remain supported. Independent Make processes need separate `BUILD_ROOT` values
-and server destinations because Make-owned generators/packaging are outside
+The selected SDK decides the build profile: use a validation SDK for tests and a
+production SDK for releases. Independent Make processes need separate
+`BUILD_ROOT` values and server destinations because packaging is outside
 compiler locks.
-
-The SQLite directory is also the native server's default C probe-cache prefix.
-Use the shared workspace-cache directory helper and set this default before
-compiler modules first load; preserve a nonempty inherited `TITAN_PREFIX`.
-The extension must not replace that policy with VS Code workspace storage.
-Probe-prefix selection must not change compiler Lua, provider or SDK discovery.

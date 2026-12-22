@@ -10,6 +10,9 @@ export const LANGUAGE_SERVER_LUA_PATH_ENVIRONMENT_VARIABLE =
 export const LANGUAGE_SERVER_LUA_CPATH_ENVIRONMENT_VARIABLE =
   "TITAN_LS_LUA_CPATH";
 export const LANGUAGE_SERVER_TITAN_ROOT_ENVIRONMENT_VARIABLE = "TITAN_ROOT";
+/** Titan 0.7's provider search path, checked before TITAN_PATH. */
+export const LANGUAGE_SERVER_PROVIDER_PATH_ENVIRONMENT_VARIABLE = "TITAN_PATH_0_7";
+export const TITAN_LIBRARY_SERIES = "0.7";
 export const SERVER_LOG_LEVEL_ENVIRONMENT_VARIABLE =
   "TITAN_LANGUAGE_SERVER_LOG_LEVEL";
 
@@ -34,7 +37,11 @@ export interface ServerConfiguration {
 export interface CompilerDiscoveryConfiguration {
   luaPath: string;
   luaCPath: string;
-  /** Installation root whose headers and Lua sources accompany the modules. */
+  /**
+   * Installation root holding the runtime and compiler providers, target
+   * packs, headers and C query worker the server loads; empty leaves the
+   * server's own SDK discovery in place.
+   */
   titanRoot: string;
 }
 
@@ -231,9 +238,9 @@ export function readCompilerDiscoveryConfiguration(
     luaCPath: configuredLuaCPath.length > 0
       ? configuredLuaCPath
       : path.join(nativeRoot, platform === "win32" ? "?.dll" : "?.so"),
-    // The packaged payload is a complete compiler installation root: it holds
-    // the SDK headers and Lua sources that C imports and live analysis read.
-    // The compiler derives nothing from a Lua search path, so name it here.
+    // The packaged payload is the server's installation root: titan and
+    // titan-compiler providers, target packs, headers and the C query worker.
+    // The Lua paths reach only the TypeScript bindings generator.
     titanRoot: prefix
   };
 }
@@ -323,11 +330,16 @@ export function createServerLaunchOptions(
     compilerDiscovery.luaPath;
   childEnvironment[LANGUAGE_SERVER_LUA_CPATH_ENVIRONMENT_VARIABLE] =
     compilerDiscovery.luaCPath;
+  // The server loads titan and titan-compiler providers from the selected
+  // root at run time; an ambient provider path must not shadow them.
   if (compilerDiscovery.titanRoot.length > 0) {
     childEnvironment[LANGUAGE_SERVER_TITAN_ROOT_ENVIRONMENT_VARIABLE] =
       compilerDiscovery.titanRoot;
+    childEnvironment[LANGUAGE_SERVER_PROVIDER_PATH_ENVIRONMENT_VARIABLE] =
+      path.join(compilerDiscovery.titanRoot, "lib", "titan", TITAN_LIBRARY_SERIES);
   } else {
     delete childEnvironment[LANGUAGE_SERVER_TITAN_ROOT_ENVIRONMENT_VARIABLE];
+    delete childEnvironment[LANGUAGE_SERVER_PROVIDER_PATH_ENVIRONMENT_VARIABLE];
   }
   return {
     command,

@@ -7,7 +7,6 @@ local os = import "os"
 local strings = import "string"
 local test = import "test"
 local bridge = import "server.compiler_bridge"
-local compiler_io = import "server.compiler_io"
 local content_identity = import "server.content_identity"
 local diagnostics = import "server.diagnostics"
 local dts_sync = import "server.dts_sync"
@@ -52,17 +51,20 @@ local function set_mtime(path: string, seconds: integer)
   test.assert(ffi.utime(path, times) == 0, "failed to set mtime on " .. path)
 end
 
+-- Run one host tool to completion on the test's own standard streams.
+local function command(program: string, arguments: {string}): boolean
+  const child = os.spawn(program, arguments, os.with_parent_stdin, os.with_parent_stdout,
+    os.with_parent_stderr)
+  return child:wait().code == 0
+end
+
+-- Windows creates a symbolic link only with Developer Mode or privilege; a
+-- false result skips the symlink cases.
 local function make_symlink(target: string, link: string): boolean
-  local strategy = compiler_io.create()
-  local res: {string: value}
   if ffi.VSCODE_TITAN_WINDOWS ~= 0 then
-    local fixture? = os.getenv("TITAN_COMPILER_IO_PROCESS_FIXTURE")
-    if fixture == nil or #fixture == 0 then return false end
-    res = strategy:run({[1] = fixture, [2] = "symbolic-link", [3] = target, [4] = link}, nil)
-  else
-    res = strategy:run({[1] = "ln", [2] = "-s", [3] = target, [4] = link}, nil)
+    return command("cmd", {"/c", "mklink", link, target})
   end
-  return res["ok"] == true
+  return command("ln", {"-s", target, link})
 end
 
 local function browser_config(
@@ -75,13 +77,13 @@ local function browser_config(
   local srcs = source_roots or {root}
   return project_config.ProjectConfig.new(
     root, root .. "/titan-config.lua", inc, exc, srcs,
-    test_paths.sdk_binary_root(), {}, nil, nil, nil, false, "browser")
+    test_paths.sdk_binary_root(), {}, nil, nil, nil, "browser")
 end
 
 local function native_config(root: string): project_config.ProjectConfig
   return project_config.ProjectConfig.new(
     root, root .. "/titan-config.lua", {root}, {}, {root},
-    test_paths.sdk_binary_root(), {}, nil, nil, nil, false, "native")
+    test_paths.sdk_binary_root(), {}, nil, nil, nil, "native")
 end
 
 local const SIMPLE_DTS = [[
@@ -132,7 +134,7 @@ function test_dts_sync_lifecycle_warm_witness_rehash_cold_adoption_and_errors(
     _context: test.Context)
   test_runtime.run(function ()
     local compiler = bridge.load()
-    test.assert(compiler:has_dts(), "Titan 0.6.4 SDK must expose titan-compiler.dts")
+    test.assert(compiler:has_dts(), "the SDK must have titan-compiler.dts")
     local titan_sentinel, js_sentinel = compiler:dts_sentinels()
 
     local root = make_temp_dir()
@@ -656,7 +658,6 @@ function test_dts_sync_checked_leaf_symlinks_and_post_hook_revalidation(
     -- 7. POSIX FIFO swap between lstat and open MUST NOT block (FS_O_NONBLOCK) in either
     -- read_checked_leaf or inspect_checked_leaf.
     if ffi.VSCODE_TITAN_WINDOWS == 0 then
-      local strategy = compiler_io.create()
       local fifo_dts = proj .. "/fifo_in.d.ts"
       fs.write_file(fifo_dts, SIMPLE_DTS)
       local swapped_in = false
@@ -665,8 +666,7 @@ function test_dts_sync_checked_leaf_symlinks_and_post_hook_revalidation(
           if not swapped_in and target == fifo_dts then
             swapped_in = true
             fs.unlink(fifo_dts)
-            local mk = strategy:run({[1] = "mkfifo", [2] = fifo_dts}, nil)
-            test.assert(mk["ok"] == true, "could not create input FIFO")
+            test.assert(command("mkfifo", {fifo_dts}), "could not create input FIFO")
           end
         end,
       })
@@ -690,8 +690,7 @@ function test_dts_sync_checked_leaf_symlinks_and_post_hook_revalidation(
           if not swapped_out and target == fifo_out_titan then
             swapped_out = true
             fs.unlink(fifo_out_titan)
-            local mk = strategy:run({[1] = "mkfifo", [2] = fifo_out_titan}, nil)
-            test.assert(mk["ok"] == true, "could not create output FIFO")
+            test.assert(command("mkfifo", {fifo_out_titan}), "could not create output FIFO")
           end
           return nil
         end,
@@ -753,7 +752,6 @@ function test_dts_navigation_definition_implementation_rename_and_containment(
         role = role,
         location = loc(f, l, c1),
         exact_span = span(f, l, c1, c2),
-        is_local = false,
         visibility = bridge.DeclarationVisibility.exported(),
         dts_origin = origin,
       }
@@ -879,11 +877,10 @@ function test_dts_diagnostics_publication_and_persistence(_context: test.Context
   end)
 end
 
-function test_dts_pre_064_compiler_fallback_and_broken_dts_error(_context: test.Context)
+function test_dts_absent_generator_is_no_error_and_broken_one_is(_context: test.Context)
   test_runtime.run(function ()
-    -- Ensure base compiler modules are loaded before temporarily hiding titan-compiler.dts.
-    local baseline = bridge.load()
-    test.assert(baseline:has_dts(), "baseline 0.6.4 SDK must expose titan-compiler.dts")
+    local compiler = bridge.load()
+    test.assert(compiler:has_dts(), "the SDK must have titan-compiler.dts")
     -- Run in isolated package.path/package.loaded state restored in defer.
     local save_restore = lua.load([[
       local mode = ...
@@ -893,7 +890,7 @@ function test_dts_pre_064_compiler_fallback_and_broken_dts_error(_context: test.
         _G.__dts_test_saved_path = package.path
         package.loaded["titan-compiler.dts"] = nil
         package.preload["titan-compiler.dts"] = nil
-        package.path = "/nonexistent-pre064/?.lua"
+        package.path = "/nonexistent/?.lua"
       elseif mode == "broken" then
         package.loaded["titan-compiler.dts"] = nil
         package.preload["titan-compiler.dts"] = function()
@@ -911,21 +908,17 @@ function test_dts_pre_064_compiler_fallback_and_broken_dts_error(_context: test.
 
     defer save_restore("restore")
 
-    -- 1. Absent titan-compiler.dts (pre-0.6.4): loads cleanly with has_dts() == false.
     save_restore("hide")
-    local pre064 = bridge.load()
-    test.assert(not pre064:has_dts(),
-                "absent titan-compiler.dts did not fall back to has_dts() == false")
+    test.assert(not compiler:has_dts(), "an absent generator was reported as present")
 
-    -- 2. Present but broken titan-compiler.dts: raises BridgeError (does NOT silently disable!).
     save_restore("broken")
     local raised = false
     do
-      bridge.load()
+      compiler:has_dts()
     catch
       raised = error is bridge.BridgeError
     end
-    test.assert(raised, "broken titan-compiler.dts was silently ignored instead of raising BridgeError")
+    test.assert(raised, "a broken generator was ignored")
   end)
 end
 
@@ -1118,15 +1111,14 @@ function test_dts_sync_operational_error_retries_after_permission_restore(_conte
       local js2 = locked .. "/perm.bindings.mjs"
       fs.write_file(dts2, SIMPLE_DTS)
       set_mtime(dts2, 1700003100)
-      local io_runner = compiler_io.create()
-      local ch1 = io_runner:run({[1] = "chmod", [2] = "0555", [3] = locked}, nil)
-      defer io_runner:run({[1] = "chmod", [2] = "0755", [3] = locked}, nil)
-      if ch1["ok"] == true then
+      local locked_ok = command("chmod", {"0555", locked})
+      defer command("chmod", {"0755", locked})
+      if locked_ok then
         local plain_runner = dts_sync.create(nil, nil)
         local p1 = plain_runner:sync(compiler, cache, cfg, "comp-v1")
         -- Skip assertion only if running as root (where 0555 is still writable).
         if #p1.diagnostics > 0 and fs.lstat(titan2) == nil then
-          io_runner:run({[1] = "chmod", [2] = "0755", [3] = locked}, nil)
+          command("chmod", {"0755", locked})
           -- Unchanged dts2 bytes + mtime -> MUST retry and write both outputs!
           local p2 = plain_runner:sync(compiler, cache, cfg, "comp-v1")
           test.assert(#p2.diagnostics == 0 and not p2.stats.warm_witness_hit and
@@ -1155,7 +1147,7 @@ function test_dts_sync_two_writable_roots_cross_import_navigation_and_independen
   test_runtime.run(function ()
     local has_browser_sdk = false
     do
-      has_browser_sdk = fs.lstat(sdk .. "/lib/titan-browser/0.6/titan.a") ~= nil
+      has_browser_sdk = fs.lstat(sdk .. "/lib/titan-browser/0.7/titan.a") ~= nil
     catch
       if error is async.CancellationReason then raise end
       has_browser_sdk = false
@@ -1202,10 +1194,9 @@ function test_dts_sync_two_writable_roots_cross_import_navigation_and_independen
       '  return child.child_obj():ping() + child.child_obj():pong()\n' ..
       'end\n')
 
-    local svc?, err?, rest? = project_loader.load(proj)
+    local svc?, err? = project_loader.load(proj)
     test.assert(svc ~= nil and err == nil, "2-root browser project_loader.load failed")
     defer svc:close()
-    if rest ~= nil then rest:finish(svc) end
     svc:refresh()
     local snap = svc:latest()
     test.assert(#snap.dts_diagnostics == 0,

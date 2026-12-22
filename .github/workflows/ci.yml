@@ -23,10 +23,8 @@ jobs:
     env:
       CCACHE_DISABLE: "1"
       CI: "true"
-      OPENSSL_MODE: system
       TITAN_MAX_GLIBC_VERSION: "2.39"
       TITAN_JOBS: "2"
-      BUILD_PROFILE: validation
       TITAN_BUILD_PROFILE: validation
       LUA_RELEASE: v5.5.1-1
       LUAROCKS_VERSION: "3.13.0"
@@ -62,7 +60,6 @@ jobs:
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
             binutils \
             build-essential \
-            gcc-14 \
             ca-certificates \
             cmake \
             curl \
@@ -90,10 +87,28 @@ jobs:
             libxrandr2 \
             perl \
             pkg-config \
-            python3-venv \
             unzip \
             xauth \
             xvfb
+
+      # The Titan source rock builds its LLVM and Clang query workers against
+      # LLVM 23; the language server analyzes C headers with the same Clang.
+      - name: Install LLVM/Clang 23 and LLD
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends gnupg lsb-release ninja-build zlib1g-dev
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-23 lld-23 llvm-23 llvm-23-dev libclang-23-dev libclang-cpp23-dev libclang-rt-23-dev
+          for tool in clang clang++ ld.lld llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-dwarfdump llvm-config; do
+            sudo ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"
+          done
+          clang --version
+          llvm-config --version
 
       - name: Identify the LuaRocks Titan SDK cache
         id: compiler-identity
@@ -118,7 +133,7 @@ jobs:
         with:
           path: vscode-titan/.titan-validation
           # Exact only: resolved LuaRocks versions, profile, toolchain, and layout must match.
-          key: titan-sdk-v13-ubuntu-24.04-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-${{ env.OPENSSL_MODE }}-${{ env.LUA_RELEASE }}-${{ env.LUAROCKS_VERSION }}-${{ steps.compiler-identity.outputs.titan_rock_version }}-${{ steps.compiler-identity.outputs.titan_browser_rock_version }}-${{ steps.compiler-identity.outputs.toolchain }}-${{ hashFiles('vscode-titan/scripts/ci-titan-sdk.sh', 'vscode-titan/scripts/compiler-rocks.mjs') }}
+          key: titan-sdk-v14-ubuntu-24.04-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-${{ env.LUA_RELEASE }}-${{ env.LUAROCKS_VERSION }}-${{ steps.compiler-identity.outputs.titan_rock_version }}-${{ steps.compiler-identity.outputs.titan_browser_rock_version }}-${{ steps.compiler-identity.outputs.toolchain }}-${{ hashFiles('vscode-titan/scripts/ci-titan-sdk.sh', 'vscode-titan/scripts/bundled-rocks.mjs') }}
 
       - name: Install the validation Titan and titan-browser SDK from LuaRocks
         if: steps.compiler-cache.outputs.cache-hit != 'true'
@@ -166,23 +181,13 @@ jobs:
 
       - name: Inspect packaged and standalone artifacts
         working-directory: vscode-titan
-        env:
-          TITAN_LS_TEST_BROWSER_LIVE: "1"
         run: make -j1 inspect-vsix inspect-server plugin-validate install-server-test
-
-      - name: Prepare optional rich coverage formats
-        working-directory: vscode-titan
-        run: |
-          python3 -m venv "$RUNNER_TEMP/titan-coverage-tools"
-          "$RUNNER_TEMP/titan-coverage-tools/bin/pip" install gcovr==8.4
 
       - name: Build the isolated covered native test aggregate
         working-directory: vscode-titan
         run: |
           make -j2 server-coverage-build BUILD_ROOT=.build/coverage-native \
-            CC=gcc-14 SERVER_COVERAGE_GCOV=gcov-14 \
-            SERVER_COVERAGE_FORMATS='html lcov cobertura' \
-            SERVER_COVERAGE_GCOVR="$RUNNER_TEMP/titan-coverage-tools/bin/gcovr"
+            SERVER_COVERAGE_FORMATS='html lcov cobertura'
 
       - name: Run covered native tests and generate reports
         working-directory: vscode-titan

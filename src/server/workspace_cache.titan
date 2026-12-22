@@ -1,4 +1,4 @@
---- Validate and stage persistent compiler payloads and saved publication inventories.
+--- Open the workspace database and fence published facts by compatibility.
 -- @module server.workspace_cache
 
 local async = import "async"
@@ -8,15 +8,12 @@ local strings = import "string"
 local paths = import "path"
 local sql = import "server.workspace_store"
 local identity = import "server.content_identity"
-local bridge = import "server.compiler_bridge"
 local logging = import "server.logging"
 local headers = import "server.header_store"
 
-local const SCHEMA_VERSION = 2
+local const SCHEMA_VERSION = 3
 
 local const SCHEMA_STATEMENTS: const {string} = {
-  "CREATE TABLE IF NOT EXISTS main.project_snapshots(module BLOB PRIMARY KEY,payload BLOB NOT NULL,revision INTEGER NOT NULL) WITHOUT ROWID",
-  "CREATE TABLE IF NOT EXISTS main.compiler_inputs(path BLOB PRIMARY KEY,observation BLOB NOT NULL,fingerprint BLOB NOT NULL) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS main.dts_sync_state(singleton INTEGER PRIMARY KEY CHECK (singleton=1),compiler_identity BLOB NOT NULL,domain_digest BLOB NOT NULL,topology_digest BLOB NOT NULL,fast_topology_digest BLOB NOT NULL,had_errors INTEGER NOT NULL,has_operational_error INTEGER NOT NULL) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS main.dts_inputs(physical_path BLOB PRIMARY KEY,logical_path BLOB NOT NULL,owner_root BLOB NOT NULL,modified_seconds INTEGER NOT NULL,modified_nanoseconds INTEGER NOT NULL,size INTEGER NOT NULL,physical_identity BLOB NOT NULL,sha256 BLOB NOT NULL,error_kind INTEGER NOT NULL,planned_module_slash BLOB NOT NULL,planned_titan_path BLOB NOT NULL,planned_js_path BLOB NOT NULL) WITHOUT ROWID",
   "CREATE INDEX IF NOT EXISTS main.dts_inputs_logical ON dts_inputs(logical_path)",
@@ -24,88 +21,23 @@ local const SCHEMA_STATEMENTS: const {string} = {
   "CREATE TABLE IF NOT EXISTS main.dts_diagnostics(ordinal INTEGER PRIMARY KEY,path BLOB NOT NULL,line INTEGER NOT NULL,column_number INTEGER NOT NULL,message BLOB NOT NULL) WITHOUT ROWID",
 }
 
-type ProjectPayload = bridge.ProjectPayload
-
---- Persistent project payload candidate with accepted source identity.
-record ProjectCandidate
-  const module_name: string
-  const revision: integer
-end
-
-local record InventoryInput
-  const path: string
-  const observation: string
-  const fingerprint: string
-end
-
-record InventoryMetrics
-  const reads: integer
-  const hashes: integer
-  const reused: integer
-end
-
-local record Artifact
-  const kind: string
-  const key: string
-  const payload: string?
-  const inputs: {bridge.CHeaderDependency}
-end
-
---- Persisted compiler artifact namespace and its header provenance scope.
--- `table` holds its opaque payloads by key; `scope` is the `header_store`
--- provenance scope for its ordered inputs.
-record ArtifactNamespace
-  const kind: string
-  const table: string
-  const scope: integer
-end
-
--- The one owner of the compiler's artifact namespaces. Schema creation,
--- staging, publication, `Cache:lookup` and the completion store's private
--- saved reads all resolve through this map, so a compiler pin that renames a
--- namespace is one edit here, and the installed-kind regression covers both
--- read paths.
-local const artifact_namespaces: const {ArtifactNamespace} = {
-  ArtifactNamespace("c-header-v9","main.header_graphs",2),
-  ArtifactNamespace("ffi-conversion-v9","main.ffi_conversion_snapshots",3),
-}
-
---- Resolve a compiler artifact namespace to its table and header scope.
---- Unknown namespaces are cache misses, never aliases of a known one.
-function artifact_namespace(kind: string): ArtifactNamespace?
-  for index = 1, #artifact_namespaces do
-    local namespace = artifact_namespaces[index]
-    if namespace.kind == kind then return namespace end
-  end
-  return nil
-end
-
---- Stage compiler payloads and inventories for atomic saved publication.
+--- The workspace database and the publication it is staging.
 record Cache
   const store: sql.Store
   const path: string
-  local pending: {Artifact}
-  local projects: {ProjectPayload}?
   local publication_key: string?
   local publication_compatibility: string?
-  local publication_native_context: string?
-  local publication_browser_foreign: string?
-  local inventory: {InventoryInput}
-  local inventory_reads: integer
-  local inventory_hashes: integer
-  local inventory_reused: integer
   local freshly_created: boolean
 end
 
 local function metadata(connection: sqlite3.Connection, key: string): string?
-  local rows = sql.rows(connection,
+  const rows = sql.rows(connection,
     "SELECT value FROM main.cache_meta WHERE key=?", sqlite3.Blob(key))
   if #rows == 0 then return nil end
   return sql.bytes(rows[1], 1)
 end
 
-local function write_metadata(connection: sqlite3.Connection,
-                              key: string, payload: string)
+local function write_metadata(connection: sqlite3.Connection, key: string, payload: string)
   sql.execute(connection,
     "INSERT INTO main.cache_meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
     sqlite3.Blob(key), sqlite3.Blob(payload))
@@ -113,52 +45,39 @@ end
 
 -- Nil means a disposable schema/root/compiler compatibility mismatch. The
 -- caller closes this attempt before replacing the workspace cache file.
-local function open_compatible(path: string, compatibility: string?,
-                               freshly_created: boolean): Cache?
-  local store = sql.open(path)
+local function open_compatible(path: string, compatibility: string, freshly_created: boolean): Cache?
+  const store = sql.open(path)
   local accepted = false
   defer do if not accepted then store:close() end end
-  local access = store:acquire()
+  const access = store:acquire()
   defer access:release()
-  local connection = access.connection
-  local version = sql.scalar_integer(connection, "PRAGMA main.user_version")
+  const connection = access.connection
+  const version = sql.scalar_integer(connection, "PRAGMA main.user_version")
   if version ~= 0 and version ~= SCHEMA_VERSION then return nil end
   if sql.scalar_integer(connection,
       "SELECT count(*) FROM main.cache_meta WHERE typeof(key)<>'blob' OR typeof(value)<>'blob'") > 0 then
     return nil
   end
-  local previous? = metadata(connection, "compatibility")
+  const previous? = metadata(connection, "compatibility")
   if version ~= 0 and previous == nil then return nil end
-  if compatibility ~= nil and previous ~= nil and previous ~= compatibility then return nil end
+  if previous ~= nil and previous ~= compatibility then return nil end
   if previous ~= nil then
-    local checked = sql.rows(connection,"PRAGMA main.quick_check")
+    const checked = sql.rows(connection, "PRAGMA main.quick_check")
     if #checked ~= 1 or checked[1]:get(1) ~= "ok" then return nil end
   end
   headers.create(connection)
   for index = 1, #SCHEMA_STATEMENTS do
     sql.execute(connection, SCHEMA_STATEMENTS[index])
   end
-  -- Artifact tables come from the namespace map so a new namespace cannot
-  -- stage payloads into a table this schema never created.
-  for index = 1, #artifact_namespaces do
-    sql.execute(connection,"CREATE TABLE IF NOT EXISTS " ..
-      artifact_namespaces[index].table ..
-      "(key BLOB PRIMARY KEY,payload BLOB NOT NULL) WITHOUT ROWID")
-  end
   sql.execute(connection, "PRAGMA main.user_version=" .. SCHEMA_VERSION)
   if sql.scalar_integer(connection, "PRAGMA main.user_version") ~= SCHEMA_VERSION then
     raise "workspace cache schema version was not installed"
   end
-  if compatibility ~= nil then write_metadata(connection,"compatibility",compatibility) end
+  write_metadata(connection, "compatibility", compatibility)
   accepted = true
   return Cache {
     store = store,
     path = path,
-    pending = {},
-    inventory = {},
-    inventory_reads = 0,
-    inventory_hashes = 0,
-    inventory_reused = 0,
     freshly_created = freshly_created,
   }
 end
@@ -169,31 +88,30 @@ function directory(root: string): string
   return paths.to_slash(paths.join(root, ".titan-ls"))
 end
 
-local function disk_cache(root: string, compatibility: string?): Cache
-  local cache_dir = directory(root)
-  local existing? = fs.lstat(cache_dir)
+local function disk_cache(root: string, compatibility: string): Cache
+  const cache_dir = directory(root)
+  const existing? = fs.lstat(cache_dir)
   if existing == nil then
     fs.mkdir(cache_dir)
   elseif existing.kind ~= "directory" then
     raise "workspace cache path is not a directory"
   end
-  local ignore = paths.to_slash(paths.join(cache_dir, ".gitignore"))
+  const ignore = paths.to_slash(paths.join(cache_dir, ".gitignore"))
   if fs.lstat(ignore) == nil then fs.write_file(ignore, "*\n") end
-  local path = paths.to_slash(paths.join(cache_dir, "index.sqlite3"))
-  local existing_file? = fs.lstat(path)
+  const path = paths.to_slash(paths.join(cache_dir, "index.sqlite3"))
+  const existing_file? = fs.lstat(path)
   if existing_file ~= nil and existing_file.kind ~= "file" then
     raise "cache database is not a regular file"
   end
-  local is_fresh = existing_file == nil
   local cached?: Cache
   local rebuild = false
   do
-    cached = open_compatible(path, compatibility, is_fresh)
+    cached = open_compatible(path, compatibility, existing_file == nil)
     rebuild = cached == nil
   catch
     if error is async.CancellationReason then raise end
     if error is sqlite3.Error then
-      local failure = error as sqlite3.Error
+      const failure = error as sqlite3.Error
       -- SQLITE_CORRUPT / SQLITE_NOTADB. Access and filesystem failures use
       -- memory; only a known damaged disposable database is replaced.
       rebuild = failure.code == 11 or failure.code == 26
@@ -201,24 +119,22 @@ local function disk_cache(root: string, compatibility: string?): Cache
     if not rebuild then raise end
   end
   if cached ~= nil then return cached end
-  if rebuild then
-    local metadata? = fs.lstat(path)
-    if metadata ~= nil then
-      if metadata.kind ~= "file" then raise "cache database is not a regular file" end
-      fs.unlink(path)
-    end
-    cached = open_compatible(path, compatibility, false)
+  const metadata_now? = fs.lstat(path)
+  if metadata_now ~= nil then
+    if metadata_now.kind ~= "file" then raise "cache database is not a regular file" end
+    fs.unlink(path)
   end
+  cached = open_compatible(path, compatibility, false)
   if cached == nil then raise "cannot initialize workspace cache schema" end
   return cached
 end
 
-local function open_cache(root: string, compatibility: string?): Cache
-  local physical_root = fs.realpath(root)
-  local key?: string
-  if compatibility ~= nil then key = identity.digest(physical_root .. "\0" .. compatibility) end
-  local cache = disk_cache(physical_root, key)
-  logging.emit("debug", "cache.open", {["path"] = cache.path,["mode"] = "file"})
+--- Open or rebuild a persistent workspace cache using its compatibility identity.
+-- The identity names the physical root, the SDK and the semantic configuration.
+function open(root: string, compatibility: string): Cache
+  const physical_root = fs.realpath(root)
+  const cache = disk_cache(physical_root, identity.digest(physical_root .. "\0" .. compatibility))
+  logging.emit("debug", "cache.open", {["path"] = cache.path, ["mode"] = "file"})
   return cache
 catch
   if error is async.CancellationReason then raise end
@@ -228,23 +144,13 @@ catch
   logging.emit("info", "cache.memory_fallback", {
     ["root"] = root, ["message"] = "Workspace persistence is unavailable: " .. reason,
   })
-  return open_compatible(":memory:", compatibility, false)
-end
-
---- Open or rebuild a persistent workspace cache using its compatibility identity.
-function open(root: string, compatibility: string): Cache
-  return open_cache(root,compatibility)
-end
-
--- Only the tiny compiler observation table may be consulted before the actual
--- selected compiler/configuration inventory is accepted. Loader owns this
--- provisional store immediately and does not expose it as a semantic view.
-function open_for_inventory(root: string): Cache
-  return open_cache(root,nil)
+  return memory(compatibility)
 end
 
 function memory(compatibility: string): Cache
-  return open_compatible(":memory:", compatibility, false)
+  const cache? = open_compatible(":memory:", compatibility, false)
+  if cache == nil then raise "cannot initialize workspace cache schema" end
+  return cache
 end
 
 --- Report whether this cache opened a genuinely fresh database on disk (never rebuilt or upgraded).
@@ -257,513 +163,90 @@ function Cache:clear_freshly_created()
   self.freshly_created = false
 end
 
-local function inventory_stat(metadata: fs.Stat?): (string,string)
-  if metadata == nil then return "missing","missing" end
-  local physical = metadata.kind .. ":" .. metadata.device .. ":" ..
-    metadata.inode .. ":" .. metadata.size .. ":" .. metadata.mode
-  return physical .. ":" .. metadata.modified_seconds .. ":" ..
-    metadata.modified_nanoseconds,physical
-end
-
-local function inventory_observation(path: string): (string,string)
-  local link,link_physical = inventory_stat(fs.lstat(path))
-  local target,target_physical = inventory_stat(fs.stat(path))
-  return link .. "\0" .. target,link_physical .. "\0" .. target_physical
-end
-
-local function Cache:record_inventory(input: InventoryInput)
-  for index = 1, #self.inventory do
-    if self.inventory[index].path == input.path then
-      self.inventory[index] = input
-      return
-    end
-  end
-  self.inventory[#self.inventory + 1] = input
-end
-
-function Cache:inventory_identity(path: string): string
-  local previous?: InventoryInput
-  do
-    local access = self.store:acquire()
-    defer access:release()
-    local rows = sql.rows(access.connection,
-      "SELECT observation,fingerprint FROM main.compiler_inputs WHERE path=?",
-      sqlite3.Blob(path))
-    if #rows == 1 then
-      local observation: value = rows[1]:get(1)
-      local fingerprint: value = rows[1]:get(2)
-      if observation is sqlite3.Blob and fingerprint is sqlite3.Blob then
-        local saved: sqlite3.Blob = fingerprint
-        if #saved.bytes == 32 then
-          previous = InventoryInput(path, (observation as sqlite3.Blob).bytes, saved.bytes)
-        end
-      end
-    end
-  end
-  for attempt = 1, 3 do
-    local before, physical = inventory_observation(path)
-    if previous ~= nil and previous.observation == before then
-      self.inventory_reused = self.inventory_reused + 1
-      self:record_inventory(previous)
-      return previous.fingerprint
-    end
-    self.inventory_reads = self.inventory_reads + 1
-    local contents = fs.read_file(path)
-    local after, _ = inventory_observation(path)
-    if before == after then
-      self.inventory_hashes = self.inventory_hashes + 1
-      local fingerprint = identity.digest(identity.digest(contents) .. physical)
-      self:record_inventory(InventoryInput(path, after, fingerprint))
-      return fingerprint
-    end
-  end
-  raise "compiler input changed repeatedly while validating: " .. path
-end
-
-function Cache:inventory_metrics(): InventoryMetrics
-  return InventoryMetrics(self.inventory_reads, self.inventory_hashes, self.inventory_reused)
-end
-
-local function Cache:publish_inventory()
-  local access = self.store:acquire()
-  defer access:release()
-  -- This small observation list is temporary startup work. Its replacement is
-  -- independent of semantic publication and cannot expose an unvalidated view.
-  access.connection:set_autocommit(false)
-  local committed = false
-  defer do if not committed then access.connection:rollback() end end
-  sql.execute(access.connection,"DELETE FROM main.compiler_inputs")
-  local insert = access.connection:prepare("INSERT INTO main.compiler_inputs VALUES(?,?,?)")
-  defer insert:close()
-  for index = 1, #self.inventory do
-    local input = self.inventory[index]
-    insert:execute(sqlite3.Blob(input.path), sqlite3.Blob(input.observation),
-      sqlite3.Blob(input.fingerprint))
-  end
-  access.connection:commit()
-  committed = true
-end
-
-function Cache:validate_inventory(root: string,compatibility: string): Cache
-  local key = identity.digest(fs.realpath(root) .. "\0" .. compatibility)
-  local previous?: string
-  do
-    local access = self.store:acquire()
-    defer access:release()
-    previous = metadata(access.connection,"compatibility")
-    if previous == nil then write_metadata(access.connection,"compatibility",key) end
-  end
-  local accepted = self
-  if previous ~= nil and previous ~= key then accepted = self:rebuild(key) end
-  accepted:publish_inventory()
-  logging.emit("debug","cache.inventory.validation",{
-    ["reads"] = accepted.inventory_reads,["hashes"] = accepted.inventory_hashes,
-    ["reused"] = accepted.inventory_reused,
-  })
-  return accepted
-end
-
-function Cache:accept_native_context(context: string): boolean
-  local access = self.store:acquire()
-  defer access:release()
-  local previous? = metadata(access.connection,"native_context")
-  if previous ~= nil then return previous == context end
-  write_metadata(access.connection,"native_context",context)
-  return true
-end
-
--- Revision-qualified ownership lives beside the graph, including failed
--- project revisions without payloads or header rows. The unqualified
--- browser_foreign key is only the completed feature publication's summary.
-local const foreign_owner_prefix = "browser_foreign_owner:"
-local const foreign_graph_match =
-  "g.name=CAST(substr(m.key,instr(m.key,x'3A')+1) AS TEXT) " ..
-  "AND g.provenance IN (0,1) AND g.state IN (2,3) " ..
-  "AND CAST(substr(m.value,1,instr(m.value,x'00')-1) AS TEXT)=g.provenance || ':' || g.revision"
-local const foreign_owner_filter = "substr(m.key,1,?)=?"
-
-record BrowserForeignOwner
-  const module_name: string
-  const project: boolean
-  const identity: string
-end
-
-function browser_foreign_owners(connection: sqlite3.Connection): {BrowserForeignOwner}
-  local rows = sql.rows(connection,
-    "SELECT g.name,g.provenance,substr(m.value,instr(m.value,x'00')+1) " ..
-    "FROM main.cache_meta AS m JOIN main.graph_modules AS g ON " ..
-    foreign_graph_match .. " WHERE " .. foreign_owner_filter .. " ORDER BY g.name",
-    #foreign_owner_prefix, sqlite3.Blob(foreign_owner_prefix))
-  local owners: {BrowserForeignOwner} = {}
-  for index = 1, #rows do
-    local row = rows[index]
-    owners[index] = BrowserForeignOwner(row:get(1), row:get(2) == 0, sql.bytes(row, 3))
-  end
-  return owners
-end
-
-function write_browser_foreign_owner(connection: sqlite3.Connection, module_name: string,
-    observed: string?)
-  local key = sqlite3.Blob(foreign_owner_prefix .. module_name)
-  if observed == nil then
-    sql.execute(connection, "DELETE FROM main.cache_meta WHERE key=?", key)
-  else
-    sql.execute(connection, "INSERT INTO main.cache_meta(key,value) " ..
-      "SELECT ?,CAST(g.provenance || ':' || g.revision || char(0) || ? AS BLOB) " ..
-      "FROM main.graph_modules AS g " ..
-      "WHERE g.name=? AND g.provenance IN (0,1) AND g.state IN (2,3) " ..
-      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, observed, module_name)
-  end
-end
-
-function Cache:browser_foreign_identity(): string?
-  local access = self.store:acquire()
-  defer access:release()
-  local owners = browser_foreign_owners(access.connection)
-  if #owners == 0 then return nil end
-  local observed = owners[1].identity
-  for index = 2, #owners do
-    if owners[index].identity ~= observed then
-      raise "saved browser C facts have incompatible toolchains"
-    end
-  end
-  return observed
-end
-
-local function prune_browser_foreign_owners(connection: sqlite3.Connection)
-  sql.execute(connection,
-    "DELETE FROM main.cache_meta AS m WHERE " .. foreign_owner_filter ..
-    " AND NOT EXISTS (SELECT 1 FROM main.graph_modules AS g WHERE " .. foreign_graph_match .. ")",
-    #foreign_owner_prefix, sqlite3.Blob(foreign_owner_prefix))
-end
-
--- The preliminary inventory can match while PATH, CC, or the native SDK has
--- changed. Discard project/semantic state before discovery, retaining only the
--- freshly validated header records staged while identifying the new context.
-function Cache:rebuild(replacement_compatibility: string?): Cache
-  local compatibility?: string = replacement_compatibility
-  if compatibility == nil then
-    local access = self.store:acquire()
-    defer access:release()
-    compatibility = metadata(access.connection,"compatibility")
-  end
-  self.store:close()
-  local replacement?: Cache
-  do
-    if self.path ~= ":memory:" then fs.unlink(self.path) end
-    replacement = open_compatible(self.path, compatibility, false)
-  catch
-    if error is async.CancellationReason then raise end
-    replacement = open_compatible(":memory:", compatibility, false)
-  end
-  replacement.pending = self.pending
-  replacement.inventory = self.inventory
-  replacement.inventory_reads = self.inventory_reads
-  replacement.inventory_hashes = self.inventory_hashes
-  replacement.inventory_reused = self.inventory_reused
-  replacement:publish_inventory()
-  self.pending = {}
-  return replacement
-end
-
---- Read a compatible compiler payload and its ordered header closure.
-function Cache:lookup(kind: string, key: string): (string?,{bridge.CHeaderDependency}?)
-  local refreshed?: {bridge.CHeaderDependency}
-  for index = #self.pending, 1, -1 do
-    local item = self.pending[index]
-    if item.kind == kind and item.key == key then
-      if item.payload ~= nil then return item.payload,item.inputs end
-      refreshed = item.inputs
-      break
-    end
-  end
-  local namespace? = artifact_namespace(kind)
-  if namespace == nil then return nil,nil end
-  local access = self.store:acquire()
-  defer access:release()
-  local rows = sql.rows(access.connection,
-    "SELECT payload FROM " .. namespace.table .. " WHERE key=?", sqlite3.Blob(key))
-  if #rows == 0 then return nil, nil end
-  local payload: value = rows[1]:get(1)
-  if not (payload is sqlite3.Blob) then return nil, nil end
-  if refreshed == nil then refreshed = headers.read(access.connection, namespace.scope, key) end
-  if refreshed == nil then return nil, nil end
-  return (payload as sqlite3.Blob).bytes, refreshed
-end
-
--- Compiler hooks only stage successful records. SQLite writes remain with the
--- updater's completed-view publication; speculative rename has no such hook.
---- Stage a complete compiler payload for later accepted publication.
-function Cache:stage(kind: string, key: string, payload: string,
-                      inputs: {bridge.CHeaderDependency})
-  if artifact_namespace(kind) == nil then return end
-  local item = Artifact(kind, key, payload, inputs)
-  for index = 1, #self.pending do
-    if self.pending[index].kind == kind and self.pending[index].key == key then
-      self.pending[index] = item
-      return
-    end
-  end
-  self.pending[#self.pending + 1] = item
-end
-
-function Cache:refresh_inputs(kind: string,key: string,
-    inputs: {bridge.CHeaderDependency}): boolean
-  local namespace? = artifact_namespace(kind)
-  if namespace == nil then return false end
-  for index = #self.pending, 1, -1 do
-    local item = self.pending[index]
-    if item.kind == kind and item.key == key then
-      self.pending[index] = Artifact(kind, key, item.payload, inputs)
-      return true
-    end
-  end
-  do
-    local access = self.store:acquire()
-    defer access:release()
-    if sql.scalar_integer(access.connection,"SELECT count(*) FROM " .. namespace.table ..
-        " WHERE key=? AND typeof(payload)='blob'", sqlite3.Blob(key)) ~= 1 then
-      return false
-    end
-  end
-  self.pending[#self.pending + 1] = Artifact(kind, key, nil, inputs)
-  return true
-end
-
-function Cache:project_candidates(): {ProjectCandidate}
-  local access = self.store:acquire()
-  defer access:release()
-  local rows = sql.rows(access.connection,
-    "SELECT name,revision FROM main.graph_modules WHERE provenance=0 AND state=2 " ..
-    "ORDER BY name COLLATE BINARY")
-  local result: {ProjectCandidate} = {}
-  for index = 1, #rows do
-    result[index] = ProjectCandidate(rows[index]:get(1), rows[index]:get(2))
-  end
-  return result
-end
-
--- A declared compiler manifest cannot rebuild lexical SQL facts. Interrupted
--- work or an incomplete semantic publication must recheck its source before
--- an updater can replace those facts; no body hydration fallback exists.
-function Cache:unpublished_projects(): {string}
-  local access = self.store:acquire()
-  defer access:release()
-  local connection = access.connection
-  local complete = sql.scalar_integer(connection,
-    "SELECT count(*) FROM main.sqlite_master WHERE type='table' AND name IN (" ..
-    "'semantic_projects','semantic_files','semantic_summaries','semantic_occurrences'," ..
-    "'semantic_dts_origins','semantic_hovers','semantic_folds','completion_configuration'," ..
-    "'completion_roots','completion_descriptors','completion_source_files','completion_imports'," ..
-    "'completion_header_inputs','completion_members')") == 14
-  local query = "SELECT g.name FROM main.graph_modules AS g " ..
-    "WHERE g.provenance=0 AND g.state=2"
-  if complete then
-    query = query .. " AND NOT EXISTS(SELECT 1 FROM main.semantic_projects AS p " ..
-      "WHERE p.module_name=CAST(g.name AS BLOB) AND p.revision=g.revision AND p.state=2 " ..
-      "AND EXISTS(SELECT 1 FROM main.completion_descriptors AS c " ..
-      "WHERE c.module_name=p.module_name AND c.revision=p.revision AND c.state=2))"
-  end
-  local rows = sql.rows(connection, query .. " ORDER BY g.name COLLATE BINARY")
-  local result: {string} = {}
-  for index = 1, #rows do result[index] = rows[index]:get(1) end
-  return result
-end
-
-function Cache:project_payload(candidate: ProjectCandidate): ProjectPayload?
-  local access = self.store:acquire()
-  defer access:release()
-  local rows = sql.rows(access.connection,
-    "SELECT p.payload FROM main.project_snapshots AS p " ..
-    "JOIN main.graph_modules AS g ON g.name=CAST(p.module AS TEXT) " ..
-    "WHERE p.module=? AND p.revision=? AND typeof(p.revision)='integer' " ..
-    "AND g.provenance=0 AND g.state=2 AND g.revision=p.revision",
-    sqlite3.Blob(candidate.module_name), candidate.revision)
-  if #rows ~= 1 then
-    logging.emit("debug","cache.project.miss",{
-      ["module"] = candidate.module_name,
-      ["message"] = "persisted project payload is missing at the selected revision",
-    })
-    return nil
-  end
-  local payload: value = rows[1]:get(1)
-  if not (payload is sqlite3.Blob) then
-    logging.emit("debug","cache.project.miss",{
-      ["module"] = candidate.module_name,
-      ["message"] = "persisted project payload has invalid SQLite storage type",
-    })
-    return nil
-  end
-  local inputs? = headers.read(access.connection,0,candidate.module_name)
-  if inputs == nil then
-    logging.emit("debug","cache.project.miss",{
-      ["module"] = candidate.module_name,
-      ["message"] = "persisted project header owner is missing or invalid",
-    })
-    return nil
-  end
-  return ProjectPayload(candidate.module_name, (payload as sqlite3.Blob).bytes, inputs)
-end
-
-function Cache:project_payloads(): {ProjectPayload}
-  local access = self.store:acquire()
-  defer access:release()
-  local rows = sql.rows(access.connection,
-    "SELECT p.module,p.payload FROM main.project_snapshots AS p " ..
-    "JOIN main.graph_modules AS g ON g.name=CAST(p.module AS TEXT) " ..
-    "WHERE g.provenance=0 AND g.state=2 AND typeof(p.revision)='integer' " ..
-    "AND g.revision=p.revision ORDER BY p.module")
-  local result: {ProjectPayload} = {}
-  for index = 1, #rows do
-    local module: value = rows[index]:get(1)
-    local payload: value = rows[index]:get(2)
-    if module is sqlite3.Blob and payload is sqlite3.Blob then
-      result[#result + 1] = ProjectPayload(
-        (module as sqlite3.Blob).bytes, (payload as sqlite3.Blob).bytes)
-    else
-      logging.emit("debug","cache.project.miss",{
-        ["message"] = "persisted project payload has invalid SQLite storage types",
-      })
-    end
-  end
-  return result
-end
-
 -- Work revisions are separate from the feature generation. A same-generation
 -- header or external dependency invalidation still changes this exact key.
 local function revision_key(connection: sqlite3.Connection): string
-  local rows = sql.rows(connection,
+  const rows = sql.rows(connection,
     "SELECT name,provenance,state,revision FROM main.graph_modules ORDER BY name COLLATE BINARY")
-  local output = strings.writer()
-  local configuration = metadata(connection, "graph_configuration") or ""
+  const output = strings.writer()
+  const configuration = metadata(connection, "graph_configuration") or ""
   output:write(#configuration .. ":" .. configuration)
   for index = 1, #rows do
-    local row = rows[index]
-    local name: string = row:get(1)
-    local provenance: integer = row:get(2)
-    local state: integer = row:get(3)
-    local revision: integer = row:get(4)
+    const row = rows[index]
+    const name: string = row:get(1)
+    const provenance: integer = row:get(2)
+    const state: integer = row:get(3)
+    const revision: integer = row:get(4)
     output:write(#name .. ":" .. name .. ":" .. provenance .. ":" .. state .. ":" .. revision .. ";")
   end
   return identity.digest(output:drain())
 end
 
-local function reusable_publication(connection: sqlite3.Connection,key: string): boolean
-  local previous? = metadata(connection,"published_revisions")
+-- Dropping one of these tables loses facts that only a recheck brings back.
+local function complete_facts(connection: sqlite3.Connection): boolean
+  return sql.scalar_integer(connection,
+    "SELECT count(*) FROM main.sqlite_master WHERE type='table' AND name IN (" ..
+    "'semantic_projects','semantic_files','semantic_summaries','semantic_occurrences'," ..
+    "'semantic_dts_origins','semantic_folds','semantic_diagnostic_publications'," ..
+    "'semantic_diagnostic_items','completion_configuration','completion_roots'," ..
+    "'completion_descriptors')") == 11
+end
+
+--- Clean modules whose facts were never published, or were lost since. A
+-- process can stop between checking a module and publishing it, and nothing
+-- else would check it again.
+function Cache:unpublished_projects(): {string}
+  const access = self.store:acquire()
+  defer access:release()
+  local query = "SELECT g.name FROM main.graph_modules AS g WHERE g.provenance=0 AND g.state=2"
+  if complete_facts(access.connection) then
+    query = query .. " AND NOT EXISTS(SELECT 1 FROM main.semantic_projects AS p " ..
+      "WHERE p.module_name=CAST(g.name AS BLOB) AND p.revision=g.revision AND p.state=2)"
+  end
+  const rows = sql.rows(access.connection, query .. " ORDER BY g.name COLLATE BINARY")
+  const names: {string} = {}
+  for index = 1, #rows do names[index] = rows[index]:get(1) end
+  return names
+end
+
+local function reusable_publication(connection: sqlite3.Connection, key: string): boolean
+  const previous? = metadata(connection, "published_revisions")
   return previous ~= nil and previous == key and
     sql.scalar_integer(connection,
       "SELECT published_generation FROM main.store_state WHERE singleton=1") > 0 and
-    sql.scalar_integer(connection,
-      "SELECT count(*) FROM main.sqlite_master WHERE type='table' AND name IN (" ..
-      "'semantic_projects','semantic_files','semantic_summaries','semantic_occurrences'," ..
-      "'semantic_dts_origins','semantic_hovers','semantic_folds','semantic_diagnostic_publications'," ..
-      "'semantic_diagnostic_items','completion_configuration','completion_roots'," ..
-      "'completion_descriptors','completion_source_files','completion_imports'," ..
-      "'completion_header_inputs','completion_members')") == 16 and
+    complete_facts(connection) and
     sql.scalar_integer(connection,
       "SELECT count(*) FROM main.completion_configuration WHERE singleton=1") == 1 and
     sql.scalar_integer(connection,
       "SELECT count(*) FROM main.completion_roots WHERE kind=4 AND position=0") == 1
 end
 
-function Cache:can_reuse_publication(): boolean
-  local access = self.store:acquire()
-  defer access:release()
-  return reusable_publication(access.connection,revision_key(access.connection))
-end
-
+--- Stage the current graph revisions; true when the saved facts are exactly theirs.
 function Cache:prepare(): boolean
-  self.projects = nil
-  local access = self.store:acquire()
+  const access = self.store:acquire()
   defer access:release()
   self.publication_key = revision_key(access.connection)
-  return reusable_publication(access.connection,self.publication_key)
-end
-
-function Cache:set_projects(projects: {ProjectPayload})
-  self.projects = projects
-end
-
--- A completed module revision owns its opaque compiler payload independently
--- of the current feature publication. Preserve it until that revision changes.
-function Cache:projects_to_export(): {string}
-  local access = self.store:acquire()
-  defer access:release()
-  local rows = sql.rows(access.connection,
-    "SELECT g.name FROM main.graph_modules AS g WHERE g.provenance=0 AND g.state=2 " ..
-    "AND NOT EXISTS(SELECT 1 FROM main.project_snapshots AS p " ..
-      "WHERE p.module=CAST(g.name AS BLOB) AND typeof(p.payload)='blob' " ..
-      "AND typeof(p.revision)='integer' AND p.revision=g.revision) " ..
-    "ORDER BY g.name COLLATE BINARY")
-  local result: {string} = {}
-  for index = 1, #rows do result[index] = rows[index]:get(1) end
-  return result
+  return reusable_publication(access.connection, self.publication_key)
 end
 
 -- Publish the context which produced these rows, including live configuration
 -- transitions. Keeping the startup key would mislabel a later completed view.
-function Cache:stage_context(root: string, compatibility: string, native_context: string,
-                             browser_foreign: string?)
+function Cache:stage_context(root: string, compatibility: string)
   self.publication_compatibility = identity.digest(fs.realpath(root) .. "\0" .. compatibility)
-  self.publication_native_context = native_context
-  self.publication_browser_foreign = browser_foreign
 end
 
---- Publish staged cache state within the shared semantic transaction.
+--- Publish the staged revision key within the shared semantic transaction.
 function Cache:publish(connection: sqlite3.Connection)
-  if self.publication_key == nil then raise "cache publication was not prepared" end
-  -- Pruning belongs to the same completed publication as replacement facts.
-  -- A selected module whose compiler graph cannot be encoded loses its old
-  -- revision here, while unchanged clean rows are never rewritten.
-  sql.execute(connection,
-    "DELETE FROM main.project_snapshots AS p WHERE typeof(p.module)<>'blob' " ..
-    "OR typeof(p.payload)<>'blob' OR typeof(p.revision)<>'integer' OR NOT EXISTS(" ..
-      "SELECT 1 FROM main.graph_modules AS g WHERE g.name=CAST(p.module AS TEXT) " ..
-      "AND g.provenance=0 AND g.state=2 AND p.revision=g.revision)")
-  if self.projects ~= nil then
-    local insert = connection:prepare("INSERT INTO main.project_snapshots(module,payload,revision) " ..
-      "SELECT ?,?,revision FROM main.graph_modules WHERE name=? AND provenance=0 AND state=2 " ..
-      "ON CONFLICT(module) DO UPDATE SET payload=excluded.payload,revision=excluded.revision")
-    defer insert:close()
-    for index = 1, #self.projects do
-      local item = self.projects[index]
-      insert:execute(sqlite3.Blob(item.module_name), sqlite3.Blob(item.payload), item.module_name)
-    end
-  end
-  for index = 1, #self.pending do
-    local item = self.pending[index]
-    -- Staging rejects unknown namespaces, so every pending item resolves.
-    local namespace = artifact_namespace(item.kind)
-    if item.payload ~= nil then
-      sql.execute(connection,"INSERT INTO " .. namespace.table ..
-        " VALUES(?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload",
-        sqlite3.Blob(item.key), sqlite3.Blob(item.payload))
-    end
-    headers.replace(connection,namespace.scope,item.key,item.inputs)
-  end
+  const key? = self.publication_key
+  if key == nil then raise "cache publication was not prepared" end
   headers.prune(connection)
-  write_metadata(connection,"published_revisions",self.publication_key)
-  if self.publication_compatibility ~= nil then
-    write_metadata(connection,"compatibility",self.publication_compatibility)
-    prune_browser_foreign_owners(connection)
-    write_metadata(connection,"native_context",self.publication_native_context)
-    if self.publication_browser_foreign == nil then
-      sql.execute(connection, "DELETE FROM main.cache_meta WHERE key=?",
-        sqlite3.Blob("browser_foreign"))
-    else
-      write_metadata(connection, "browser_foreign", self.publication_browser_foreign)
-    end
-  end
-  -- Keep staged immutable records until the next prepare so a caller rolling
-  -- back this transaction can retry the same complete publication.
+  write_metadata(connection, "published_revisions", key)
+  const compatibility? = self.publication_compatibility
+  if compatibility ~= nil then write_metadata(connection, "compatibility", compatibility) end
 end
 
 --- Retire staged state after successful transaction commit.
 function Cache:publication_committed()
-  self.pending = {}
-  self.projects = nil
   self.publication_key = nil
   self.publication_compatibility = nil
-  self.publication_native_context = nil
-  self.publication_browser_foreign = nil
 end

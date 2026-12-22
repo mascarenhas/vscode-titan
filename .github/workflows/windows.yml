@@ -25,7 +25,6 @@ jobs:
     env:
       CCACHE_DISABLE: "1"
       CI: "true"
-      OPENSSL_MODE: bundled
       TITAN_JOBS: "4"
       TITAN_BUILD_PROFILE: validation
       LUA_RELEASE: v5.5.1-1
@@ -68,16 +67,17 @@ jobs:
           location: C:/titan-msys2
           path-type: inherit
           cache: true
+          update: true
           install: >-
-            git make perl curl tar unzip jq
+            git make diffutils perl curl tar unzip zip jq
             mingw-w64-clang-x86_64-clang
-            mingw-w64-clang-x86_64-clang-tools-extra
+            mingw-w64-clang-x86_64-lld
             mingw-w64-clang-x86_64-llvm
             mingw-w64-clang-x86_64-make
             mingw-w64-clang-x86_64-cmake
             mingw-w64-clang-x86_64-ninja
             mingw-w64-clang-x86_64-openssl
-            mingw-w64-clang-x86_64-python
+            mingw-w64-clang-x86_64-pkgconf
 
       - name: Stage the checkout and runtime fixtures on local NTFS
         shell: msys2 {0}
@@ -99,6 +99,7 @@ jobs:
           if ((Get-Volume -DriveLetter C).FileSystem -ne 'NTFS') { throw 'The native suite requires local NTFS' }
           node -e 'if (process.platform !== "win32" || process.arch !== "x64") process.exit(1)'
           & "$env:CLANG64_BIN/clang.exe" --version
+          & "$env:CLANG64_BIN/llvm-config.exe" --version
 
       - name: Identify the LuaRocks Titan SDK cache
         id: compiler-identity
@@ -122,7 +123,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: C:/titan-sdk-validation
-          key: titan-sdk-v13-windows-2025-vs2026-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-${{ env.OPENSSL_MODE }}-${{ env.LUA_RELEASE }}-${{ env.LUAROCKS_VERSION }}-${{ steps.compiler-identity.outputs.titan_rock_version }}-${{ steps.compiler-identity.outputs.titan_browser_rock_version }}-${{ steps.compiler-identity.outputs.toolchain }}-${{ hashFiles('scripts/ci-titan-sdk.sh', 'scripts/compiler-rocks.mjs') }}
+          key: titan-sdk-v14-windows-2025-vs2026-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-${{ env.LUA_RELEASE }}-${{ env.LUAROCKS_VERSION }}-${{ steps.compiler-identity.outputs.titan_rock_version }}-${{ steps.compiler-identity.outputs.titan_browser_rock_version }}-${{ steps.compiler-identity.outputs.toolchain }}-${{ hashFiles('scripts/ci-titan-sdk.sh', 'scripts/bundled-rocks.mjs') }}
 
       - name: Install the validation Titan and titan-browser SDK from LuaRocks
         if: steps.compiler-cache.outputs.cache-hit != 'true'
@@ -147,17 +148,14 @@ jobs:
       - name: Build the native server and test aggregate
         id: build
         run: |
-          $tools = @('--clang', "$env:CLANG64_BIN/clang.exe", '--ar', "$env:CLANG64_BIN/llvm-ar.exe",
-            '--ranlib', "$env:CLANG64_BIN/llvm-ranlib.exe")
-          node scripts/build-windows.mjs server @tools
+          node scripts/build-windows.mjs server --clang "$env:CLANG64_BIN/clang.exe"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node scripts/build-windows.mjs server-test-build @tools
+          node scripts/build-windows.mjs server-test-build --clang "$env:CLANG64_BIN/clang.exe"
 
       - name: Run the complete native test aggregate
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          node scripts/build-windows.mjs server-test-run --clang "$env:CLANG64_BIN/clang.exe" `
-            --ar "$env:CLANG64_BIN/llvm-ar.exe" --ranlib "$env:CLANG64_BIN/llvm-ranlib.exe"
+          node scripts/build-windows.mjs server-test-run --clang "$env:CLANG64_BIN/clang.exe"
 
       - name: Run server protocol, cache, and Codex adapter regressions
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -165,14 +163,11 @@ jobs:
           $sdk = $env:TITAN_PREFIX
           Remove-Item Env:TITAN_PREFIX
           $env:TITAN_ROOT = $sdk
+          $env:TITAN_PATH_0_7 = "$sdk/lib/titan/0.7"
           $env:TITAN_LS_LUA_PATH = "$sdk/share/lua/5.5/?.lua;$sdk/share/lua/5.5/?/init.lua"
           $env:TITAN_LS_LUA_CPATH = "$sdk/lib/lua/5.5/?.dll"
           $env:TITAN_ROUTER_WORKER_FIXTURE = (Resolve-Path .build/windows/tests/native/router-worker/bin/router_worker_fixture.exe).Path
-          $env:CC = '"' + $env:CLANG64_BIN + '/clang.exe"'
-          $env:AR = '"' + $env:CLANG64_BIN + '/llvm-ar.exe"'
-          $env:RANLIB = '"' + $env:CLANG64_BIN + '/llvm-ranlib.exe"'
-          $env:RC = '"' + $env:CLANG64_BIN + '/llvm-rc.exe"'
-          $env:TITAN_EXTRA_CPPFLAGS = '-I"' + $sdk + '/include"'
+          $env:TITAN_CLANG = "$env:CLANG64_BIN/clang.exe"
           $server = (Resolve-Path bin/titan-language-server.exe).Path
           node --test scripts/browser-analysis-fixture.test.mjs
           $failed = $LASTEXITCODE -ne 0
@@ -194,25 +189,19 @@ jobs:
         run: |
           Write-Host 'SKIP incremental-build-test: the application smoke drives the Unix Makefile.'
           Write-Host 'SKIP install-server-test, inspect-vsix, inspect-server: Windows uses the native VSIX and PE/DLL inspection below.'
-          Write-Host 'SKIP native line coverage: the covered application gate uses GCC and the Unix Makefile.'
+          Write-Host 'SKIP native line coverage: the covered application gate drives the Unix Makefile.'
 
       - name: Run the VS Code extension-host smoke test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           $env:TITAN_LSP_TEST_SERVER = (Resolve-Path bin/titan-language-server.exe).Path
-          $env:CC = '"' + $env:CLANG64_BIN + '/clang.exe"'
-          $env:AR = '"' + $env:CLANG64_BIN + '/llvm-ar.exe"'
-          $env:RANLIB = '"' + $env:CLANG64_BIN + '/llvm-ranlib.exe"'
-          $env:RC = '"' + $env:CLANG64_BIN + '/llvm-rc.exe"'
+          $env:TITAN_CLANG = "$env:CLANG64_BIN/clang.exe"
           npm run test:vscode
 
       - name: Build and inspect a disposable Windows VSIX
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        env:
-          TITAN_LS_TEST_BROWSER_LIVE: "1"
         run: |
-          node scripts/build-windows.mjs package --clang "$env:CLANG64_BIN/clang.exe" `
-            --ar "$env:CLANG64_BIN/llvm-ar.exe" --ranlib "$env:CLANG64_BIN/llvm-ranlib.exe"
+          node scripts/build-windows.mjs package --clang "$env:CLANG64_BIN/clang.exe"
       - name: Validate the Codex plugin inventory
         if: ${{ !cancelled() && steps.npm.outcome == 'success' }}
         run: node scripts/validate-plugin.mjs

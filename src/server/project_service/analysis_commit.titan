@@ -76,54 +76,6 @@ local function Service:prepare_work_avoiding(
     modules[index] = bridge_project(self.metadata:project(name))
   end
 
-  local cached_sources: {compiler_bridge.CachedSourceInterface} = {}
-  local external_names = self.metadata:external_names()
-  for index = 1, #external_names do
-    local external = self.metadata:external(external_names[index])
-    -- A stamp mismatch marks old serialized metadata as untrusted until this
-    -- analysis encounters and republishes the external source. Binary provider
-    -- resolution is always left to the compiler.
-    local trusted = external.analyzed_input_identity ~= nil and
-                    external.analyzed_input_identity ==
-                      analyzed_input_digest(
-                        stamp_digest(external.stamps),
-                        external.c_header_dependencies)
-    local header_fingerprint? = self.metadata:header(external.module_name)
-    trusted = trusted and header_fingerprint ~= nil and
-              same_header_dependencies(
-                external.c_header_dependencies,
-                header_fingerprint.dependencies)
-    if self.external_resolver ~= nil then
-      local fingerprint? = self.metadata:fingerprint(external.module_name)
-      trusted = trusted and fingerprint ~= nil and
-                external_matches_fingerprint(external, fingerprint)
-    end
-    if trusted then
-      case external.origin
-      when source{main_file; source_files} then
-        cached_sources[#cached_sources + 1] =
-          compiler_bridge.CachedSourceInterface {
-            module_name = external.module_name,
-            serialized = external.manifest.public_digest,
-            source_serialized = external.manifest.source_digest,
-            main_file = main_file,
-            source_files = source_files,
-            imports = external.compiler_imports,
-            c_header_dependencies = external.c_header_dependencies,
-          }
-      else
-      end
-    end
-  end
-
-  local fingerprints: {ExternalFingerprint} = {}
-  local fingerprint_names = self.metadata:fingerprint_names()
-  for index = 1, #fingerprint_names do
-    local fingerprint? = self.metadata:fingerprint(fingerprint_names[index])
-    if fingerprint ~= nil then
-      fingerprints[#fingerprints + 1] = fingerprint
-    end
-  end
   local header_fingerprints: {HeaderFingerprint} = {}
   local header_names = self.metadata:header_names()
   for index = 1, #header_names do
@@ -138,8 +90,6 @@ local function Service:prepare_work_avoiding(
     root_module = selected[1],
     project_modules = modules,
     dirty_modules = selected,
-    cached_sources = cached_sources,
-    external_fingerprints = fingerprints,
     header_fingerprints = header_fingerprints,
     check_tokens = tokens,
   }
@@ -147,8 +97,6 @@ local function Service:prepare_work_avoiding(
     ["generation"] = request.generation,
     ["root_module"] = request.root_module,
     ["dirty_modules"] = logging.summarize_strings(request.dirty_modules),
-    ["cached_sources"] = #request.cached_sources,
-    ["external_fingerprints"] = #request.external_fingerprints,
     ["header_fingerprints"] = #request.header_fingerprints,
   })
   return request
@@ -252,37 +200,6 @@ local function Service:publish_failed_project(
   -- acquire a durable missing-provider baseline now. External trees are not
   -- watched; later semantic-request topology probes compare against this
   -- physical absence and dirty the failed importer when a provider appears.
-  if self.external_resolver ~= nil then
-    for index = 1, #imports do
-      local edge = imports[index]
-      local name = edge.module_name
-      if not self.metadata:has_project(name) and not self.metadata:has_external(name) then
-        local requires_source = false
-        case edge.visibility
-        when source_required() then requires_source = true
-        when ordinary() then
-        end
-        local previous? = self.metadata:fingerprint(name)
-        if previous == nil then
-          self.metadata:write_fingerprint(ExternalFingerprint {
-            module_name = name,
-            source_required = requires_source,
-            topology_resolved = true,
-            stamps = {},
-          })
-        elseif previous.origin == nil and
-               requires_source and not previous.source_required then
-          self.metadata:write_fingerprint(ExternalFingerprint {
-            module_name = name,
-            source_required = true,
-            topology_resolved = previous.topology_resolved,
-            stamps = previous.stamps,
-            error = previous.error,
-          })
-        end
-      end
-    end
-  end
   state.diagnostics = diagnostics
   state.compiler_snapshot = snapshot
   self.graph:set_project_snapshot(module_name, snapshot)
@@ -292,19 +209,12 @@ local function Service:publish_failed_project(
 end
 
 local function Service:external_candidate(
-    snapshot: compiler_bridge.ModuleSnapshot,
-    contextual_resolutions: const? {compiler_bridge.ContextualResolution}):
-    ExternalModule?
+    snapshot: compiler_bridge.ModuleSnapshot): ExternalModule?
   if snapshot.manifest == nil then return nil end
   local stamps: {project_graph.FileStamp} = {}
   local prior_stamps: {project_graph.FileStamp} = {}
-  local fingerprint? = self.metadata:fingerprint(snapshot.module_name)
-  if fingerprint ~= nil then
-    prior_stamps = fingerprint.stamps
-  else
-    local external? = self.metadata:external(snapshot.module_name)
-    if external ~= nil then prior_stamps = external.stamps end
-  end
+  local external? = self.metadata:external(snapshot.module_name)
+  if external ~= nil then prior_stamps = external.stamps end
   local origin?: ExternalOrigin
   local analyzed_input_identity: string? = nil
   case snapshot.provenance
@@ -322,8 +232,7 @@ local function Service:external_candidate(
     analyzed_input_identity = analyzed_input_digest(
       stamp_digest(stamps), snapshot.c_header_dependencies)
   when dynamic_binary{provider_file} then
-    local stamp? = self:stamp_for(provider_file,
-      find_stamp(prior_stamps, provider_file))
+    local stamp? = provider_stamp(provider_file)
     if stamp == nil then
       return fail<|ExternalModule|>(provider_file,
         "external binary disappeared while compiler results were committed")
@@ -331,8 +240,7 @@ local function Service:external_candidate(
     stamps[1] = stamp
     origin = ExternalOrigin.dynamic_binary(provider_file)
   when static_binary{provider_file} then
-    local stamp? = self:stamp_for(provider_file,
-      find_stamp(prior_stamps, provider_file))
+    local stamp? = provider_stamp(provider_file)
     if stamp == nil then
       return fail<|ExternalModule|>(provider_file,
         "external static provider disappeared while compiler results were committed")
@@ -343,13 +251,6 @@ local function Service:external_candidate(
     return nil
   end
   local imports = graph_imports(snapshot)
-  for index = 1, #contextual_resolutions do
-    local resolution = contextual_resolutions[index]
-    if resolution.exposer_module == snapshot.module_name then
-      imports[#imports + 1] = project_graph.ImportEdge(
-        resolution.owner_module, project_graph.ImportVisibility.ordinary())
-    end
-  end
   return ExternalModule {
     module_name = snapshot.module_name,
     origin = origin,
@@ -490,78 +391,6 @@ local function AnalysisRequest:check_token(
   return nil
 end
 
-local function AnalysisRequest:external_fingerprint(
-    module_name: string): ExternalFingerprint?
-  for index = 1, #self.external_fingerprints do
-    local fingerprint = self.external_fingerprints[index]
-    if fingerprint.module_name == module_name then return fingerprint end
-  end
-  return nil
-end
-
-local function Service:analysis_source_required(
-    analysis: compiler_bridge.Analysis, module_name: string): boolean
-  local replaced_importers: {string: boolean} = {}
-  for index = 1, #analysis.modules do
-    replaced_importers[analysis.modules[index].module_name] = true
-  end
-
-  -- Preserve requirements from clean importers absent from this partial
-  -- result, then replace every analyzed importer's old edges with its current
-  -- compiler imports.
-  local reverse = self.graph:reverse_imports(module_name)
-  for index = 1, #reverse do
-    local edge = reverse[index]
-    if not replaced_importers[edge.importer] then
-      case edge.visibility
-      when source_required() then return true
-      else
-      end
-    end
-  end
-  for index = 1, #analysis.modules do
-    local snapshot = analysis.modules[index]
-    for import_index = 1, #snapshot.imports do
-      local edge = snapshot.imports[import_index]
-      if edge.module_name == module_name and edge.source_required then
-        return true
-      end
-    end
-  end
-  return false
-end
-
-local function Service:candidate_fingerprint(
-    analysis: compiler_bridge.Analysis,
-    external: ExternalModule): ExternalFingerprint
-  return ExternalFingerprint {
-    module_name = external.module_name,
-    source_required = self:analysis_source_required(
-      analysis, external.module_name),
-    topology_resolved = true,
-    origin = external.origin,
-    stamps = external.stamps,
-  }
-end
-
-local function Service:contextual_fingerprint(
-    resolution: compiler_bridge.ContextualResolution): ExternalFingerprint
-  local raw = compiler_bridge.ExternalResolution {
-    module_name = resolution.owner_module,
-    provenance = resolution.provenance,
-  }
-  local observed = self:fingerprint_from_resolution(raw, false,
-    self.metadata:fingerprint(resolution.owner_module))
-  return ExternalFingerprint {
-    module_name = observed.module_name,
-    source_required = false,
-    topology_resolved = resolution.ordinary_lookup,
-    origin = observed.origin,
-    stamps = observed.stamps,
-    error = observed.error,
-  }
-end
-
 local function same_provider_identity(
     identity: compiler_io.LstatIdentity): boolean
   return compiler_io.lstat_identity_is_current(identity)
@@ -588,66 +417,6 @@ local function binary_provider_observation_is_current(
   return identity ~= nil and
          identity.path == observation.provider_file and
          same_provider_identity(identity)
-end
-
--- A first-seen contextual owner is safe to publish in the analysis which
--- discovered it only when every compiler observation for that logical owner
--- still names the exact followed provider object. Merely statting provenance
--- after analysis cannot distinguish stable discovery from replacement while
--- package.loadlib was consuming the provider.
-local function contextual_provider_is_current(
-    analysis: compiler_bridge.Analysis, module_name: string): boolean
-  local found = false
-  for index = 1, #analysis.contextual_resolutions do
-    local resolution = analysis.contextual_resolutions[index]
-    if resolution.owner_module == module_name then
-      found = true
-      local provider_file?: string = nil
-      case resolution.provenance
-      when dynamic_binary{selected_provider = provider_file} then provider_file = selected_provider
-      when static_binary{selected_provider = provider_file} then provider_file = selected_provider
-      else return false
-      end
-      local identity? = resolution.provider_identity
-      if identity == nil or
-         identity.path ~= provider_file or
-         not same_provider_identity(identity) then
-        return false
-      end
-    end
-  end
-  return found
-end
-
-local function same_external_observation(left: ExternalFingerprint,
-                                         right: ExternalFingerprint): boolean
-  return left.module_name == right.module_name and
-         left.error == right.error and
-         origin_identity(left.origin) == origin_identity(right.origin) and
-         same_stamps(left.stamps, right.stamps)
-end
-
-local function merge_observed_fingerprint(
-    observed: {string: ExternalFingerprint}, names: {string},
-    candidate: ExternalFingerprint)
-  local existing? = observed[candidate.module_name]
-  if existing == nil then
-    observed[candidate.module_name] = candidate
-    insert_name(names, candidate.module_name)
-    return
-  end
-  if not same_external_observation(existing, candidate) then
-    raise Error(candidate.module_name,
-      "compiler reported conflicting physical providers for contextual owner")
-  end
-  observed[candidate.module_name] = ExternalFingerprint {
-    module_name = candidate.module_name,
-    source_required = existing.source_required or candidate.source_required,
-    topology_resolved = existing.topology_resolved or candidate.topology_resolved,
-    origin = existing.origin,
-    stamps = existing.stamps,
-    error = existing.error,
-  }
 end
 
 local function Service:abort_request_inner(request: AnalysisRequest)
@@ -679,46 +448,6 @@ local function Service:stale_report(analyzed: boolean): RefreshReport
   }
 end
 
-local function Service:incompatible_browser_foreign(observed: string?):
-    {workspace_cache.BrowserForeignOwner}
-  local owners = workspace_cache.browser_foreign_owners(self.graph.connection)
-  local incompatible: {workspace_cache.BrowserForeignOwner} = {}
-  for index = 1, #owners do
-    if owners[index].identity ~= observed then
-      incompatible[#incompatible + 1] = owners[index]
-    end
-  end
-  return incompatible
-end
-
-local function Service:retire_browser_foreign(
-    owners: const? {workspace_cache.BrowserForeignOwner})
-  if #owners == 0 then return end
-  self:update_metadata(function ()
-    for index = 1, #owners do
-      local owner = owners[index]
-      local name = owner.module_name
-      if owner.project then
-        self.graph:invalidate_project(name)
-        self.graph:invalidate_external_change(name)
-      else
-        -- Retrying the importer is insufficient if it can still seed an
-        -- external source interface checked by the incompatible toolchain.
-        self.graph:remove_module(name)
-        self.metadata:remove_external(name)
-        self:forget_header_fingerprint(name)
-      end
-      workspace_cache.write_browser_foreign_owner(self.graph.connection, name, nil)
-    end
-  end)
-end
-
-function Service:invalidate_browser_foreign(observed: string?)
-  local access = self.store:acquire()
-  defer access:release()
-  self:retire_browser_foreign(self:incompatible_browser_foreign(observed))
-end
-
 local function Service:commit_or_raise(
     request: AnalysisRequest,
     analysis: compiler_bridge.Analysis,
@@ -743,22 +472,6 @@ local function Service:commit_or_raise(
     return self:stale_report(true)
   end
 
-  if self.external_resolver ~= nil then
-    -- A topology probe performed by the pre-publication scan must still match
-    -- every immutable input supplied to this compiler request. External graph
-    -- invalidation changes check revisions rather than the saved-file
-    -- generation, so make this rejection explicit before any project commit.
-    for index = 1, #request.external_fingerprints do
-      local before = request.external_fingerprints[index]
-      local current? = self.metadata:fingerprint(before.module_name)
-      if current == nil or
-         not same_external_fingerprint(before, current) then
-        self:abort_request_inner(request)
-        return self:stale_report(true)
-      end
-    end
-  end
-
   -- Header invalidation changes project revisions (or external consumers), not
   -- necessarily the saved-file generation. The immutable request baseline must
   -- still be the one selected before compiler work began.
@@ -778,11 +491,6 @@ local function Service:commit_or_raise(
   -- from the pre-analysis fingerprint establishes the next attempt's baseline
   -- and rejects this attempt before project tokens are committed.
   local external_candidates: {ExternalModule} = {}
-  local browser_c? = analysis.browser_foreign
-  local failed_pure_externals: {string}?
-  local observed_fingerprints: {string: ExternalFingerprint} = {}
-  local observed_names: {string} = {}
-  local contextual_names: {string: boolean} = {}
   local snapshot_binary_keys: {string: string} = {}
   local snapshot_binaries:
     {string: compiler_bridge.ModuleSnapshot} = {}
@@ -811,17 +519,9 @@ local function Service:commit_or_raise(
         insert_name(snapshot_binary_names, snapshot.module_name)
       else
       end
-      local external? = self:external_candidate(
-        snapshot, analysis.contextual_resolutions)
+      local external? = self:external_candidate(snapshot)
       if external ~= nil then
         external_candidates[#external_candidates + 1] = external
-        merge_observed_fingerprint(
-          observed_fingerprints, observed_names,
-          self:candidate_fingerprint(analysis, external))
-      elseif browser_c ~= nil and browser_c.checked[snapshot.module_name] and
-          not browser_c.owners[snapshot.module_name] then
-        if failed_pure_externals == nil then failed_pure_externals = {} end
-        failed_pure_externals[#failed_pure_externals + 1] = snapshot.module_name
       end
     end
   end
@@ -833,53 +533,6 @@ local function Service:commit_or_raise(
     binary_observation_keys[key] = true
     binary_observations[key] = observation
   end
-  for index = 1, #analysis.contextual_resolutions do
-    local observed = self:contextual_fingerprint(
-      analysis.contextual_resolutions[index])
-    contextual_names[observed.module_name] = true
-    merge_observed_fingerprint(
-      observed_fingerprints, observed_names, observed)
-  end
-  local staged_fingerprints: {ExternalFingerprint} = {}
-  for index = 1, #observed_names do
-    local name = observed_names[index]
-    if self.external_resolver ~= nil or contextual_names[name] then
-      local observed = observed_fingerprints[name]
-      local before? = request:external_fingerprint(name)
-      local changed = before == nil or
-                      not same_external_fingerprint(before, observed)
-      if changed then
-        local validate_first_seen = false
-        if before == nil and contextual_names[name] then
-          -- Defer both invalidation and retry until the final provider
-          -- postvalidation below. Stable discovery belongs to this exact
-          -- compiler result and is not itself an input change.
-          validate_first_seen = true
-        end
-        if before == nil and snapshot_binary_keys[name] ~= nil then
-          validate_first_seen = true
-        end
-        if not validate_first_seen then
-          self:update_metadata(function ()
-            self.metadata:write_fingerprint(observed)
-            if browser_c ~= nil then
-              local external? = self.metadata:external(name)
-              if external ~= nil and not external_matches_fingerprint(external, observed) then
-                self:retire_external_browser_owner(name)
-              end
-            end
-            self.graph:invalidate_external_change(name)
-          end)
-          if self.external_resolver ~= nil then unstable_external = true end
-        else
-          -- This first-seen baseline is valid only if the provider checks
-          -- below succeed. Publish it with the checked project graph.
-          staged_fingerprints[#staged_fingerprints + 1] = observed
-        end
-      end
-    end
-  end
-
   -- All filesystem/provenance work above may yield. Immediately before the
   -- first graph publication, restat both the immutable pre-analysis closure
   -- and every closure the compiler just observed. The first protects clean
@@ -889,25 +542,20 @@ local function Service:commit_or_raise(
   local header_validation = compiler_bridge.header_validation()
   for index = 1, #request.header_fingerprints do
     local before = request.header_fingerprints[index]
-    local current, changed = self:restat_header_dependencies(
+    local current = self:restat_header_dependencies(
       before.module_name, before.dependencies, header_validation)
-    if changed or not same_header_dependencies(before.dependencies, current) then
-      self:accept_revalidated_headers(before.module_name, current, changed)
+    if not same_header_dependencies(before.dependencies, current) then
+      self:accept_revalidated_headers(before.module_name, current)
       unstable_headers = true
-    elseif not same_header_observations(before.dependencies, current) then
-      self:accept_revalidated_headers(before.module_name, current, false)
     end
   end
   for index = 1, #analysis.modules do
     local snapshot = analysis.modules[index]
-    local current, changed = self:restat_header_dependencies(
+    local current = self:restat_header_dependencies(
       snapshot.module_name, snapshot.c_header_dependencies, header_validation)
-    if changed or not same_header_dependencies(
-        snapshot.c_header_dependencies, current) then
-      self:accept_revalidated_headers(snapshot.module_name, current, changed)
+    if not same_header_dependencies(snapshot.c_header_dependencies, current) then
+      self:accept_revalidated_headers(snapshot.module_name, current)
       unstable_headers = true
-    else
-      snapshot.c_header_dependencies = current
     end
   end
   if unstable_headers then
@@ -915,16 +563,6 @@ local function Service:commit_or_raise(
     return self:stale_report(true)
   end
   local invalid_provider_names: {string} = {}
-  for index = 1, #analysis.provider_conflicts do
-    insert_name(invalid_provider_names, analysis.provider_conflicts[index])
-  end
-  for index = 1, #observed_names do
-    local name = observed_names[index]
-    if contextual_names[name] and
-       not contextual_provider_is_current(analysis, name) then
-      insert_name(invalid_provider_names, name)
-    end
-  end
   for index = 1, #analysis.binary_provider_observations do
     local observation = analysis.binary_provider_observations[index]
     if not binary_provider_observation_is_current(observation) then
@@ -952,21 +590,6 @@ local function Service:commit_or_raise(
     self:abort_request_inner(request)
     return self:stale_report(true)
   end
-  if browser_c ~= nil and browser_c.identity ~= nil then
-    local incompatible: {workspace_cache.BrowserForeignOwner} = {}
-    if not browser_c.conflicted then
-      incompatible = self:incompatible_browser_foreign(browser_c.identity)
-    end
-    if browser_c.conflicted or #incompatible > 0 then
-      -- Abort the old tokens before advancing the graph generation. A fresh
-      -- fixed-point pass must recheck this request and the incompatible
-      -- retained contributors together, not publish a mixed environment.
-      self:abort_request_inner(request)
-      self:retire_browser_foreign(incompatible)
-      return self:stale_report(true)
-    end
-  end
-
   local connection = self.graph.connection
   local saved_asts = self.graph:checkpoint_asts()
   connection:set_autocommit(false)
@@ -979,9 +602,6 @@ local function Service:commit_or_raise(
   end
   local committed: {string} = {}
   local failed: {string} = {}
-  for index = 1, #staged_fingerprints do
-    self.metadata:write_fingerprint(staged_fingerprints[index])
-  end
   local order = project_commit_order(request.dirty_modules, project_snapshots)
   for index = 1, #order do
     local name = order[index]
@@ -1032,9 +652,6 @@ local function Service:commit_or_raise(
           failed[#failed + 1] = name
         end
       end
-      if accepted and browser_c ~= nil and browser_c.owners[name] then
-        workspace_cache.write_browser_foreign_owner(connection, name, browser_c.identity)
-      end
     end
   end
 
@@ -1044,19 +661,8 @@ local function Service:commit_or_raise(
   for index = 1, #external_candidates do
     local external = external_candidates[index]
     self:replace_external(external, request.dirty_modules)
-    if browser_c ~= nil and browser_c.checked[external.module_name] then
-      local observed: string?
-      if browser_c.owners[external.module_name] then observed = browser_c.identity end
-      workspace_cache.write_browser_foreign_owner(connection, external.module_name, observed)
-    end
   end
-  -- A pure external check can fail before supplying a manifest. Retire its
-  -- former ownership even if a project keeps an edge for recovery.
-  if failed_pure_externals ~= nil then
-    for index = 1, #failed_pure_externals do
-      workspace_cache.write_browser_foreign_owner(connection, failed_pure_externals[index], nil)
-    end
-  end
+  self:remember_external_locations()
 
   local report = RefreshReport {
     analyzed = true,
@@ -1168,15 +774,6 @@ local function Service:prune_unreachable_externals()
     if not reachable[name] and self.graph:prune_external(name) then
       self.metadata:remove_external(name)
       self:forget_header_fingerprint(name)
-      self.metadata:remove_fingerprint(name)
-    end
-  end
-  local pending_names = self.metadata:fingerprint_names()
-  for index = 1, #pending_names do
-    local name = pending_names[index]
-    if not self.metadata:has_external(name) and
-       #self.graph:reverse_imports(name) == 0 then
-      self.metadata:remove_fingerprint(name)
     end
   end
   local header_names = self.metadata:header_names()

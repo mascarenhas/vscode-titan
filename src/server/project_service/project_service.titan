@@ -52,7 +52,6 @@ end
 
 type ExternalOrigin = metadata.ExternalOrigin
 type ExternalModule = metadata.ExternalModule
-type ExternalFingerprint = metadata.ExternalFingerprint
 type HeaderFingerprint = metadata.HeaderFingerprint
 
 --- Accepted saved-project state with module metadata, diagnostics, and generation.
@@ -79,20 +78,14 @@ record AnalysisRequest
   const root_module: string
   const project_modules: {compiler_bridge.ProjectModule}
   const dirty_modules: {string}
-  const cached_sources: {compiler_bridge.CachedSourceInterface}
-  const external_fingerprints: {ExternalFingerprint}
   const header_fingerprints: {HeaderFingerprint}
   const check_tokens: {project_graph.CheckToken}
 end
 
 type Analyzer = function (AnalysisRequest): compiler_bridge.Analysis
-type ExternalResolver = function (
-  project_config.ProjectConfig, {string},
-  {compiler_bridge.ExternalResolutionRequest}):
-  {compiler_bridge.ExternalResolution}
 type HeaderRestater = function ({compiler_bridge.CHeaderDependency},
-                      compiler_bridge.HeaderValidation?):
-                      ({compiler_bridge.CHeaderDependency}, boolean)
+                      compiler_bridge.HeaderValidation?): {compiler_bridge.CHeaderDependency}
+type ExternalLocator = function ({string}): {compiler_bridge.ExternalLocation}
 -- Lifecycle owners use the saved snapshot after discovery to establish their
 -- watcher before compiler analysis begins. The cold loader immediately scans
 -- once more after its first callback, closing the initial
@@ -133,8 +126,8 @@ record Service
   local const project_root: string
   local const installed_binary_modules_root: string
   local const analyzer: Analyzer
-  local const external_resolver: ExternalResolver?
   local const header_restater: HeaderRestater?
+  local const external_locator: ExternalLocator?
   local current_config: project_config.ProjectConfig
   local catalog: project_discovery.Discovery
   local const graph: project_graph.Graph<|compiler_bridge.ModuleSnapshot|>
@@ -149,7 +142,6 @@ record Service
   local analysis_active: boolean
   local analysis_task: async.Task<|value, value|>?
   local publication_hooks: PublicationHooks?
-  local const selected_inventory_directory: string?
   local configuration_identity: string
   local dts_runner: dts_sync.Runner?
   local dts_sync_fn: DtsSynchronizer?
@@ -218,28 +210,6 @@ local function same_header_dependencies(
   return true
 end
 
-local function same_header_observations(
-    left: const? {compiler_bridge.CHeaderDependency},
-    right: const? {compiler_bridge.CHeaderDependency}): boolean
-  if not same_header_dependencies(left, right) then return false end
-  for index = 1, #left do
-    local before? = left[index].observation
-    local after? = right[index].observation
-    if before == nil then
-      if after ~= nil then return false end
-    elseif after == nil or
-           before.modified_seconds ~= after.modified_seconds or
-           before.modified_nanoseconds ~= after.modified_nanoseconds or
-           before.physical_identity ~= after.physical_identity or
-           before.precision ~= after.precision or before.size ~= after.size or
-           before.changed_seconds ~= after.changed_seconds or
-           before.changed_nanoseconds ~= after.changed_nanoseconds then
-      return false
-    end
-  end
-  return true
-end
-
 local function header_dependency_digest(
     dependencies: const? {compiler_bridge.CHeaderDependency}): string
   local output = strings.writer()
@@ -251,24 +221,6 @@ local function header_dependency_digest(
     output:write(#dependency.identity .. ":" .. dependency.identity .. ";")
   end
   return output:drain()
-end
-
-local function origin_identity(origin: ExternalOrigin?): string
-  if origin == nil then return "missing" end
-  case origin
-  when source{main_file; source_files} then
-    local output = strings.writer()
-    output:write("source:" .. #main_file .. ":" .. main_file)
-    for index = 1, #source_files do
-      local path = source_files[index]
-      output:write(":" .. #path .. ":" .. path)
-    end
-    return output:drain()
-  when dynamic_binary{provider_file} then
-    return "dynamic:" .. #provider_file .. ":" .. provider_file
-  when static_binary{provider_file} then
-    return "static:" .. #provider_file .. ":" .. provider_file
-  end
 end
 
 local function same_observed_stamp(left: project_graph.FileStamp,
@@ -306,33 +258,6 @@ local function same_stamps(left: const? {project_graph.FileStamp},
     if not same_stamp(left[index], right[index]) then return false end
   end
   return true
-end
-
-local function same_external_fingerprint(left: ExternalFingerprint,
-                                         right: ExternalFingerprint): boolean
-  local same_error = left.error == right.error
-  -- Resolver error prose is not physical topology. A failed project seeds an
-  -- origin-less baseline before the resolver has produced its own message;
-  -- repeated observations of the same missing provider must remain stable.
-  if left.origin == nil and right.origin == nil and
-     #left.stamps == 0 and #right.stamps == 0 then
-    same_error = true
-  end
-  return left.module_name == right.module_name and
-         left.source_required == right.source_required and
-         left.topology_resolved == right.topology_resolved and
-         same_error and
-         origin_identity(left.origin) == origin_identity(right.origin) and
-         same_stamps(left.stamps, right.stamps)
-end
-
-local function external_matches_fingerprint(
-    external: ExternalModule,
-    fingerprint: ExternalFingerprint): boolean
-  return fingerprint.error == nil and
-         origin_identity(external.origin) ==
-           origin_identity(fingerprint.origin) and
-         same_stamps(external.stamps, fingerprint.stamps)
 end
 
 local function contains_name(names: const? {string}, name: string): boolean
@@ -381,15 +306,6 @@ local function Service:remember_header_fingerprint(
     module_name: string,
     dependencies: {compiler_bridge.CHeaderDependency})
   self.metadata:write_header(module_name, dependencies)
-end
-
-local function Service:retire_external_browser_owner(module_name: string)
-  -- The graph keeps the last successful external manifest for comparison
-  -- and recovery edges. It is no longer an accepted C-probe observation.
-  if self.current_config.target == "browser" then
-    workspace_cache.write_browser_foreign_owner(
-      self.graph.connection, module_name, nil)
-  end
 end
 
 function Service:counters(): Counters
@@ -509,13 +425,7 @@ function Service:publication_committed()
   self.graph:release_project_snapshots()
 end
 
-function Service:accepts_project_manifest(module_name: string,
-    expected_revision: integer): boolean
-  local access = self.store:acquire()
-  defer access:release()
-  return self.graph:accepts_project_manifest(module_name, expected_revision)
-end
-
+--- Check a clean module again, although its source has not changed.
 function Service:invalidate_cached_project(module_name: string)
   local access = self.store:acquire()
   defer access:release()
@@ -566,8 +476,7 @@ end
 
 local function create_or_raise(settings: project_config.ProjectConfig,
     installed_binary_modules_root: string, analyzer: Analyzer,
-    external_resolver: ExternalResolver?, header_restater: HeaderRestater?,
-    existing_store: sql.Store?, selected_inventory_directory: string?,
+    header_restater: HeaderRestater?, external_locator: ExternalLocator?, existing_store: sql.Store?,
     dts_runner: dts_sync.Runner?, dts_sync_fn: DtsSynchronizer?): Service
   local loaded = settings:copy()
   local initial_dts_diags: {compiler_bridge.DtsDiagnostic} = {}
@@ -597,8 +506,8 @@ local function create_or_raise(settings: project_config.ProjectConfig,
     project_root = loaded.project_root,
     installed_binary_modules_root = installed_binary_modules_root,
     analyzer = analyzer,
-    external_resolver = external_resolver,
     header_restater = header_restater,
+    external_locator = external_locator,
     current_config = loaded,
     catalog = found,
     graph = graph,
@@ -611,7 +520,6 @@ local function create_or_raise(settings: project_config.ProjectConfig,
     analysis_count = 0,
     submitted_count = 0,
     analysis_active = false,
-    selected_inventory_directory = selected_inventory_directory,
     configuration_identity = "",
     dts_runner = dts_runner,
     dts_sync_fn = dts_sync_fn,
@@ -630,12 +538,10 @@ end
 --- Create a project service from normalized settings and injectable analysis owners.
 function create(settings: project_config.ProjectConfig,
     installed_binary_modules_root: string, analyzer: Analyzer,
-    external_resolver: ExternalResolver?, header_restater: HeaderRestater?,
-    store: sql.Store?, selected_inventory_directory: string?,
+    header_restater: HeaderRestater?, external_locator: ExternalLocator?, store: sql.Store?,
     dts_runner: dts_sync.Runner?, dts_sync_fn: DtsSynchronizer?): (Service?, Error?)
   return create_or_raise(settings, installed_binary_modules_root,
-    analyzer, external_resolver, header_restater, store,
-    selected_inventory_directory, dts_runner, dts_sync_fn), nil
+    analyzer, header_restater, external_locator, store, dts_runner, dts_sync_fn), nil
 catch
   if error is async.CancellationReason then raise end
   return nil, service_error(settings.project_root, error)

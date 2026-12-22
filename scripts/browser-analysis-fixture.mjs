@@ -2,10 +2,13 @@ import { constants } from "node:fs";
 import { copyFile, lstat, mkdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { browserDirectory } from "./browser-pack.mjs";
 
+export { browserDirectory };
 export const fixtureRoot = fileURLToPath(new URL("../test/fixtures/browser-analysis/", import.meta.url));
-export const browserDirectory = "lib/titan-browser/0.6";
-export const semanticFiles = ["absent-modules", "analysis-target", "titan.a"];
+// The pack manifest, its sealed profile and a two-module subset of the
+// standard browser provider: enough for browser analysis without wasi-sdk.
+export const fixtureFiles = ["build-profile", "target.tpk", "titan.a"];
 export const externalArchive = "browser_external.a";
 
 const repository = fileURLToPath(new URL("../", import.meta.url));
@@ -53,7 +56,7 @@ export async function stageBrowserFixture(root) {
   }
   const semantics = await ownedDirectory(disposable, ["sdk", ...browserDirectory.split("/")]);
   const providers = await ownedDirectory(disposable, ["providers"]);
-  for (const name of semanticFiles) {
+  for (const name of fixtureFiles) {
     await copyFile(join(fixtureRoot, "sdk", browserDirectory, name),
       join(semantics, name), constants.COPYFILE_EXCL);
   }

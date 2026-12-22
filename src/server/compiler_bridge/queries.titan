@@ -1,0 +1,205 @@
+-- Process-local memo over the target's Clang query worker, and the C-header
+-- dependencies each module's answers observed.
+
+local record Answered
+  const answer: cmodel.Answer
+  const headers: {CHeaderDependency}
+end
+
+local record Asked
+  const environment: cmodel.Environment
+  const questions: const {cmodel.Query}
+end
+
+-- Every edit of a C name or completion prefix asks something new.
+local const MAX_ANSWERS = 512
+
+record Queries
+  local const inner: cmodel.Queries
+  local answers: {string: Answered}
+  local answer_count: integer
+  -- Headers observed per Titan module during the current analysis.
+  local observed: {string: {CHeaderDependency}}
+  -- The last question about each module, and the last one with an answer.
+  local const asked: {string: Asked}
+  local const answered: {string: Asked}
+  -- Hashes each header at most once per analysis.
+  local validation: HeaderValidation
+end
+
+local function write_parts(output: strings.StringWriter, parts: const {string})
+  output:write("\1" .. #parts)
+  for index = 1, #parts do output:write("\1" .. #parts[index] .. ":" .. parts[index]) end
+end
+
+local function query_key(environment: cmodel.Environment, questions: const {cmodel.Query}): string
+  const output = strings.writer()
+  write_parts(output, {environment.key, environment.module})
+  write_parts(output, environment.defines)
+  write_parts(output, environment.include_roots)
+  for index = 1, #environment.headers do
+    const header = environment.headers[index]
+    local alias = ""
+    if header.typedef_decl then
+      alias = header.typedef_decl.name .. " " .. types.Type.foreign(header.typedef_decl.base):display()
+    end
+    write_parts(output, {header.origin, header.spelling, header.quoted and "quoted" or "system", alias})
+  end
+  for index = 1, #questions do
+    const question = questions[index]
+    local namespace = "o"
+    case question.namespace
+    when tag() then namespace = "t"
+    when macro() then namespace = "m"
+    else
+    end
+    output:write("\0" .. namespace .. (question.type_only and "T" or "-") ..
+      (question.value_only and "V" or "-") .. question.name)
+  end
+  return output:drain()
+end
+
+local const MISSING = "missing"
+
+--- Observe one dependency now. A `file` that disappeared and a `search`
+-- candidate that appeared both change identity. Bytes are always hashed: an
+-- edit can keep size and mtime, and fs.Stat has no change time.
+local function current_dependency(dependency: CHeaderDependency, validation: HeaderValidation): CHeaderDependency
+  const metadata? = fs.stat(dependency.path)
+  case dependency.kind
+  when file() then
+    if metadata == nil or metadata.kind ~= "file" then
+      return CHeaderDependency(dependency.kind, dependency.path, MISSING)
+    end
+    local identity? = validation.identities[dependency.path]
+    if identity == nil then
+      identity = content_identity.hex_digest(fs.read_file(dependency.path))
+      validation.identities[dependency.path] = identity
+    end
+    return CHeaderDependency(dependency.kind, dependency.path, identity)
+  else
+    local identity = MISSING
+    if metadata ~= nil then identity = "present" end
+    return CHeaderDependency(dependency.kind, dependency.path, identity)
+  end
+end
+
+local function observed_headers(answer: cmodel.Answer, validation: HeaderValidation): {CHeaderDependency}
+  const result: {CHeaderDependency} = {}
+  const seen: {string: boolean} = {}
+  for index = 1, #answer.observations do
+    const item = answer.observations[index]
+    local dependency: CHeaderDependency
+    if item.resolved then
+      dependency = CHeaderDependency(CHeaderDependencyKind.file(), item.resolved, "")
+    else
+      dependency = CHeaderDependency(CHeaderDependencyKind.search(), item.candidate, "")
+    end
+    const key = dependency.kind:name() .. "\0" .. dependency.path
+    if not seen[key] then
+      seen[key] = true
+      result[#result + 1] = current_dependency(dependency, validation)
+    end
+  end
+  return result
+end
+
+local function unchanged(dependencies: {CHeaderDependency}, validation: HeaderValidation): boolean
+  for index = 1, #dependencies do
+    const dependency = dependencies[index]
+    if current_dependency(dependency, validation).identity ~= dependency.identity then return false end
+  end
+  return true
+end
+
+local function Queries:record(module: string, headers: {CHeaderDependency})
+  local list? = self.observed[module]
+  if list == nil then
+    list = {}
+    self.observed[module] = list
+  end
+  for index = 1, #headers do
+    const header = headers[index]
+    local present = false
+    for existing = 1, #list do
+      if list[existing].path == header.path and list[existing].kind:code() == header.kind:code() then
+        present = true
+        break
+      end
+    end
+    if not present then list[#list + 1] = header end
+  end
+end
+
+function Queries:destination(): targets.TargetSpec
+  return self.inner:destination()
+end
+
+--- Reuse an answer whose observed headers are unchanged; ask the worker otherwise.
+function Queries:resolve(target: targets.TargetSpec, environment: cmodel.Environment,
+                         questions: const {cmodel.Query}, cancel: diagnostic.Cancel): diagnostic.Result<|cmodel.Answer|>
+  const key = query_key(environment, questions)
+  const cached? = self.answers[key]
+  const started = ffi.vscode_titan_monotonic_ms()
+  const asked = Asked(environment, questions)
+  self.asked[environment.module] = asked
+  if cached then
+    if unchanged(cached.headers, self.validation) then
+      self:record(environment.module, cached.headers)
+      self.answered[environment.module] = asked
+      logging.emit("debug", "compiler.c_query", {
+        ["module"] = environment.module, ["questions"] = #questions, ["cached"] = true,
+        ["wall_ms"] = ffi.vscode_titan_monotonic_ms() - started,
+      })
+      return diagnostic.Result.ok(cached.answer)
+    end
+    self.answers[key] = nil
+    self.answer_count = self.answer_count - 1
+  end
+  const result = self.inner:resolve(target, environment, questions, cancel)
+  logging.emit("debug", "compiler.c_query", {
+    ["module"] = environment.module, ["questions"] = #questions, ["cached"] = false,
+    ["wall_ms"] = ffi.vscode_titan_monotonic_ms() - started,
+  })
+  case result
+  when ok(answer) then
+    const headers = observed_headers(answer, self.validation)
+    if self.answer_count == MAX_ANSWERS then
+      self.answers = {}
+      self.answer_count = 0
+    end
+    self.answers[key] = Answered(answer, headers)
+    self.answer_count = self.answer_count + 1
+    self:record(environment.module, headers)
+    self.answered[environment.module] = asked
+    return diagnostic.Result.ok(answer)
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  else return diagnostic.Result.cancelled()
+  end
+end
+
+function Queries:close()
+  self.inner:close()
+end
+
+--- Start collecting one analysis's per-module header observations.
+local function Queries:begin()
+  self.observed = {}
+  self.validation = header_validation()
+end
+
+local function Queries:headers(module: string): {CHeaderDependency}
+  return self.observed[module] or {}
+end
+
+--- Identify saved header dependencies again, in order.
+function Compiler:restat_c_header_dependencies(dependencies: {CHeaderDependency},
+                                               validation: HeaderValidation?): {CHeaderDependency}
+  const pass = validation or header_validation()
+  const current: {CHeaderDependency} = {}
+  for index = 1, #dependencies do current[index] = current_dependency(dependencies[index], pass) end
+  return current
+catch
+  if error is async.CancellationReason then raise end
+  raise BridgeError(COMPILER_MODULE, "C header dependency restat failed: " .. strings.tostring(error))
+end

@@ -31,7 +31,7 @@ interface FixtureEvent {
   luaPath?: string;
   luaCPath?: string;
   titanRoot?: string;
-  compilerCachePrefix?: string;
+  providerPath?: string;
   serverLogLevel?: string;
   rootPath?: string | null;
   rootUri?: string | null;
@@ -1355,7 +1355,8 @@ suite("Titan extension", () => {
         }
         assertNativePathEqual(initialization.luaCPath, bundledLuaCPath);
         assertNativePathEqual(initialization.titanRoot, modulePrefix);
-        assert.equal(initialization.compilerCachePrefix, process.env.TITAN_PREFIX);
+        assertNativePathEqual(initialization.providerPath,
+          path.join(modulePrefix, "lib", "titan", "0.7"));
       }
       if (selectedLuaPath !== undefined) {
         assert.ok(selectedLuaCPath !== undefined);
@@ -1580,8 +1581,9 @@ async function assertInitialization(
   assert.ok(extension, `${extensionIdentifier} should be installed`);
   assertNativePathEqual(event.titanRoot,
     path.join(extension.extensionPath, "dist", "titan"));
-  assert.equal(event.compilerCachePrefix, process.env.TITAN_PREFIX,
-    "the native server owns the default probe-cache location");
+  // The server loads its runtime and compiler providers from that root.
+  assertNativePathEqual(event.providerPath,
+    path.join(extension.extensionPath, "dist", "titan", "lib", "titan", "0.7"));
   assert.equal(event.serverLogLevel, "info");
   assert.equal(event.trace, "off");
   assert.deepEqual(event.initializationOptions, {

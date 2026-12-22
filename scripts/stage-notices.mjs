@@ -1,15 +1,8 @@
-import {
-  copyFile,
-  mkdir,
-  readdir,
-  readFile,
-  rm,
-  writeFile
-} from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync, realpathSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { verifyCompilerRocks } from "./compiler-rocks.mjs";
+import { titanRockNotices, verifyBundledLuaRocks } from "./bundled-rocks.mjs";
 import { resolveTitanSdk } from "./titan-sdk.mjs";
 
 const repositoryRoot = process.cwd();
@@ -35,22 +28,6 @@ const licenseNames = [
   "thirdpartynotices.txt"
 ];
 
-async function readRequired(source, description) {
-  try {
-    return await readFile(source, "utf8");
-  } catch (cause) {
-    throw new Error(`cannot read ${description} from ${source}: ${cause.message}`);
-  }
-}
-
-function requireContent(contents, marker, source, description) {
-  if (!contents.includes(marker)) {
-    throw new Error(
-      `${description} mismatch in ${source}: expected ${JSON.stringify(marker)}`
-    );
-  }
-}
-
 async function copyRequired(source, destination, description) {
   try {
     await mkdir(path.dirname(destination), { recursive: true });
@@ -60,61 +37,30 @@ async function copyRequired(source, destination, description) {
   }
 }
 
-export async function stageTitanNotices({ sdk, destination = outputRoot } = {}) {
+// Titan's license covers its runtime, compiler and TypeScript-bindings Lua
+// modules; its LICENSES cover the native components linked into titan.so,
+// titan-compiler.so and the target packs (Lua, libuv, llhttp, SQLite, OpenSSL,
+// LPegLabel and the rest listed in THIRD_PARTY_NOTICES.md).
+export async function stageTitanNotices({ sdk, destination = outputRoot, platform = process.platform,
+  manifestReader } = {}) {
   sdk ??= resolveTitanSdk();
-  const titanDestination = path.join(destination, "titan");
-  await copyRequired(
-    path.join(sdk, "share", "titan", "LICENSE"),
-    path.join(titanDestination, "LICENSE"),
-    "Titan license"
-  );
-  await copyRequired(
-    path.join(sdk, "share", "titan", "THIRD_PARTY_NOTICES.md"),
-    path.join(titanDestination, "THIRD_PARTY_NOTICES.md"),
-    "Titan third-party notices"
-  );
-
-  const sourceLicenses = path.join(sdk, "share", "titan", "LICENSES");
-  const entries = (await readdir(sourceLicenses, { withFileTypes: true }))
-    .filter((entry) => entry.isFile())
-    .sort((left, right) => left.name.localeCompare(right.name));
-  if (entries.length === 0) {
-    throw new Error(`Titan license directory is empty: ${sourceLicenses}`);
+  const notices = await titanRockNotices(sdk, { platform, manifestReader });
+  for (const { member, filename } of notices.files) {
+    await copyRequired(filename, path.join(destination, "titan", ...member.split("/")), `Titan notice ${member}`);
   }
-  for (const entry of entries) {
-    await copyRequired(
-      path.join(sourceLicenses, entry.name),
-      path.join(titanDestination, "LICENSES", entry.name),
-      `Titan dependency license ${entry.name}`
-    );
-  }
+  return notices.version;
 }
 
 export async function stageLuaNotices({ sdk, destination = outputRoot,
   platform = process.platform, manifestReader } = {}) {
   sdk ??= resolveTitanSdk();
   const versions = [];
-
-  for (const component of await verifyCompilerRocks(sdk, { platform, manifestReader })) {
+  for (const component of await verifyBundledLuaRocks(sdk, { platform, manifestReader })) {
     const notice = path.join(destination, component.notice);
     await mkdir(path.dirname(notice), { recursive: true });
     await writeFile(notice, component.license, "utf8");
     versions.push({ name: component.name, version: component.version, notice: component.notice });
   }
-  // Stock luv statically includes libuv on every supported platform. Its
-  // licenses are already installed by Titan and staged with its SDK.
-  const licenses = [
-    ["libuv-LICENSE", "Copyright (c) 2015-present libuv project contributors."],
-    ["libuv-LICENSE-extra", "Copyright Joyent, Inc. and other Node contributors."],
-    ["libuv-tree-LICENSE", "Copyright 2002 Niels Provos"],
-    ["libuv-inet-LICENSE", "Copyright (c) 2004 by Internet Systems Consortium, Inc."]
-  ];
-  for (const [name, marker] of licenses) {
-    const license = path.join(sdk, "share", "titan", "LICENSES", name);
-    const contents = await readRequired(license, "luv bundled libuv license");
-    requireContent(contents, marker, license, "luv bundled libuv license");
-  }
-
   return versions;
 }
 
@@ -163,7 +109,7 @@ export async function stageNotices() {
   const sdk = resolveTitanSdk();
   await rm(outputRoot, { recursive: true, force: true });
   await mkdir(path.join(outputRoot, "javascript"), { recursive: true });
-  await stageTitanNotices({ sdk });
+  const titanVersion = await stageTitanNotices({ sdk });
   const luaVersions = await stageLuaNotices({ sdk });
   const javaScriptVersions = await stageJavaScriptNotices();
   await writeFile(
@@ -171,22 +117,17 @@ export async function stageNotices() {
     [
       "# Bundled component notices",
       "",
-      "This VSIX contains the native Titan language-server executable and its",
-      process.platform === "win32"
-        ? "DLL application, controlled shared Lua and native runtime DLLs, plus the compiler and its Lua"
-        : "selected statically linked runtime modules, the Titan compiler and its Lua",
-      "dependencies under `share/lua/5.5` and `lib/lua/5.5`,",
-      "and a bundled JavaScript language client. Their license and notice files are",
-      "preserved below. The extension's own license is at the VSIX root.",
+      `This VSIX contains the native Titan language-server executable${
+        process.platform === "win32" ? " with its controlled Lua and native runtime DLLs" : ""},`,
+      `the Titan ${titanVersion} runtime and compiler providers, target packs, C query worker and`,
+      "TypeScript-bindings Lua modules under `dist/titan`, and a bundled JavaScript language",
+      "client. Their license and notice files are preserved below. The extension's own",
+      "license is at the VSIX root.",
       "",
-      "Titan-owned Lua modules are covered by `titan/LICENSE`; Titan's native",
-      "third-party notices and license texts are under `titan/`.",
-      "The browser semantic provider under `dist/titan/lib/titan-browser/0.6`",
-      "uses these same notices. It supplies type metadata, not a wasi-sdk toolchain.",
-      ...(process.platform === "win32" ? ["",
-        "The Windows compiler's luv module also includes libuv; its license is",
-        "preserved at `titan/LICENSES/libuv-LICENSE`, `libuv-LICENSE-extra`,",
-        "`libuv-tree-LICENSE`, and `libuv-inet-LICENSE` in the same directory."] : []),
+      "Titan's license and its native third-party notices and license texts are under",
+      "`titan/`. The browser target pack under `dist/titan/lib/titan-browser` uses these",
+      "same notices; it supplies type metadata and headers, not a wasi-sdk toolchain.",
+      "The C query worker links the host's LLVM/Clang libraries, which are not bundled.",
       "",
       "## Bundled Lua components",
       "",

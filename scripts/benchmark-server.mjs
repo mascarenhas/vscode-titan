@@ -21,35 +21,8 @@ const BENCHMARK_SYMBOL = "start_refresh";
 const LOG_LEVELS = new Set(["off", "error", "info", "debug", "trace"]);
 const STRUCTURED_LOG_PREFIX = "titan-language-server ";
 const MAX_PROFILE_LINE_CHARACTERS = 1024 * 1024;
-const SOURCE_PROFILE_EVENT = "compiler.source_module.profile";
-const SOURCE_PROFILE_OUTCOMES = new Set(["complete", "failed"]);
-const NORMALIZATION_PROFILE_EVENT = "compiler.module.normalization";
-const HEADER_PHASE_EVENT = "compiler.c_header.phase";
-const PROBE_CACHE_EVENT = "compiler.c_probe.cache";
-const PROBE_SEMANTIC_EVENT = "compiler.c_probe.semantic";
-const PROBE_EXECUTION_EVENT = "compiler.c_probe.execution";
-const HEADER_PROCESS_TOTAL_PHASE = "process_total";
-const HEADER_DOWNSTREAM_PHASE = "downstream_ffi_conversion";
-const PERSISTENT_SUCCESS_CACHE = "persistent success";
-const PROBE_CACHE_STAGES = new Set(["baseline", "candidate"]);
-const PROBE_OUTCOMES = new Set([
-  "success", "compiler_rejection", "infrastructure_failure"
-]);
-const PROBE_CACHE_TIERS = new Set([
-  "service", "analysis", "persistent", "compiler"
-]);
-const PROBE_BATCH_KINDS = new Set(["single", "batch"]);
-const PROBE_PUBLICATIONS = new Set([
-  "not_applicable", "published", "existing", "failed", "conflict",
-  "disabled", "unstable_diagnostic", "too_large",
-  "diagnostic_not_persisted", "mixed"
-]);
-const PROBE_PERSISTENT_LOOKUPS = new Set([
-  "not_applicable", "disabled", "memory", "hit", "miss", "invalid",
-  "io_error", "mixed"
-]);
-const MAX_PROBE_HEADER_LABEL_BYTES = 4096;
-const PROFILE_CPU_ROUNDING_ULPS = 64;
+// One debug record per Clang query-worker call made for a module's C imports.
+const C_QUERY_EVENT = "compiler.c_query";
 const REPOSITORY_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   ".."
@@ -76,25 +49,6 @@ function profileMilliseconds(record, field, event) {
   return value;
 }
 
-function profileCpuRemainder(total, components, event, totalField,
-                             componentFields) {
-  const componentTotal = components.reduce(
-    (sum, component) => sum + component, 0);
-  if (!Number.isFinite(componentTotal)) {
-    throw new BenchmarkError(
-      `${event} fields ${componentFields.join(" plus ")} must not exceed ${totalField}`
-    );
-  }
-  const tolerance = Number.EPSILON * PROFILE_CPU_ROUNDING_ULPS *
-    Math.max(1, total, componentTotal);
-  if (componentTotal > total + tolerance) {
-    throw new BenchmarkError(
-      `${event} fields ${componentFields.join(" plus ")} must not exceed ${totalField}`
-    );
-  }
-  return Math.max(0, total - componentTotal);
-}
-
 function profileBoolean(record, field, event) {
   const value = record[field];
   if (typeof value !== "boolean") {
@@ -103,663 +57,65 @@ function profileBoolean(record, field, event) {
   return value;
 }
 
-function stableDisplayValue(current, candidate) {
-  if (candidate.length === 0) return current;
-  if (current.length === 0 || candidate < current) return candidate;
-  return current;
-}
-
 function compareProfileStrings(left, right) {
   if (left < right) return -1;
   if (left > right) return 1;
   return 0;
 }
 
-function addPhase(accumulator, phase, cpuMs) {
-  const current = accumulator.get(phase) ?? { calls: 0, cpuMs: 0 };
-  current.calls += 1;
-  current.cpuMs += cpuMs;
-  accumulator.set(phase, current);
-}
-
-function phaseRows(phases) {
-  return [...phases].map(([phase, value]) => ({
-    phase,
-    calls: value.calls,
-    cpuMs: roundMilliseconds(value.cpuMs)
-  })).sort((left, right) =>
-    right.cpuMs - left.cpuMs ||
-    compareProfileStrings(left.phase, right.phase));
-}
-
-function cacheRate(hits, requests) {
-  if (requests === 0) return 0;
-  return Math.round(hits * 1_000_000 / requests) / 1_000_000;
-}
-
-function cacheCounts(source) {
-  const requests = source.hits + source.misses;
-  return {
-    hits: source.hits,
-    misses: source.misses,
-    requests,
-    hitRate: cacheRate(source.hits, requests)
-  };
-}
-
-function recordCacheRequest(target, hit) {
-  if (hit) target.hits += 1;
-  else target.misses += 1;
-}
-
-function profileEnum(record, field, event, allowed) {
-  const value = profileString(record, field, event);
-  if (!allowed.has(value)) {
-    throw new BenchmarkError(
-      `${event} field ${field} has unsupported value ${JSON.stringify(value)}`
-    );
+function profileCount(record, field, event) {
+  const value = record[field];
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new BenchmarkError(`${event} field ${field} must be a nonnegative integer`);
   }
   return value;
 }
 
-function profileProbeKey(record, event) {
-  const key = profileString(record, "key", event);
-  if (!/^[0-9a-f]{64}$/.test(key)) {
-    throw new BenchmarkError(`${event} field key must be a 64-byte hex digest`);
-  }
-  return key;
-}
-
-function profileProbeHeaderLabel(record, event) {
-  const label = profileString(record, "header_label", event, true);
-  if (Buffer.byteLength(label, "utf8") > MAX_PROBE_HEADER_LABEL_BYTES) {
-    throw new BenchmarkError(
-      `${event} field header_label must be a string of at most ${MAX_PROBE_HEADER_LABEL_BYTES} bytes`
-    );
-  }
-  return label;
-}
-
-function recordProbeHeaderLabel(labels, identity, label) {
-  const existing = labels.get(identity);
-  if (existing === undefined) {
-    labels.set(identity, label);
-  } else {
-    // The semantic identity deliberately ignores redundant source spellings,
-    // while its human-readable label is derived from those spellings. Pick a
-    // stable nonempty representative without splitting or rejecting one
-    // equivalent header context.
-    labels.set(identity, stableDisplayValue(existing, label));
-  }
-}
-
-function newLogicalCounts() {
-  return { requests: 0, repeatedRequests: 0, keys: new Set() };
-}
-
-function recordLogicalCounts(target, key, repeated) {
-  target.requests += 1;
-  if (repeated) target.repeatedRequests += 1;
-  target.keys.add(key);
-}
-
-function logicalCounts(target) {
-  return {
-    requests: target.requests,
-    uniqueKeys: target.keys.size,
-    repeatedRequests: target.repeatedRequests
-  };
-}
-
-function recordLogicalDimension(map, name, key, repeated) {
-  let target = map.get(name);
-  if (target === undefined) {
-    target = newLogicalCounts();
-    map.set(name, target);
-  }
-  recordLogicalCounts(target, key, repeated);
-}
-
-function logicalRows(map, field) {
-  return [...map].map(([name, source]) => ({
-    [field]: name,
-    ...logicalCounts(source)
-  })).sort((left, right) =>
-    right.requests - left.requests ||
-    compareProfileStrings(String(left[field]), String(right[field])));
-}
-
-function newPhysicalCounts() {
-  return { attempts: 0, launches: 0, measuredLaunches: 0, childWallMs: 0 };
-}
-
-function recordPhysicalCounts(target, started, wallMs) {
-  target.attempts += 1;
-  if (!started) return;
-  target.launches += 1;
-  if (wallMs !== undefined) {
-    target.measuredLaunches += 1;
-    target.childWallMs += wallMs;
-  }
-}
-
-function physicalCounts(target) {
-  return {
-    attempts: target.attempts,
-    launches: target.launches,
-    measuredLaunches: target.measuredLaunches,
-    childWallMs: roundMilliseconds(target.childWallMs)
-  };
-}
-
-function recordPhysicalDimension(map, name, started, wallMs) {
-  let target = map.get(name);
-  if (target === undefined) {
-    target = newPhysicalCounts();
-    map.set(name, target);
-  }
-  recordPhysicalCounts(target, started, wallMs);
-}
-
-function physicalRows(map, field) {
-  return [...map].map(([name, source]) => ({
-    [field]: name,
-    ...physicalCounts(source)
-  })).sort((left, right) =>
-    right.childWallMs - left.childWallMs ||
-    right.launches - left.launches ||
-    right.attempts - left.attempts ||
-    compareProfileStrings(String(left[field]), String(right[field])));
-}
-
-function logicalHeaderContextRows(map, labels) {
-  return [...map].map(([headerIdentity, source]) => ({
-    headerIdentity,
-    headerLabel: labels.get(headerIdentity),
-    ...logicalCounts(source)
-  })).sort((left, right) =>
-    right.requests - left.requests ||
-    compareProfileStrings(left.headerLabel, right.headerLabel) ||
-    compareProfileStrings(left.headerIdentity, right.headerIdentity));
-}
-
-function physicalHeaderContextRows(map, labels) {
-  return [...map].map(([headerIdentity, source]) => ({
-    headerIdentity,
-    headerLabel: labels.get(headerIdentity),
-    ...physicalCounts(source)
-  })).sort((left, right) =>
-    right.childWallMs - left.childWallMs ||
-    right.launches - left.launches ||
-    right.attempts - left.attempts ||
-    compareProfileStrings(left.headerLabel, right.headerLabel) ||
-    compareProfileStrings(left.headerIdentity, right.headerIdentity));
-}
-
-function newAttributionStream() {
-  return {
-    seen: false,
-    firstCpuMs: 0,
-    reuseTotalCpuMs: 0,
-    reuseCalls: 0,
-    reuseMaxCpuMs: 0
-  };
-}
-
-function recordAttribution(stream, cpuMs) {
-  if (!stream.seen) {
-    stream.seen = true;
-    stream.firstCpuMs = cpuMs;
-    return;
-  }
-  stream.reuseTotalCpuMs += cpuMs;
-  stream.reuseCalls += 1;
-  stream.reuseMaxCpuMs = Math.max(stream.reuseMaxCpuMs, cpuMs);
-}
-
-function firstReuseMetrics(...streams) {
-  let firstCallCpuMs = 0;
-  let reuseTotalCpuMs = 0;
-  let reuseCalls = 0;
-  let reuseMaxCpuMs = 0;
-  for (const stream of streams) {
-    firstCallCpuMs += stream.firstCpuMs;
-    reuseTotalCpuMs += stream.reuseTotalCpuMs;
-    reuseCalls += stream.reuseCalls;
-    reuseMaxCpuMs = Math.max(reuseMaxCpuMs, stream.reuseMaxCpuMs);
-  }
-  return {
-    firstCallCpuMs: roundMilliseconds(firstCallCpuMs),
-    reuseTotalCpuMs: roundMilliseconds(reuseTotalCpuMs),
-    reuseCalls,
-    reuseAverageCpuMs: roundMilliseconds(
-      reuseCalls === 0 ? 0 : reuseTotalCpuMs / reuseCalls),
-    reuseMaxCpuMs: roundMilliseconds(reuseMaxCpuMs)
-  };
-}
-
+// Aggregate the compiler's C-header query-worker calls per module. A cached
+// call answered from the worker's in-process memo after its headers restat
+// unchanged; the rest ran the query worker.
 class ColdProfileAccumulator {
   constructor() {
     this.modules = new Map();
-    this.headers = new Map();
-    this.headerComponentPhases = new Map();
-    this.probeCacheStages = new Map();
-    this.persistentProbeModules = new Map();
-    this.probeCacheRecords = 0;
-    this.logicalProbes = newLogicalCounts();
-    this.logicalProbeOutcomes = new Map();
-    this.logicalProbeTiers = new Map();
-    this.logicalProbeRepetitions = new Map();
-    this.logicalProbePublications = new Map();
-    this.logicalProbeModules = new Map();
-    this.probeHeaderLabels = new Map();
-    this.logicalProbeHeaderContexts = new Map();
-    this.semanticProbeRecords = 0;
-    this.physicalProbes = newPhysicalCounts();
-    this.physicalProbeOutcomes = new Map();
-    this.physicalProbeBatchKinds = new Map();
-    this.physicalProbeLookups = new Map();
-    this.physicalProbePublications = new Map();
-    this.physicalProbeModules = new Map();
-    this.physicalProbeHeaderContexts = new Map();
-    this.executionProbeRecords = 0;
-    this.traceRecords = 0;
+    this.records = 0;
   }
 
   ingest(record) {
-    if (typeof record !== "object" || record === null || Array.isArray(record)) {
+    if (typeof record !== "object" || record === null || Array.isArray(record) ||
+        record.event !== C_QUERY_EVENT) {
       return false;
     }
-    const event = record.event;
-    if (event === SOURCE_PROFILE_EVENT) {
-      this.ingestSourceModule(record);
-    } else if (event === NORMALIZATION_PROFILE_EVENT) {
-      this.ingestNormalization(record);
-    } else if (event === HEADER_PHASE_EVENT) {
-      this.ingestHeaderPhase(record);
-    } else if (event === PROBE_CACHE_EVENT) {
-      this.ingestProbeCache(record);
-    } else if (event === PROBE_SEMANTIC_EVENT) {
-      this.ingestProbeSemantic(record);
-    } else if (event === PROBE_EXECUTION_EVENT) {
-      this.ingestProbeExecution(record);
-    } else {
-      return false;
+    const moduleName = profileString(record, "module", C_QUERY_EVENT);
+    const questions = profileCount(record, "questions", C_QUERY_EVENT);
+    const cached = profileBoolean(record, "cached", C_QUERY_EVENT);
+    const wallMs = profileMilliseconds(record, "wall_ms", C_QUERY_EVENT);
+    let row = this.modules.get(moduleName);
+    if (row === undefined) {
+      row = { moduleName, calls: 0, cachedCalls: 0, questions: 0, wallMs: 0 };
+      this.modules.set(moduleName, row);
     }
-    this.traceRecords += 1;
+    row.calls += 1;
+    if (cached) row.cachedCalls += 1;
+    row.questions += questions;
+    row.wallMs += wallMs;
+    this.records += 1;
     return true;
   }
 
-  moduleRow(record, event) {
-    const moduleName = profileString(record, "module_name", event);
-    const filename = profileString(record, "filename", event);
-    const key = JSON.stringify([moduleName, filename]);
-    let row = this.modules.get(key);
-    if (row === undefined) {
-      row = {
-        moduleName,
-        filename,
-        calls: 0,
-        selfCpuMs: 0,
-        parseCpuMs: 0,
-        checkCpuMs: 0,
-        otherCpuMs: 0,
-        inclusiveCpuMs: 0,
-        normalizationCpuMs: 0,
-        sourceAttribution: newAttributionStream(),
-        normalizationAttribution: newAttributionStream()
-      };
-      this.modules.set(key, row);
-    }
-    return row;
-  }
-
-  ingestSourceModule(record) {
-    profileString(record, "root_module", SOURCE_PROFILE_EVENT);
-    const outcome = profileString(record, "outcome", SOURCE_PROFILE_EVENT);
-    if (!SOURCE_PROFILE_OUTCOMES.has(outcome)) {
-      throw new BenchmarkError(
-        `${SOURCE_PROFILE_EVENT} field outcome must be complete or failed`
-      );
-    }
-    const selfCpuMs = profileMilliseconds(
-      record, "self_cpu_ms", SOURCE_PROFILE_EVENT);
-    const inclusiveCpuMs = profileMilliseconds(
-      record, "total_cpu_ms", SOURCE_PROFILE_EVENT);
-    profileCpuRemainder(
-      inclusiveCpuMs, [selfCpuMs], SOURCE_PROFILE_EVENT,
-      "total_cpu_ms", ["self_cpu_ms"]);
-    const parseCpuMs = profileMilliseconds(
-      record, "parse_cpu_ms", SOURCE_PROFILE_EVENT);
-    const checkCpuMs = profileMilliseconds(
-      record, "check_cpu_ms", SOURCE_PROFILE_EVENT);
-    const otherCpuMs = profileCpuRemainder(
-      selfCpuMs, [parseCpuMs, checkCpuMs], SOURCE_PROFILE_EVENT,
-      "self_cpu_ms", ["parse_cpu_ms", "check_cpu_ms"]);
-    const row = this.moduleRow(record, SOURCE_PROFILE_EVENT);
-    row.calls += 1;
-    row.selfCpuMs += selfCpuMs;
-    row.parseCpuMs += parseCpuMs;
-    row.checkCpuMs += checkCpuMs;
-    row.otherCpuMs += otherCpuMs;
-    row.inclusiveCpuMs += inclusiveCpuMs;
-    recordAttribution(row.sourceAttribution, selfCpuMs);
-  }
-
-  ingestNormalization(record) {
-    profileString(record, "root_module", NORMALIZATION_PROFILE_EVENT);
-    const cpuMs = profileMilliseconds(
-      record, "cpu_ms", NORMALIZATION_PROFILE_EVENT);
-    const row = this.moduleRow(record, NORMALIZATION_PROFILE_EVENT);
-    row.normalizationCpuMs += cpuMs;
-    recordAttribution(row.normalizationAttribution, cpuMs);
-  }
-
-  ingestHeaderPhase(record) {
-    profileString(record, "root_module", HEADER_PHASE_EVENT);
-    const header = profileString(
-      record, "header", HEADER_PHASE_EVENT, true);
-    const resolvedHeader = profileString(
-      record, "resolved_header", HEADER_PHASE_EVENT, true);
-    const identity = profileString(record, "identity", HEADER_PHASE_EVENT);
-    const phase = profileString(record, "phase", HEADER_PHASE_EVENT);
-    profileString(record, "outcome", HEADER_PHASE_EVENT, true);
-    const cpuMs = profileMilliseconds(record, "cpu_ms", HEADER_PHASE_EVENT);
-    let row = this.headers.get(identity);
-    if (row === undefined) {
-      row = {
-        identity,
-        header: "",
-        resolvedHeader: "",
-        calls: 0,
-        processCpuMs: 0,
-        downstreamConversionCpuMs: 0,
-        componentPhases: new Map(),
-        processAttribution: newAttributionStream(),
-        downstreamAttribution: newAttributionStream()
-      };
-      this.headers.set(identity, row);
-    }
-    row.header = stableDisplayValue(row.header, header);
-    row.resolvedHeader = stableDisplayValue(
-      row.resolvedHeader, resolvedHeader);
-    if (phase === HEADER_PROCESS_TOTAL_PHASE) {
-      row.calls += 1;
-      row.processCpuMs += cpuMs;
-      recordAttribution(row.processAttribution, cpuMs);
-    } else if (phase === HEADER_DOWNSTREAM_PHASE) {
-      row.downstreamConversionCpuMs += cpuMs;
-      recordAttribution(row.downstreamAttribution, cpuMs);
-    } else {
-      addPhase(row.componentPhases, phase, cpuMs);
-      addPhase(this.headerComponentPhases, phase, cpuMs);
-    }
-  }
-
-  ingestProbeCache(record) {
-    profileString(record, "root_module", PROBE_CACHE_EVENT);
-    const moduleName = profileString(
-      record, "module_name", PROBE_CACHE_EVENT);
-    const cache = profileString(record, "cache", PROBE_CACHE_EVENT);
-    if (cache !== PERSISTENT_SUCCESS_CACHE) {
-      throw new BenchmarkError(
-        `${PROBE_CACHE_EVENT} field cache must be ${JSON.stringify(PERSISTENT_SUCCESS_CACHE)}`
-      );
-    }
-    const stage = profileString(record, "stage", PROBE_CACHE_EVENT);
-    if (!PROBE_CACHE_STAGES.has(stage)) {
-      throw new BenchmarkError(
-        `${PROBE_CACHE_EVENT} field stage must be baseline or candidate`
-      );
-    }
-    const hit = profileBoolean(record, "hit", PROBE_CACHE_EVENT);
-    profileString(record, "key", PROBE_CACHE_EVENT);
-    profileString(record, "path", PROBE_CACHE_EVENT);
-    let stageEntry = this.probeCacheStages.get(stage);
-    if (stageEntry === undefined) {
-      stageEntry = { stage, hits: 0, misses: 0 };
-      this.probeCacheStages.set(stage, stageEntry);
-    }
-    recordCacheRequest(stageEntry, hit);
-    this.probeCacheRecords += 1;
-    let moduleEntry = this.persistentProbeModules.get(moduleName);
-    if (moduleEntry === undefined) {
-      moduleEntry = { moduleName, hits: 0, misses: 0 };
-      this.persistentProbeModules.set(moduleName, moduleEntry);
-    }
-    recordCacheRequest(moduleEntry, hit);
-  }
-
-  ingestProbeSemantic(record) {
-    profileString(record, "root_module", PROBE_SEMANTIC_EVENT);
-    const moduleName = profileString(
-      record, "module_name", PROBE_SEMANTIC_EVENT, true);
-    const key = profileProbeKey(record, PROBE_SEMANTIC_EVENT);
-    profileString(record, "probe_kind", PROBE_SEMANTIC_EVENT);
-    const headerIdentity = profileString(
-      record, "header_identity", PROBE_SEMANTIC_EVENT, true);
-    const headerLabel = profileProbeHeaderLabel(record, PROBE_SEMANTIC_EVENT);
-    const outcome = profileEnum(
-      record, "outcome", PROBE_SEMANTIC_EVENT, PROBE_OUTCOMES);
-    const cacheTier = profileEnum(
-      record, "cache_tier", PROBE_SEMANTIC_EVENT, PROBE_CACHE_TIERS);
-    const repeated = profileBoolean(
-      record, "repeated", PROBE_SEMANTIC_EVENT);
-    const publication = profileEnum(
-      record, "publication", PROBE_SEMANTIC_EVENT, PROBE_PUBLICATIONS);
-
-    recordLogicalCounts(this.logicalProbes, key, repeated);
-    recordLogicalDimension(
-      this.logicalProbeOutcomes, outcome, key, repeated);
-    recordLogicalDimension(
-      this.logicalProbeTiers, cacheTier, key, repeated);
-    recordLogicalDimension(
-      this.logicalProbeRepetitions, repeated, key, repeated);
-    recordLogicalDimension(
-      this.logicalProbePublications, publication, key, repeated);
-    recordLogicalDimension(
-      this.logicalProbeModules, moduleName, key, repeated);
-    recordProbeHeaderLabel(
-      this.probeHeaderLabels, headerIdentity, headerLabel);
-    recordLogicalDimension(
-      this.logicalProbeHeaderContexts, headerIdentity, key, repeated);
-    this.semanticProbeRecords += 1;
-  }
-
-  ingestProbeExecution(record) {
-    profileString(record, "root_module", PROBE_EXECUTION_EVENT);
-    const moduleName = profileString(
-      record, "module_name", PROBE_EXECUTION_EVENT, true);
-    profileProbeKey(record, PROBE_EXECUTION_EVENT);
-    profileString(record, "probe_kind", PROBE_EXECUTION_EVENT);
-    const batchKind = profileEnum(
-      record, "batch_kind", PROBE_EXECUTION_EVENT, PROBE_BATCH_KINDS);
-    const headerIdentity = profileString(
-      record, "header_identity", PROBE_EXECUTION_EVENT, true);
-    const headerLabel = profileProbeHeaderLabel(record, PROBE_EXECUTION_EVENT);
-    const outcome = profileEnum(
-      record, "outcome", PROBE_EXECUTION_EVENT, PROBE_OUTCOMES);
-    const lookup = profileEnum(
-      record, "persistent_lookup", PROBE_EXECUTION_EVENT,
-      PROBE_PERSISTENT_LOOKUPS);
-    const publication = profileEnum(
-      record, "publication", PROBE_EXECUTION_EVENT, PROBE_PUBLICATIONS);
-    const started = profileBoolean(
-      record, "started", PROBE_EXECUTION_EVENT);
-    const wallMs = record.wall_ms === undefined
-      ? undefined
-      : profileMilliseconds(record, "wall_ms", PROBE_EXECUTION_EVENT);
-
-    recordProbeHeaderLabel(
-      this.probeHeaderLabels, headerIdentity, headerLabel);
-    recordPhysicalCounts(this.physicalProbes, started, wallMs);
-    recordPhysicalDimension(
-      this.physicalProbeOutcomes, outcome, started, wallMs);
-    recordPhysicalDimension(
-      this.physicalProbeBatchKinds, batchKind, started, wallMs);
-    recordPhysicalDimension(
-      this.physicalProbeLookups, lookup, started, wallMs);
-    recordPhysicalDimension(
-      this.physicalProbePublications, publication, started, wallMs);
-    recordPhysicalDimension(
-      this.physicalProbeModules, moduleName, started, wallMs);
-    recordPhysicalDimension(
-      this.physicalProbeHeaderContexts, headerIdentity, started, wallMs);
-    this.executionProbeRecords += 1;
-  }
-
   finish() {
-    if (this.traceRecords === 0) return undefined;
-    const moduleTotals = {
-      calls: 0,
-      selfCpuMs: 0,
-      parseCpuMs: 0,
-      checkCpuMs: 0,
-      otherCpuMs: 0,
-      normalizationCpuMs: 0,
-      attributedCpuMs: 0
-    };
-    const modules = [...this.modules.values()].map((source) => {
-      const attributedCpuMs = source.selfCpuMs + source.normalizationCpuMs;
-      moduleTotals.calls += source.calls;
-      moduleTotals.selfCpuMs += source.selfCpuMs;
-      moduleTotals.parseCpuMs += source.parseCpuMs;
-      moduleTotals.checkCpuMs += source.checkCpuMs;
-      moduleTotals.otherCpuMs += source.otherCpuMs;
-      moduleTotals.normalizationCpuMs += source.normalizationCpuMs;
-      moduleTotals.attributedCpuMs += attributedCpuMs;
-      return {
-        moduleName: source.moduleName,
-        filename: source.filename,
-        calls: source.calls,
-        selfCpuMs: roundMilliseconds(source.selfCpuMs),
-        parseCpuMs: roundMilliseconds(source.parseCpuMs),
-        checkCpuMs: roundMilliseconds(source.checkCpuMs),
-        otherCpuMs: roundMilliseconds(source.otherCpuMs),
-        inclusiveCpuMs: roundMilliseconds(source.inclusiveCpuMs),
-        normalizationCpuMs: roundMilliseconds(source.normalizationCpuMs),
-        attributedCpuMs: roundMilliseconds(attributedCpuMs),
-        ...firstReuseMetrics(
-          source.sourceAttribution, source.normalizationAttribution)
-      };
+    if (this.records === 0) return undefined;
+    const totals = { calls: 0, cachedCalls: 0, questions: 0, wallMs: 0 };
+    const modules = [...this.modules.values()].map((row) => {
+      totals.calls += row.calls;
+      totals.cachedCalls += row.cachedCalls;
+      totals.questions += row.questions;
+      totals.wallMs += row.wallMs;
+      return { ...row, wallMs: roundMilliseconds(row.wallMs) };
     }).sort((left, right) =>
-      right.attributedCpuMs - left.attributedCpuMs ||
-      compareProfileStrings(left.moduleName, right.moduleName) ||
-      compareProfileStrings(left.filename, right.filename));
-
-    const headerTotals = {
-      calls: 0,
-      processCpuMs: 0,
-      downstreamConversionCpuMs: 0,
-      attributedCpuMs: 0,
-      componentPhases: phaseRows(this.headerComponentPhases)
-    };
-    const headers = [...this.headers.values()].map((source) => {
-      const attributedCpuMs = source.processCpuMs +
-        source.downstreamConversionCpuMs;
-      headerTotals.calls += source.calls;
-      headerTotals.processCpuMs += source.processCpuMs;
-      headerTotals.downstreamConversionCpuMs +=
-        source.downstreamConversionCpuMs;
-      headerTotals.attributedCpuMs += attributedCpuMs;
-      return {
-        identity: source.identity,
-        header: source.header,
-        resolvedHeader: source.resolvedHeader,
-        calls: source.calls,
-        processCpuMs: roundMilliseconds(source.processCpuMs),
-        downstreamConversionCpuMs: roundMilliseconds(
-          source.downstreamConversionCpuMs),
-        attributedCpuMs: roundMilliseconds(attributedCpuMs),
-        ...firstReuseMetrics(
-          source.processAttribution, source.downstreamAttribution),
-        componentPhases: phaseRows(source.componentPhases)
-      };
-    }).sort((left, right) =>
-      right.attributedCpuMs - left.attributedCpuMs ||
-      compareProfileStrings(left.identity, right.identity));
-
-    let probeCaches;
-    if (this.probeCacheRecords > 0) {
-      const probeTotals = { hits: 0, misses: 0 };
-      const rows = [...this.probeCacheStages.values()].map((source) => {
-        probeTotals.hits += source.hits;
-        probeTotals.misses += source.misses;
-        return { stage: source.stage, ...cacheCounts(source) };
-      }).sort((left, right) =>
-        right.requests - left.requests ||
-        compareProfileStrings(left.stage, right.stage));
-      const modules = [...this.persistentProbeModules.values()]
-        .map((source) => ({
-          moduleName: source.moduleName,
-          ...cacheCounts(source)
-        })).sort((left, right) =>
-          right.requests - left.requests ||
-          compareProfileStrings(left.moduleName, right.moduleName));
-      probeCaches = {
-        rows,
-        totals: cacheCounts(probeTotals),
-        persistentSuccess: {
-          totals: cacheCounts(probeTotals),
-          ...(modules.length === 0 ? {} : { modules })
-        }
-      };
-    }
-
-    let probeTraces;
-    if (this.semanticProbeRecords > 0 || this.executionProbeRecords > 0) {
-      const repetitionRows = [...this.logicalProbeRepetitions]
-        .map(([repeated, source]) => ({
-          repeated,
-          ...logicalCounts(source)
-        })).sort((left, right) => Number(left.repeated) - Number(right.repeated));
-      probeTraces = {
-        logical: {
-          totals: logicalCounts(this.logicalProbes),
-          outcomes: logicalRows(this.logicalProbeOutcomes, "outcome"),
-          tiers: logicalRows(this.logicalProbeTiers, "cacheTier"),
-          repetitions: repetitionRows,
-          publications: logicalRows(
-            this.logicalProbePublications, "publication"),
-          modules: logicalRows(this.logicalProbeModules, "moduleName"),
-          headerContexts: logicalHeaderContextRows(
-            this.logicalProbeHeaderContexts, this.probeHeaderLabels)
-        },
-        physical: {
-          totals: physicalCounts(this.physicalProbes),
-          outcomes: physicalRows(this.physicalProbeOutcomes, "outcome"),
-          batchKinds: physicalRows(
-            this.physicalProbeBatchKinds, "batchKind"),
-          persistentLookups: physicalRows(
-            this.physicalProbeLookups, "persistentLookup"),
-          publications: physicalRows(
-            this.physicalProbePublications, "publication"),
-          modules: physicalRows(this.physicalProbeModules, "moduleName"),
-          headerContexts: physicalHeaderContextRows(
-            this.physicalProbeHeaderContexts, this.probeHeaderLabels)
-        }
-      };
-    }
-
-    for (const totals of [moduleTotals, headerTotals]) {
-      for (const [field, value] of Object.entries(totals)) {
-        if (field !== "calls" && field !== "componentPhases") {
-          totals[field] = roundMilliseconds(value);
-        }
-      }
-    }
-    return {
-      modules,
-      headers,
-      ...(probeCaches === undefined ? {} : { probeCaches }),
-      ...(probeTraces === undefined ? {} : { probeTraces }),
-      totals: {
-        modules: moduleTotals,
-        headers: headerTotals,
-        attributedCpuMs: roundMilliseconds(
-          moduleTotals.attributedCpuMs + headerTotals.attributedCpuMs)
-      }
-    };
+      right.wallMs - left.wallMs ||
+      compareProfileStrings(left.moduleName, right.moduleName));
+    totals.wallMs = roundMilliseconds(totals.wallMs);
+    return { cQueries: { modules, totals } };
   }
 }
 
@@ -1369,14 +725,13 @@ async function startServer(options) {
   if (environment.TITAN_LS_LUA_PATH === undefined ||
       environment.TITAN_LS_LUA_CPATH === undefined ||
       environment.TITAN_ROOT === undefined) {
-    // Benchmarks reserve TITAN_PREFIX for their probe cache, independently of
-    // the installed compiler selected by TITAN_ROOT or PATH discovery. The
-    // server needs TITAN_ROOT even when the Lua paths are explicit: header and
-    // Lua-source lookup comes from the installation root, not from a Lua path.
+    // The server loads its providers and reads target packs, headers and the
+    // query worker from TITAN_ROOT even when the Lua paths are explicit.
     const prefix = resolveTitanSdk({ prefix: environment.TITAN_ROOT,
       environment: compilerDiscoveryEnvironment(environment) });
     const luaRoot = path.join(prefix, "share", "lua", "5.5");
     environment.TITAN_ROOT ??= prefix;
+    environment.TITAN_PATH_0_7 ??= path.join(prefix, "lib", "titan", "0.7");
     environment.TITAN_LS_LUA_PATH ??= [
       path.join(luaRoot, "?.lua"), path.join(luaRoot, "?", "init.lua")
     ].join(";");

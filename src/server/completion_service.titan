@@ -34,7 +34,7 @@ end
 local record Prepared
   const snapshot: facts.Snapshot
   const range: source_text.Span
-  const volatile_headers: {bridge.CHeaderDependency}
+  const unwatched_headers: {bridge.CHeaderDependency}
   const hover_usable: boolean
 end
 
@@ -43,8 +43,10 @@ local record Ready
   const key: string
   const prefix: string
   const range: source_text.Span
-  const volatile_headers: {bridge.CHeaderDependency}
-  const validated_through: integer
+  -- Nothing reports a change to these, so every later request checks them
+  -- again; `validated_through` is the last request that has.
+  const unwatched_headers: {bridge.CHeaderDependency}
+  validated_through: integer
   const filename: string
   const session: integer
   const anchor: string
@@ -206,7 +208,6 @@ record Service
 end
 
 local const HOVER_DEBOUNCE_MS = 200
-local const MAX_RESTORATION_BYTES = 64 * 1024 * 1024
 
 local function empty(): dispatcher.SemanticOutcome
   return dispatcher.SemanticOutcome.result(lsp.completion_list_value(
@@ -254,7 +255,7 @@ end
 local function module_for(path: string, baseline: storage.Baseline,
                           paths: const {string}): string?
   local roots: {string} = {}
-  if baseline.configuration.source_roots ~= nil then roots = baseline.configuration.source_roots end
+  if baseline.source_roots ~= nil then roots = baseline.source_roots end
   local name? = discovery.find(path, baseline.projects, roots,
     baseline.include, baseline.exclude, paths, baseline.inactive_files, baseline.target)
   if name == nil then return nil end
@@ -341,63 +342,18 @@ local function Request:active_module(paths: const {string}):
   return bridge.ProjectModule(self.module_name, files), inputs
 end
 
-local function import_candidates(baseline: storage.Baseline): {facts.Candidate}
-  local result: {facts.Candidate} = {}
-  for index = 1, #baseline.modules do
-    local item = baseline.modules[index]
-    result[#result + 1] = facts.Candidate {
-      label = item.module_name,
-      lookup_domain = "module",
-      lookup_key = item.module_name,
-      kind = 9,
-      detail = "Titan module",
-      type_key = "",
-      scope_id = 0,
-      scope_depth = 0,
-      declaration_order = index,
-      available = true,
-      visibility = "public",
-      owner_key = "",
-      access_mode = "import",
-      documentation = item.documentation,
-    }
-  end
-  return result
-end
-
-local function completion_hovers(active: bridge.ProjectModule,
-    analysis: bridge.CompletionAnalysis, hole: bridge.CompletionHole?,
-    original: string): ({facts.Hover}, boolean)
-  if analysis.snapshot == nil then return {}, false end
-  if #analysis.snapshot.symbols > facts.MAX_HOVER_ROWS then return {}, false end
-  local prepared = semantic_features.prepare({active}, {analysis.snapshot}, async.yield)
-  local rows = prepared:completion_hovers(async.yield)
-  local result: {facts.Hover} = {}
-  local delta = 0
-  local analysis_finish = 0
-  if hole ~= nil then
-    delta = #hole.contents - #original
-    analysis_finish = hole.replace_finish + delta
-  end
+-- Hovers for an edited module come from a private analysis of its unsaved
+-- text with the saved project around it; the saved generation is untouched.
+local function completion_hovers(edited: bridge.EditedModule): ({facts.Hover}, boolean)
+  if #edited.snapshot.symbols > facts.MAX_HOVER_ROWS then return {}, false end
+  const prepared = semantic_features.prepare({edited.module}, {edited.snapshot}, async.yield)
+  const rows = prepared:completion_hovers(async.yield)
+  const result: {facts.Hover} = {}
   for index = 1, #rows do
     if index % 1024 == 0 then async.yield() end
-    local row = rows[index]
-    local first = row.byte_start
-    local finish = row.byte_finish
-    local include = true
-    if hole ~= nil and row.filename == hole.filename then
-      if first >= analysis_finish then
-        first = first - delta
-        finish = finish - delta
-      elseif finish > hole.replace_start then
-        -- The dummy token has no editor identity. Neither it nor any span
-        -- crossing its replacement may be mistaken for a real occurrence.
-        include = false
-      end
-    end
-    if include then
-      result[#result + 1] = facts.Hover(row.filename, first, finish, row.markdown)
-    end
+    const row = rows[index]
+    const range? = edited:editor_range(row.filename, row.byte_start, row.byte_finish)
+    if range then result[#result + 1] = facts.Hover(row.filename, range.first, range.finish, row.markdown) end
   end
   return result, true
 catch
@@ -406,9 +362,55 @@ catch
   return {}, false
 end
 
+-- An import string completes to any module the published project uses and to
+-- the whole standard library.
+local function import_candidates(baseline: storage.Baseline, standard: {string}, importer: string): {facts.Candidate}
+  const names: {string} = {}
+  const documentation: {string: string} = {}
+  for index = 1, #baseline.modules do
+    const name = baseline.modules[index].module_name
+    names[index] = name
+    documentation[name] = baseline.modules[index].documentation
+  end
+  for index = 1, #standard do names[#names + 1] = standard[index] end
+  const result: {facts.Candidate} = {}
+  const seen: {string: boolean} = {[importer] = true}
+  for index = 1, #names do
+    const name = names[index]
+    if not seen[name] then
+      seen[name] = true
+      result[#result + 1] = facts.Candidate {
+        label = name,
+        lookup_domain = "module",
+        lookup_key = name,
+        kind = 9,
+        detail = "module",
+        type_key = "",
+        scope_id = 0,
+        scope_depth = 0,
+        declaration_order = index,
+        available = true,
+        visibility = "public",
+        owner_key = "",
+        access_mode = "import",
+        documentation = documentation[name],
+      }
+    end
+  end
+  return result
+end
+
 local function Service:request_current(request: Request): boolean
   return not self.closed and request.generation >= self.minimum_saved_generation and
     self.buffers:current(request.capture)
+end
+
+local function headers_unchanged(headers: {bridge.CHeaderDependency}): boolean
+  local current = bridge.load():restat_c_header_dependencies(headers)
+  for index = 1, #headers do
+    if current[index].identity ~= headers[index].identity then return false end
+  end
+  return true
 end
 
 local function Service:prepare(request: Request): Prepared?
@@ -429,24 +431,9 @@ local function Service:prepare(request: Request): Prepared?
   end
   request.baseline = self.baseline
   local reusable? = self.ready
-  if not request.hover_only and reusable ~= nil and reusable.key == request.key and #reusable.volatile_headers > 0 then
-    local validator = bridge.load()
-    validator:configure(request.baseline.configuration)
-    local _, changed = validator:restat_c_header_dependencies(reusable.volatile_headers)
-    if not changed and self:request_current(request) and
-        self.store:current_generation(request.generation) and self:request_current(request) then
-      self.ready = Ready {
-        id = reusable.id,
-        key = reusable.key,
-        prefix = reusable.prefix,
-        range = reusable.range,
-        volatile_headers = reusable.volatile_headers,
-        validated_through = self.requests,
-        filename = reusable.filename,
-        session = reusable.session,
-        anchor = reusable.anchor,
-        generation = reusable.generation,
-      }
+  if not request.hover_only and reusable ~= nil and reusable.key == request.key then
+    if headers_unchanged(reusable.unwatched_headers) then
+      reusable.validated_through = self.requests
       return nil
     end
     if not self:request_current(request) then return nil end
@@ -461,139 +448,38 @@ local function Service:prepare(request: Request): Prepared?
   local coordinates = source_text.coordinate_index(capture.document.text)
   local caret? = coordinates:offset_for_position(capture.position)
   if caret == nil then return nil end
-  local hole: bridge.CompletionHole? = nil
-  local range = source_text.Span(capture.position, capture.position)
-  if not request.hover_only then
-    hole = bridge.prepare_completion(capture.document.path, capture.document.text, caret)
-    if hole == nil then return nil end
-    local replacement? = coordinates:span_for_offsets(hole.replace_start, hole.replace_finish)
-    if replacement == nil then return nil end
-    range = replacement
-  end
   local active?, inputs = request:active_module(paths)
   if active == nil then return nil end
-  if hole ~= nil then
-    for index = 1, #active.files do
-      if active.files[index].filename == capture.document.path then
-        active.files[index] = bridge.SourceFile(capture.document.path, hole.contents)
-      end
+  const compiler = bridge.load()
+  local range = source_text.Span(capture.position, capture.position)
+  local first, finish, prefix, quality = caret, caret, "", "complete"
+  local candidates: {facts.Candidate} = {}
+  local hovers: {facts.Hover}? = nil
+  local hover_usable = false
+  local unwatched_headers: {bridge.CHeaderDependency} = {}
+  if not request.hover_only then
+    const completion? = compiler:complete(request.baseline.projects, active, capture.document.path, caret)
+    if completion == nil then return nil end
+    const replacement? = coordinates:span_for_offsets(completion.replace_start, completion.replace_finish)
+    if replacement == nil then return nil end
+    range = replacement
+    first, finish = completion.replace_start, completion.replace_finish
+    prefix = strings.sub(capture.document.text, first + 1, caret)
+    quality = completion.quality
+    candidates = completion.candidates
+    unwatched_headers = self.store:unwatched_headers(module_name, completion.headers)
+    if completion.import_context then
+      candidates = import_candidates(request.baseline, compiler:standard_modules(), request.module_name)
+      quality = "complete"
     end
   end
-  local result = bridge.CompletionAnalysis("complete", "source", {}, {})
-  local volatile_headers: {bridge.CHeaderDependency} = {}
-  if hole ~= nil and hole.kind == "import" then
-    result = bridge.CompletionAnalysis("complete", "import", import_candidates(request.baseline), {})
-  else
-    local compiler = bridge.load()
-    compiler:configure(request.baseline.configuration)
-    -- Writes are intentionally private and disposable. Persisted C entries
-    -- are read only from this saved generation; pending watcher caches never
-    -- enter an unsaved analysis and native probe persistence is disabled.
-    compiler:configure_cache(
-      function (kind: string, key: string): (string?, {bridge.CHeaderDependency}?)
-        return self.store:read_saved_cache(request.baseline.generation, kind, key)
-      end,
-      function (_kind: string, _key: string, _payload: string, _inputs: {bridge.CHeaderDependency}) end,
-      function (_kind: string, _key: string, _inputs: {bridge.CHeaderDependency}): boolean return false end)
-    local restoration: {bridge.ProjectModule} = {}
-    local payloads: {bridge.ProjectPayload} = {}
-    local projects: {bridge.ProjectModule} = {active}
-    local binaries: {bridge.CompletionBinary} = {}
-    local captured_headers: {bridge.CHeaderDependency} = {}
-    local dependencies? = bridge.completion_dependencies(active)
-    if dependencies == nil then return nil end
-    local needed: {string: boolean} = {}
-    for index = 1, #dependencies do needed[dependencies[index]] = true end
-    local expanded = true
-    while expanded do
-      expanded = false
-      for index = 1, #request.baseline.modules do
-        local module = request.baseline.modules[index]
-        if needed[module.module_name] then
-          for import_index = 1, #module.imports do
-            local dependency = module.imports[import_index].module_name
-            if not needed[dependency] then needed[dependency] = true; expanded = true end
-          end
-        end
-      end
-    end
-    local bytes = 0
-    for index = 1, #request.baseline.modules do
-      local module = request.baseline.modules[index]
-      if module.module_name ~= request.module_name then
-        if module.provenance == "project" or module.provenance == "external" then
-          if needed[module.module_name] then
-            local payload? = self.store:read_descriptor(request.baseline.generation, module.module_name)
-            if payload ~= nil then
-              if payload.header_inputs ~= nil then
-                for header_index = 1, #payload.header_inputs do
-                  captured_headers[#captured_headers + 1] = payload.header_inputs[header_index]
-                end
-              end
-              bytes = bytes + #payload.payload
-              if bytes > MAX_RESTORATION_BYTES then return nil end
-              local files: {bridge.SourceFile} = {}
-              for file_index = 1, #module.source_files do
-                files[file_index] = bridge.SourceFile(module.source_files[file_index], "")
-              end
-              if #files > 0 then
-                restoration[#restoration + 1] = bridge.ProjectModule(module.module_name, files)
-                payloads[#payloads + 1] = payload
-              end
-            end
-          end
-        elseif module.public_interface ~= "" then
-          binaries[#binaries + 1] = bridge.CompletionBinary {
-            module_name = module.module_name,
-            serialized = module.public_interface,
-            kind = module.provenance,
-            filename = module.main_file,
-          }
-        end
-      end
-    end
-    for index = 1, #request.baseline.projects do
-      local project = request.baseline.projects[index]
-      if project.module_name ~= request.module_name then projects[#projects + 1] = project end
-    end
-    compiler:restore_projects(restoration, payloads)
-    local headers? = self.store:read_header_inputs(request.baseline.generation, request.module_name)
-    if headers == nil then return nil end
-    for index = 1, #headers do captured_headers[#captured_headers + 1] = headers[index] end
-    local _, changed = compiler:restat_c_header_dependencies(captured_headers)
-    if changed then return nil end
-    result = compiler:analyze_completion(request.module_name, projects, {}, hole, headers, binaries)
-    if result.observed_headers ~= nil then
-      for index = 1, #result.observed_headers do
-        local observed = result.observed_headers[index]
-        local captured = false
-        for saved_index = 1, #captured_headers do
-          local saved = captured_headers[saved_index]
-          if saved.kind:code() == observed.kind:code() and saved.path == observed.path then
-            captured = true
-            if saved.identity ~= observed.identity then return nil end
-          end
-        end
-        -- Unsaved code may introduce a new explicit header. It is not part of
-        -- the saved watch inventory yet, so later requests must prepare again.
-        if not captured then volatile_headers[#volatile_headers + 1] = observed end
-      end
-      local _, changed_observed = compiler:restat_c_header_dependencies(result.observed_headers)
-      if changed_observed then return nil end
-    end
-    local _, changed_after = compiler:restat_c_header_dependencies(captured_headers)
-    if changed_after then return nil end
+  const edited? = compiler:analyze_edited(request.baseline.projects, active,
+    bridge.EditedRange(capture.document.path, first, finish))
+  -- A hover outlives this request, so it cannot rest on an unwatched header.
+  if edited and #self.store:unwatched_headers(module_name, edited.headers) == 0 then
+    hovers, hover_usable = completion_hovers(edited)
   end
   if not self.buffers:current(capture) then return nil end
-  local first = caret
-  local finish = caret
-  local prefix = ""
-  if hole ~= nil then
-    first = hole.replace_start
-    finish = hole.replace_finish
-    prefix = hole.prefix
-  end
-  local hovers, usable = completion_hovers(active, result, hole, capture.document.text)
   return Prepared(
     facts.Snapshot {
       id = request.key,
@@ -608,13 +494,12 @@ local function Service:prepare(request: Request): Prepared?
       replace_start = first,
       replace_finish = finish,
       prefix = prefix,
-      quality = result.quality,
+      quality = quality,
       inputs = inputs,
-      scopes = result.scopes,
-      candidates = result.candidates,
+      candidates = candidates,
       hovers = hovers,
     },
-    range, volatile_headers, usable)
+    range, unwatched_headers, hover_usable)
 end
 
 local function Service:run(): nil
@@ -649,9 +534,6 @@ local function Service:run(): nil
           case async.join(task)
           when succeeded(prepared) then
             if prepared ~= nil and current() then
-              -- Unsaved-only headers have no watcher-owned freshness. A later
-              -- hover does not run compiler probes, so these facts cannot be
-              -- retained as an exact hover context between completion requests.
               local existing? = self.hover_context
               local previous_id: string? = nil
               if existing ~= nil then previous_id = existing.id end
@@ -660,7 +542,7 @@ local function Service:run(): nil
                 existing.module_name == prepared.snapshot.module_name
               -- The writer can commit before this waiter resumes. An intervening
               -- edit must not let the resumed waiter install its old capture.
-              if not keep_source and prepared.hover_usable and #prepared.volatile_headers == 0 and current() and
+              if not keep_source and prepared.hover_usable and current() and
                   self.store:publish_hover(prepared.snapshot, current, previous_id) and current() then
                 self.hover_context = hover_context(prepared.snapshot, request.capture, request.hover_only)
               end
@@ -673,7 +555,7 @@ local function Service:run(): nil
                   key = request.key,
                   prefix = prepared.snapshot.prefix,
                   range = prepared.range,
-                  volatile_headers = prepared.volatile_headers,
+                  unwatched_headers = prepared.unwatched_headers,
                   validated_through = self.requests,
                   filename = request.capture.document.path,
                   session = request.capture.document.session,
@@ -717,8 +599,8 @@ local function Service:schedule_hover()
     if generation <= 0 then return nil end
     self.requests = self.requests + 1
     local key = "hover:" .. generation .. ":" .. capture.epoch .. ":" .. self.requests
-    -- Explicit completion remains the foreground request. Its preparation can
-    -- finish first; source analysis then fills the hole with actual editor text.
+    -- Explicit completion remains the foreground request; a hover request
+    -- analyzes the actual editor text after it.
     self.pending_hover = Request {
       capture = capture,
       generation = generation,
@@ -776,7 +658,7 @@ end
 
 local function Ready:valid_for(request: Request): boolean
   return self.key == request.key and
-    (#self.volatile_headers == 0 or self.validated_through >= request.sequence)
+    (#self.unwatched_headers == 0 or self.validated_through >= request.sequence)
 end
 
 local function encode(selected: facts.Selection, range: source_text.Span,
@@ -930,7 +812,7 @@ function Service:hover(capture: buffers.Capture): dispatcher.SemanticOutcome?
     if outcome ~= nil then return outcome end
     -- An accepted artifact may change while the lookup waits for SQL. Retained
     -- original rows cover that handoff; retry once also finds a newly available
-    -- occurrence that was absent from the previous completion-hole snapshot.
+    -- occurrence that was absent from the previous hover snapshot.
     if self.hover_context == context then return nil end
   end
   return nil

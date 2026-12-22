@@ -797,13 +797,6 @@ function test_project_graph_reopens_metadata_and_restores_only_clean_project_han
       "missing-provider incoming edge did not persist")
     test.assert(hydrated:project_ast("folder") == nil,
       "reopening metadata fabricated a live compiler graph")
-    local revision = stores.scalar_integer(read.connection,
-      "SELECT revision FROM main.graph_modules WHERE name='folder'")
-    test.assert(hydrated:accepts_project_manifest("folder", revision) and
-      not hydrated:accepts_project_manifest("external", 0) and
-      not hydrated:accepts_project_manifest("interrupted", 0) and
-      hydrated:project_ast("folder") == nil,
-      "manifest restoration admitted unfinished work or fabricated a body")
   end)
 end
 
@@ -879,46 +872,5 @@ function test_project_graph_timestamp_refresh_preserves_semantic_work_and_rollba
     test.assert(cache:observe_project("main", {
       graph.FileStamp.new("main.titan", 3, 4, 3, "content", "replacement")}).changed,
       "physical replacement was hidden by an equal timestamp and content digest")
-  end)
-end
-
-function test_project_graph_manifest_revision_rejects_replaced_or_unfinished_work(
-    _context: test.Context)
-  test_runtime.run(function ()
-    local store = stores.open(":memory:")
-    defer store:close()
-    local access = store:acquire()
-    defer access:release()
-    local cache = graph.create<|TestAst|>(access.connection)
-    cache:observe_project("main", {stamp("main.titan", 1)})
-    commit(cache, "main", manifest("public", "source"), {}, "first")
-    local revision = stores.scalar_integer(access.connection,
-      "SELECT revision FROM main.graph_modules WHERE name='main'")
-    local generation = cache:generation()
-    local rejected = not cache:accepts_project_manifest("main", revision + 1)
-    local first? = cache:project_ast("main")
-    test.assert(rejected and first ~= nil and first.label == "first" and
-      cache:accepts_project_manifest("main", revision) and
-      cache:generation() == generation,
-      "manifest acceptance changed SQL state or admitted the wrong revision")
-    cache:release_project_snapshots()
-    test.assert(cache:project_ast("main") == nil and
-      cache:accepts_project_manifest("main", revision) and
-      cache:generation() == generation and #cache:dirty_modules() == 0,
-      "releasing published bodies discarded clean module metadata")
-    cache:invalidate_project("main")
-    test.assert(not cache:accepts_project_manifest("main", revision),
-      "manifest restoration admitted invalidated work")
-    cache:remove_module("main")
-    cache:observe_project("main", {stamp("main.titan", 1)})
-    commit(cache, "main", manifest("public", "source"), {}, "replacement")
-    local stale = not cache:accepts_project_manifest("main", revision)
-    local replacement? = cache:project_ast("main")
-    test.assert(stale and replacement ~= nil and replacement.label == "replacement",
-      "delayed restoration accepted a recreated module's earlier payload")
-    cache:upsert_external_source("external", {stamp("external.titan", 1)},
-      manifest("external", "external"), {})
-    test.assert(not cache:accepts_project_manifest("external", 0),
-      "manifest restoration admitted external module state")
   end)
 end

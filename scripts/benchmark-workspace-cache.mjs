@@ -10,6 +10,7 @@ import {
 import * as os from "node:os";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
+import { DatabaseSync } from "node:sqlite";
 import { finished } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { aggregateColdProfile } from "./benchmark-server.mjs";
@@ -27,27 +28,25 @@ function usage() {
   --server PATH       Native executable (default: bin/titan-language-server)
   --root PATH         Idle workspace to measure (default: this repository)
   --file PATH         Query and comment-edit target, relative to root
-  --module NAME       Expected module for the source edit (default: server.compiler_io)
+  --module NAME       Expected module for the source edit (default: server.project_loader)
   --header PATH       Repository header to comment-edit before a third process
   --marker TEXT       Unique source text containing --symbol
   --symbol TEXT       Symbol inside the marker
   --output PATH       New evidence directory (required)
   --timeout-ms N      Deadline per startup/edit (default: 1800000)
   --queries N         Samples per feature and phase (default: 5)
-  --python PATH       Python 3 for exact timestamp restore and read-only SQL
   --startup-only      Measure cold and unchanged restart without comment edits
   --keep-database     Retain the measured database in the evidence directory
   --help              Show this help
 
 Runs cold startup, unchanged restart, one saved source comment edit, and
 startup after a header comment edit with a changed mtime. With --startup-only,
-run just the cold and unchanged restart processes. Measures SQL readiness,
-background restoration completion, and query latency throughout restoration.
+run just the cold and unchanged restart processes. Measures SQL readiness and
+ready-state query latency.
 Temporarily moves aside an existing .titan-ls and restores it afterward.
-Restores the target's original bytes and nanosecond atime/mtime in finally.
-Each run retains a fresh format-2 probe cache under OUTPUT/probe-prefix, shared
-by all measured processes and excluded from workspace database byte totals.
-TITAN_PROBE_CACHE_DISABLE=1 is rejected; compiler discovery keeps its real prefix.
+Restores the target's original bytes and nanosecond atime/mtime in finally with
+GNU touch, and inspects the closed database read-only with node:sqlite.
+C-header query answers are memoized only inside each server process.
 Do not run concurrently with another server or source edits in that workspace.
 Trace logging is always enabled; OS page caches are not flushed.`;
 }
@@ -55,17 +54,16 @@ Trace logging is always enabled; OS page caches are not flushed.`;
 function parseArguments(arguments_) {
   const options = {
     server: path.join(REPOSITORY, "bin/titan-language-server"), root: REPOSITORY,
-    file: "src/server/compiler_io.titan", moduleName: "server.compiler_io",
-    marker: "return same_lstat_identity(left as LstatIdentity, right as LstatIdentity)",
-    symbol: "same_lstat_identity", header: "src/server/compiler_io_clock.h",
-    timeoutMs: 1_800_000, queries: 5, python: "python3",
+    file: "src/server/project_loader.titan", moduleName: "server.project_loader",
+    marker: 'phase("inventory", cpu, wall)', symbol: "phase", header: "src/server/compiler_io_clock.h",
+    timeoutMs: 1_800_000, queries: 5,
     keepDatabase: false, startupOnly: false
   };
   const fields = new Map([
     ["--server", "server"], ["--root", "root"], ["--file", "file"], ["--header", "header"],
     ["--module", "moduleName"],
     ["--marker", "marker"], ["--symbol", "symbol"], ["--output", "output"],
-    ["--timeout-ms", "timeoutMs"], ["--queries", "queries"], ["--python", "python"]
+    ["--timeout-ms", "timeoutMs"], ["--queries", "queries"]
   ]);
   for (let index = 0; index < arguments_.length; index += 1) {
     const flag = arguments_[index];
@@ -91,13 +89,19 @@ function parseArguments(arguments_) {
   return options;
 }
 
-function python(options, source, arguments_ = []) {
-  const result = spawnSync(options.python, ["-E", "-c", source, ...arguments_], {
-    encoding: "utf8", maxBuffer: 16 * 1024 * 1024
-  });
-  assert.equal(result.status, 0,
-    `Python helper failed: ${result.error?.message ?? result.stderr}`);
-  return result.stdout;
+// Node's utimes rounds through double seconds; GNU touch sets exact
+// nanosecond timestamps (`@SECONDS.NANOSECONDS`).
+function touchTimestamp(nanoseconds) {
+  const value = BigInt(nanoseconds);
+  return `@${value / 1_000_000_000n}.${String(value % 1_000_000_000n).padStart(9, "0")}`;
+}
+
+function setTimes(filename, atimeNs, mtimeNs) {
+  for (const [flag, value] of [["-a", atimeNs], ["-m", mtimeNs]]) {
+    const result = spawnSync("touch", ["-c", flag, "-d", touchTimestamp(value), "--", filename],
+      { encoding: "utf8" });
+    assert.equal(result.status, 0, `touch failed: ${result.error?.message ?? result.stderr}`);
+  }
 }
 
 async function exists(filename) {
@@ -120,86 +124,24 @@ async function futureRealpath(filename) {
   return path.join(await realpath(existing), ...missing);
 }
 
-async function probeCacheConfiguration(options, inherited = process.env) {
-  assert.notEqual(inherited.TITAN_PROBE_CACHE_DISABLE, "1",
-    "TITAN_PROBE_CACHE_DISABLE=1 prevents a cache-enabled benchmark; unset it before measuring");
-  // TITAN_PREFIX selects probe storage in benchmark invocations. Discover the
-  // actual SDK separately unless the caller already selected its Titan root.
+async function sdkConfiguration(inherited = process.env) {
   const titanRoot = await realpath(inherited.TITAN_ROOT || resolveTitanSdk({
     environment: compilerDiscoveryEnvironment(inherited)
   }));
   assert.ok((await stat(titanRoot)).isDirectory(), "the actual Titan installation must be a directory");
-  const prefix = path.join(options.output, "probe-prefix");
-  assert.ok(path.isAbsolute(prefix), "the private probe prefix must be absolute");
-  return {
-    prefix, directory: path.join(prefix, "var/cache/titan-probes/2"), format: 2,
-    key: "SHA-256 of exact raw C source", titanRoot,
-    sharedAcrossProcesses: true, retained: true, excludedFromDatabaseBytes: true,
-    inheritedEnvironment: Object.fromEntries([
-      "TITAN_PREFIX", "TITAN_ROOT", "TITAN_PROBE_CACHE_DISABLE", "TITAN_PROBE_CACHE_IDENTITY"
-    ].map((name) => [name, inherited[name] ?? null]))
-  };
+  return { titanRoot };
 }
 
-function benchmarkEnvironment(probeCache, inherited = process.env) {
-  assert.notEqual(inherited.TITAN_PROBE_CACHE_DISABLE, "1",
-    "TITAN_PROBE_CACHE_DISABLE changed to 1 before process launch");
-  const luaRoot = path.join(probeCache.titanRoot, "share/lua/5.5");
-  const environment = { ...inherited,
-    TITAN_PREFIX: probeCache.prefix, TITAN_ROOT: probeCache.titanRoot,
+function benchmarkEnvironment(sdk, inherited = process.env) {
+  const luaRoot = path.join(sdk.titanRoot, "share/lua/5.5");
+  const environment = { ...inherited, TITAN_ROOT: sdk.titanRoot,
+    TITAN_PATH_0_7: path.join(sdk.titanRoot, "lib/titan/0.7"),
     TITAN_LS_LUA_PATH: inherited.TITAN_LS_LUA_PATH ?? `${luaRoot}/?.lua;${luaRoot}/?/init.lua`,
-    TITAN_LS_LUA_CPATH: inherited.TITAN_LS_LUA_CPATH ?? path.join(probeCache.titanRoot,
+    TITAN_LS_LUA_CPATH: inherited.TITAN_LS_LUA_CPATH ?? path.join(sdk.titanRoot,
       "lib", "lua", "5.5", process.platform === "win32" ? "?.dll" : "?.so"),
     TITAN_LANGUAGE_SERVER_LOG_LEVEL: "trace" };
-  // Raw-source probe keys have no namespace. The supported prefix changes only
-  // the disk-cache location and must not replace compiler installation discovery.
-  delete environment.TITAN_PROBE_CACHE_IDENTITY;
+  delete environment.TITAN_PREFIX;
   return environment;
-}
-
-async function probeCacheEvidence(records, probeCache, requireColdLookups = false) {
-  assert.equal(await futureRealpath(probeCache.directory), probeCache.directory,
-    "private probe cache may not traverse symlinks");
-  const paths = new Set();
-  let hits = 0;
-  let misses = 0;
-  for (const record of records) {
-    if (record.event !== "compiler.c_probe.cache") continue;
-    assert.equal(typeof record.key, "string", "probe cache trace omitted its raw-source key");
-    assert.match(record.key, /^[a-f0-9]{64}$/, "probe cache key must be a raw-source SHA-256 digest");
-    assert.equal(record.path, path.join(probeCache.directory, `${record.key}.result`),
-      "probe cache lookup escaped the controlled format-2 directory");
-    assert.equal(typeof record.hit, "boolean", "probe cache trace omitted hit/miss evidence");
-    paths.add(record.path);
-    if (record.hit) hits += 1; else misses += 1;
-  }
-  if (requireColdLookups) assert.ok(misses > 0,
-    "cold startup recorded no private probe-cache miss; cache-enabled cold storage was not demonstrated");
-  return { directory: probeCache.directory, format: probeCache.format,
-    observedRecords: hits + misses, uniquePaths: paths.size, hits, misses,
-    allObservedPathsControlled: true };
-}
-
-async function probeCacheSizes(probeCache) {
-  let files = 0;
-  let totalBytes = 0;
-  async function visit(directory) {
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      const filename = path.join(directory, entry.name);
-      assert.ok(!entry.isSymbolicLink(), "retained probe cache contains a symlink");
-      if (entry.isDirectory()) await visit(filename);
-      else {
-        assert.ok(entry.isFile(), "retained probe cache contains a non-file entry");
-        files += 1;
-        totalBytes += (await stat(filename)).size;
-      }
-    }
-  }
-  assert.equal(await realpath(probeCache.prefix), probeCache.prefix,
-    "private probe prefix may not traverse symlinks");
-  await visit(probeCache.prefix);
-  return { prefix: probeCache.prefix, directory: probeCache.directory, format: probeCache.format,
-    files, totalBytes, retained: true, excludedFromDatabaseBytes: true };
 }
 
 async function savedInput(root, configured, subject) {
@@ -214,8 +156,7 @@ async function savedInput(root, configured, subject) {
 }
 
 function restoreTimes(options, input) {
-  python(options, "import os,sys; os.utime(sys.argv[1], ns=(int(sys.argv[2]),int(sys.argv[3])))",
-    [input.filename, String(input.metadata.atimeNs), String(input.metadata.mtimeNs)]);
+  setTimes(input.filename, input.metadata.atimeNs, input.metadata.mtimeNs);
 }
 
 function inputEvidence(input) {
@@ -272,7 +213,9 @@ async function validate(options) {
   const cacheMetadata = await exists(cache);
   assert.ok(cacheMetadata === undefined || cacheMetadata.isDirectory(),
     ".titan-ls must be absent or a direct directory");
-  python(options, "import os, sqlite3; assert hasattr(os.stat_result, 'st_mtime_ns')");
+  const touchVersion = spawnSync("touch", ["--version"], { encoding: "utf8" });
+  assert.ok(touchVersion.status === 0 && /GNU coreutils/.test(touchVersion.stdout),
+    "nanosecond timestamp restoration requires GNU coreutils touch");
   const tickResult = spawnSync("getconf", ["CLK_TCK"], { encoding: "utf8" });
   const ticks = Number(tickResult.stdout?.trim());
   assert.ok(tickResult.status === 0 && Number.isSafeInteger(ticks) && ticks > 0,
@@ -371,7 +314,7 @@ class Session {
   }
 }
 
-async function queries(session, target, count, observeSample) {
+async function queries(session, target, count) {
   const result = {};
   for (const operation of ["hover", "definition", "references", "foldingRange"]) {
     const params = { textDocument: { uri: target.uri } };
@@ -381,9 +324,7 @@ async function queries(session, target, count, observeSample) {
     let responseDigest;
     let firstResult;
     for (let index = 0; index < count; index += 1) {
-      const requestedAt = performance.now();
       const response = await session.request(`textDocument/${operation}`, params);
-      observeSample?.(operation,response.latencyMs,requestedAt);
       assert.notEqual(response.result, null, `${operation} returned no data at benchmark target`);
       if (operation === "hover") assert.ok(response.result.contents, "hover omitted its contents");
       if (operation === "definition") {
@@ -414,40 +355,22 @@ function recordsFromLog(contents) {
     .map((line) => JSON.parse(line.slice(PREFIX.length)));
 }
 
+// Every analysis pass names the dirty modules it hands to the compiler, and
+// every Clang query-worker call names the module whose C imports it answers.
 function workSummary(records) {
-  const profiles = records.filter((record) => record.event === "compiler.source_module.profile");
-  // Cached dependency visits also emit profiles, with zero parse/check CPU.
-  // Keep those visits visible without calling them source analysis work.
-  const parsed = profiles.filter((record) => record.parse_cpu_ms > 0);
-  const checked = profiles.filter((record) => record.check_cpu_ms > 0);
-  const phases = records.filter((record) => record.event === "compiler.c_header.phase");
-  const latest = records.filter((record) => record.event === "compiler.cache.stats").at(-1);
-  const outcomeCounts = {};
-  for (const record of phases) {
-    const key = `${record.phase}:${record.outcome}`;
-    outcomeCounts[key] = (outcomeCounts[key] ?? 0) + 1;
-  }
-  const parseCpuMs = profiles.reduce((sum, record) => sum + record.parse_cpu_ms, 0);
-  const checkCpuMs = profiles.reduce((sum, record) => sum + record.check_cpu_ms, 0);
+  const passes = records.filter((record) => record.event === "analysis.start");
+  const headerCalls = records.filter((record) => record.event === "compiler.c_query");
   return {
-    analysisCalls: records.filter((record) => record.event === "compiler.analysis.start").length,
-    sourceProfileCalls: profiles.length,
-    sourceModules: [...new Set(profiles.map((record) => record.module_name))].sort(),
-    sourceParseCalls: parsed.length,
-    sourceCheckCalls: checked.length,
-    parsedSourceModules: [...new Set(parsed.map((record) => record.module_name))].sort(),
-    checkedSourceModules: [...new Set(checked.map((record) => record.module_name))].sort(),
-    parseCpuMs: round(parseCpuMs), checkCpuMs: round(checkCpuMs),
-    preprocessingCalls: phases.filter((record) => record.phase === "preprocessing").length,
-    headerParseCalls: phases.filter((record) => record.phase === "c_parse").length,
-    ffiConversionCalls: phases.filter((record) => record.phase === "downstream_ffi_conversion" && record.outcome === "complete").length,
-    ffiReplayHits: phases.filter((record) => record.phase === "downstream_ffi_conversion" && record.outcome === "cache_hit").length,
-    headerPhaseOutcomes: outcomeCounts,
-    cacheStats: latest ?? null,
-    inventoryValidation: records.filter((record) => record.event === "cache.inventory.validation"),
-    restoredProjects: records.filter((record) => record.event === "cache.projects.restore"),
-    restorationStarts: records.filter((record) => record.event === "cache.projects.restoration_start"),
-    encodedProjects: records.filter((record) => record.event === "cache.projects.encode"),
+    analysisCalls: passes.length,
+    analyzedModuleCount: passes.reduce((sum, record) => sum + record.dirty_modules.count, 0),
+    analyzedModules: [...new Set(passes.flatMap((record) => record.dirty_modules.sample))].sort(),
+    analyzedModulesTruncated: passes.some((record) => record.dirty_modules.truncated),
+    analysisCpuMs: round(records.filter((record) => record.event === "analysis.complete")
+      .reduce((sum, record) => sum + record.cpu_ms, 0)),
+    headerQueryCalls: headerCalls.filter((record) => !record.cached).length,
+    headerQueryMemoHits: headerCalls.filter((record) => record.cached).length,
+    headerQueryModules: [...new Set(headerCalls.filter((record) => !record.cached)
+      .map((record) => record.module))].sort(),
     startupPhases: records.filter((record) => record.event === "cache.startup.phase"),
     sourceScans: records.filter((record) => record.event === "project.scan.complete"),
     fallbackEvents: records.filter((record) => record.event === "cache.memory_fallback"),
@@ -456,68 +379,29 @@ function workSummary(records) {
 }
 
 function assertWarmReuse(work) {
-  for (const name of ["analysisCalls", "sourceProfileCalls", "sourceParseCalls", "sourceCheckCalls",
-    "preprocessingCalls", "headerParseCalls", "ffiConversionCalls", "ffiReplayHits"]) {
+  for (const name of ["analysisCalls", "headerQueryCalls", "headerQueryMemoHits"]) {
     assert.equal(work[name], 0, `unchanged restart performed ${name}`);
   }
-  assert.ok(work.cacheStats, "unchanged restart omitted compiler cache counters");
-  assert.equal(work.restoredProjects.length,0,"warm SQL readiness waited for project restoration");
-  assert.equal(work.restorationStarts.length,0,"project restoration began before warm SQL readiness");
-  assert.equal(work.inventoryValidation.length,1,"warm inventory counters were not recorded once");
-  for (const field of ["reads","hashes"]) {
-    assert.equal(work.inventoryValidation[0][field],0,`warm inventory performed ${field}`);
-  }
-  assert.ok(work.sourceScans.length > 0,"warm validation omitted source scan counters");
+  assert.ok(work.sourceScans.length > 0, "warm validation omitted source scan counters");
   for (const scan of work.sourceScans) {
-    for (const field of ["source_content_reads","source_content_hashes",
-      "external_content_reads","external_content_hashes"]) {
-      assert.equal(scan[field],0,`unchanged validation performed ${field}`);
+    for (const field of ["source_content_reads", "source_content_hashes",
+      "external_content_reads", "external_content_hashes"]) {
+      assert.equal(scan[field], 0, `unchanged validation performed ${field}`);
     }
   }
-  for (const field of ["header_file_reads","header_file_hashes"]) {
-    assert.equal(work.cacheStats[field],0,`unchanged header validation performed ${field}`);
-  }
-  for (const name of ["header_misses", "conversion_lookups", "conversion_hits", "conversion_misses"]) {
-    assert.equal(work.cacheStats[name], 0, `unchanged restart reported ${name}`);
-  }
-  assert.equal(work.encodedProjects.reduce((sum, record) => sum + record.modules, 0), 0,
-    "unchanged restart re-encoded project payloads");
 }
 
 function assertImporterReuse(work, moduleName) {
   assert.equal(work.analysisCalls, 1, "source comment edit started more than one compiler analysis");
-  assert.equal(work.sourceParseCalls, 1, "source comment edit did not parse exactly its own module");
-  assert.equal(work.sourceCheckCalls, 1, "source comment edit did not check exactly its own module");
-  assert.deepEqual(work.parsedSourceModules, [moduleName], "source edit parsed another module");
-  assert.deepEqual(work.checkedSourceModules, [moduleName], "source edit checked another module");
-  for (const name of ["preprocessingCalls", "headerParseCalls", "ffiConversionCalls"]) {
-    assert.equal(work[name], 0, `source comment edit performed ${name}`);
-  }
-  assert.ok(work.ffiReplayHits > 0, "source comment edit did not replay a persisted FFI conversion");
-  assert.ok(work.cacheStats, "source comment edit omitted compiler cache counters");
-  assert.equal(work.cacheStats.header_misses, 0, "source comment edit missed its cached header graph");
-  assert.equal(work.cacheStats.conversion_misses, 0, "source comment edit missed its cached FFI conversion");
-  assert.equal(work.encodedProjects.reduce((sum, record) => sum + record.modules, 0), 1,
-    "source comment edit did not encode exactly one project payload");
-  const encodedNames = [];
-  for (const record of work.encodedProjects) {
-    assert.ok(record.module_names && !record.module_names.truncated,
-      "project encoding omitted the complete module-name evidence");
-    assert.equal(record.module_names.count, record.modules,
-      "project encoding module-name count disagrees with its payload count");
-    assert.equal(record.module_names.sample.length, record.modules,
-      "project encoding module-name evidence is incomplete");
-    encodedNames.push(...record.module_names.sample);
-  }
-  assert.deepEqual(encodedNames, [moduleName], "source edit encoded a different project module");
+  assert.equal(work.analyzedModuleCount, 1, "source comment edit did not analyze exactly its own module");
+  assert.deepEqual(work.analyzedModules, [moduleName], "source edit analyzed another module");
 }
 
 function assertHeaderInvalidation(work, moduleName) {
-  assert.ok(work.checkedSourceModules.includes(moduleName),
-    "header comment edit did not recheck its importing project module");
-  for (const name of ["preprocessingCalls", "headerParseCalls", "ffiConversionCalls"]) {
-    assert.ok(work[name] > 0, `header comment edit did not perform ${name}`);
-  }
+  assert.ok(work.analyzedModules.includes(moduleName) || work.analyzedModulesTruncated,
+    "header comment edit did not reanalyze its importing project module");
+  assert.ok(work.headerQueryModules.includes(moduleName),
+    "header comment edit did not query the changed header again");
 }
 
 function splitInitialChain(records) {
@@ -547,17 +431,13 @@ function assertNoErrorDiagnostics(session) {
     `workspace published ${errors.length} error diagnostics; see the partial session evidence`);
 }
 
-async function runSession(options, target, label, probeCache, edit) {
+async function runSession(options, target, label, sdk, edit) {
   interrupted(options);
   const executable = await stat(options.server, { bigint: true });
   for (const field of ["dev", "ino", "size", "mtimeNs", "ctimeNs"]) {
     assert.equal(executable[field], target.serverMetadata[field],
       "native executable changed during the benchmark; rebuild before measuring");
   }
-  assert.equal(await realpath(probeCache.prefix), probeCache.prefix,
-    "private probe prefix changed before process launch");
-  assert.equal(await futureRealpath(probeCache.directory), probeCache.directory,
-    "private probe cache may not traverse symlinks");
   const logFile = path.join(options.output, `${label}.stderr.log`);
   const log = createWriteStream(logFile, { flags: "wx" });
   const logged = finished(log);
@@ -566,37 +446,13 @@ async function runSession(options, target, label, probeCache, edit) {
   const started = performance.now();
   const child = spawn(options.server, [], {
     cwd: options.root,
-    env: benchmarkEnvironment(probeCache),
+    env: benchmarkEnvironment(sdk),
     stdio: ["pipe", "pipe", "pipe"]
   });
   const outcome = exitOf(child);
   outcome.catch(() => undefined);
   options.control.child = child;
   child.stderr.pipe(log);
-  let logTail = "";
-  let restorationOutcome;
-  let restorationLogError;
-  const restored = new Promise((resolve,reject) => {
-    child.stderr.on("data", (chunk) => {
-      try {
-        logTail += chunk.toString("utf8");
-        const lines = logTail.split("\n");
-        logTail = lines.pop();
-        for (const line of lines) {
-          if (!line.startsWith(PREFIX)) continue;
-          const record = JSON.parse(line.slice(PREFIX.length));
-          if (record.event === "cache.startup.phase" && record.phase === "project_restoration") {
-            restorationOutcome = { record, receivedAt: performance.now() };
-            resolve(restorationOutcome);
-          }
-        }
-      } catch (cause) {
-        restorationLogError = cause;
-        reject(cause);
-      }
-    });
-  });
-  restored.catch(() => undefined);
   const session = new Session(child, options.timeoutMs);
   let clean = false;
   const measurements = {};
@@ -616,54 +472,12 @@ async function runSession(options, target, label, probeCache, edit) {
     const indexingStarted = performance.now();
     session.send("initialized", {});
     const ready = await session.ready(indexingStarted);
-    const readyAt = performance.now();
     const readyResources = await sample(child.pid, target.ticks);
     measurements.initialIndex = { ...ready, ...difference(readyResources, initializedResources),
       launchToReadyWallMs: round(indexingStarted - started + ready.wallMs), cache: await cacheSizes(target.cache) };
     assertNoErrorDiagnostics(session);
     const queryStatusCount = session.statuses.length;
-    const restorationSamples = {};
-    const observeSample = (operation,latencyMs,requestedAt) => {
-      if (restorationOutcome && requestedAt >= restorationOutcome.receivedAt) return;
-      (restorationSamples[operation] ??= []).push(latencyMs);
-    };
-    measurements.features = await queries(session, target, options.queries,observeSample);
-    let restorationQueryBatches = 0;
-    while (!restorationOutcome) {
-      if (restorationLogError) throw restorationLogError;
-      assert.ok(performance.now() - readyAt < options.timeoutMs,
-        "background restoration exceeded its deadline");
-      assert.ok(restorationQueryBatches++ < 10_000,"background restoration exceeded query sample bound");
-      const current = await queries(session,target,1,observeSample);
-      for (const operation of Object.keys(current)) {
-        assert.equal(current[operation].resultSha256,measurements.features[operation].resultSha256,
-          `background restoration changed ${operation} result`);
-      }
-    }
-    const completedRestoration = await withTimeout(restored,"background restoration completion",options.timeoutMs);
-    if (restorationLogError) throw restorationLogError;
-    const afterRestoration = await sample(child.pid,target.ticks);
-    const duringRestoration = {};
-    for (const [operation,samplesMs] of Object.entries(restorationSamples)) {
-      const sorted = [...samplesMs].sort((left,right) => left-right);
-      duringRestoration[operation] = { samplesMs,count:sorted.length,minimumMs:sorted[0],
-        medianMs:sorted[Math.floor(sorted.length/2)],p95Ms:sorted[Math.ceil(sorted.length*0.95)-1],
-        maximumMs:sorted.at(-1) };
-    }
-    measurements.manifestRestoration = {
-      completionObservedAfterReady: completedRestoration.receivedAt > readyAt,
-      readyToCompletionWallMs:round(Math.max(0,completedRestoration.receivedAt-readyAt)),
-      launchToCompletionWallMs:round(completedRestoration.receivedAt-started),
-      phase:completedRestoration.record,queries:duringRestoration,
-      resourcesAfterCompletion:afterRestoration,
-      resourceSamplingIncludesConcurrentQueries:true,
-    };
-    measurements.featuresAfterRestoration = await queries(session,target,options.queries);
-    for (const operation of Object.keys(measurements.features)) {
-      assert.equal(measurements.featuresAfterRestoration[operation].resultSha256,
-        measurements.features[operation].resultSha256,
-        `completed restoration changed ${operation} result`);
-    }
+    measurements.features = await queries(session, target, options.queries);
     assert.equal(session.statuses.length, queryStatusCount, "unchanged queries triggered indexing");
     measurements.diagnostics = diagnostics(session);
     if (edit) {
@@ -704,15 +518,8 @@ async function runSession(options, target, label, probeCache, edit) {
     await writeFile(path.join(options.output, `${label}.partial.json`), JSON.stringify(measurements, null, 2) + "\n");
   }
   const records = recordsFromLog(await readFile(logFile, "utf8"));
-  measurements.probeCache = await probeCacheEvidence(records, probeCache, label === "cold");
   const split = splitInitialChain(records);
   measurements.initialWork = workSummary(split.initial);
-  const restorationStart = records.findIndex((record) => record.event === "cache.projects.restoration_start");
-  const restorationFinish = records.findIndex((record,index) => index > restorationStart &&
-    record.event === "cache.startup.phase" && record.phase === "project_restoration");
-  assert.ok(restorationStart >= 0 && restorationFinish > restorationStart,
-    "restoration lifecycle counters were not recorded");
-  measurements.manifestRestoration.work = workSummary(records.slice(restorationStart,restorationFinish+1));
   if (edit) measurements.savedEdit.work = workSummary(split.later);
   measurements.cacheAfterShutdown = await cacheSizes(target.cache);
   await writeFile(path.join(options.output, `${label}.json`), JSON.stringify(measurements, null, 2) + "\n");
@@ -724,51 +531,50 @@ async function runSession(options, target, label, probeCache, edit) {
 }
 
 function inspectSqlite(options, target) {
-  return JSON.parse(python(options, String.raw`
-import json, sqlite3, sys
-from pathlib import Path
-connection = sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True)
-connection.execute('PRAGMA query_only=ON')
-queries = [
- ('occurrence_at', 'SELECT * FROM main.semantic_occurrences WHERE filename=? AND start_line=? AND start_character<=? AND finish_character>? ORDER BY start_character DESC LIMIT 1', [sys.argv[2].encode(), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[4])]),
- ('definition', 'SELECT * FROM main.semantic_occurrences WHERE declaration_id=? AND role IN (0,1)', [b'benchmark-symbol']),
- ('references', 'SELECT * FROM main.semantic_occurrences WHERE declaration_id=? ORDER BY filename,byte_start', [b'benchmark-symbol']),
- ('reverse_imports', 'SELECT importer FROM main.graph_imports WHERE imported=?', ['benchmark-module']),
- ('dirty_projects', 'SELECT name FROM main.graph_modules WHERE provenance=0 AND state=0', []),
-]
-tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
-result = {'sqliteVersion': sqlite3.sqlite_version,
- 'inspectionEngine': 'Python sqlite3, read-only after server shutdown',
- 'databaseIntegrity': connection.execute('PRAGMA quick_check').fetchall(),
- 'pageCount': connection.execute('PRAGMA page_count').fetchone()[0],
- 'pageSize': connection.execute('PRAGMA page_size').fetchone()[0],
- 'freelistCount': connection.execute('PRAGMA freelist_count').fetchone()[0],
- 'tableRows': {name: connection.execute('SELECT COUNT(*) FROM "' + name.replace('"', '""') + '"').fetchone()[0] for name in tables},
- 'queries': [{'name': name, 'sql': sql, 'plan': connection.execute('EXPLAIN QUERY PLAN ' + sql, params).fetchall()} for name, sql, params in queries]}
-connection.close()
-print(json.dumps(result))
-`, [path.join(target.cache, "index.sqlite3"), target.filename,
-    String(target.position.line), String(target.position.character)]));
+  const database = new DatabaseSync(path.join(target.cache, "index.sqlite3"), { readOnly: true });
+  try {
+    database.exec("PRAGMA query_only=ON");
+    const column = target.position.character;
+    const queries = [
+      ["occurrence_at", "SELECT * FROM main.semantic_occurrences WHERE filename=? AND start_line=? AND start_character<=? AND finish_character>? ORDER BY start_character DESC LIMIT 1",
+        [Buffer.from(target.filename), target.position.line, column, column]],
+      ["definition", "SELECT * FROM main.semantic_occurrences WHERE declaration_id=? AND role IN (0,1)", [Buffer.from("benchmark-symbol")]],
+      ["references", "SELECT * FROM main.semantic_occurrences WHERE declaration_id=? ORDER BY filename,byte_start", [Buffer.from("benchmark-symbol")]],
+      ["reverse_imports", "SELECT importer FROM main.graph_imports WHERE imported=?", ["benchmark-module"]],
+      ["dirty_projects", "SELECT name FROM main.graph_modules WHERE provenance=0 AND state=0", []]
+    ];
+    const tables = database.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all()
+      .map((row) => row.name);
+    const scalar = (sql) => Object.values(database.prepare(sql).get())[0];
+    return {
+      sqliteVersion: scalar("SELECT sqlite_version()"),
+      inspectionEngine: "node:sqlite, read-only after server shutdown",
+      databaseIntegrity: database.prepare("PRAGMA quick_check").all().map((row) => Object.values(row)),
+      pageCount: scalar("PRAGMA page_count"),
+      pageSize: scalar("PRAGMA page_size"),
+      freelistCount: scalar("PRAGMA freelist_count"),
+      tableRows: Object.fromEntries(tables.map((name) =>
+        [name, scalar(`SELECT COUNT(*) FROM "${name.replaceAll('"', '""')}"`)])),
+      queries: queries.map(([name, sql, parameters]) => ({ name, sql,
+        plan: database.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...parameters).map((row) => Object.values(row)) }))
+    };
+  } finally {
+    database.close();
+  }
 }
 
 async function benchmark(options) {
-  assert.notEqual(process.env.TITAN_PROBE_CACHE_DISABLE, "1",
-    "TITAN_PROBE_CACHE_DISABLE=1 prevents a cache-enabled benchmark; unset it before measuring");
   const target = await validate(options);
   const token = randomUUID();
-  const probeCache = await probeCacheConfiguration(options);
+  const sdk = await sdkConfiguration();
   const backup = path.join(options.root, `.titan-ls-benchmark-backup-${token}`);
   target.edited = Buffer.concat([target.original, Buffer.from(`\n-- workspace cache benchmark ${token}\n`)]);
   target.header.edited = Buffer.concat([target.header.original,
     Buffer.from(`\n/* workspace cache benchmark ${token} */\n`)]);
   await mkdir(options.output, { recursive: true });
-  await mkdir(probeCache.prefix);
-  assert.deepEqual(await readdir(probeCache.prefix), [], "the new private probe prefix must be empty");
-  probeCache.emptyBeforeCold = true;
-  const childEnvironment = benchmarkEnvironment(probeCache);
-  probeCache.effectiveEnvironment = Object.fromEntries([
-    "TITAN_PREFIX", "TITAN_ROOT", "TITAN_PROBE_CACHE_DISABLE", "TITAN_PROBE_CACHE_IDENTITY",
-    "TITAN_LS_LUA_PATH", "TITAN_LS_LUA_CPATH"
+  const childEnvironment = benchmarkEnvironment(sdk);
+  sdk.effectiveEnvironment = Object.fromEntries([
+    "TITAN_ROOT", "TITAN_PATH_0_7", "TITAN_LS_LUA_PATH", "TITAN_LS_LUA_CPATH"
   ].map((name) => [name, childEnvironment[name] ?? null]));
   await writeFile(path.join(options.output, "source-original.bin"), target.original, { flag: "wx" });
   await writeFile(path.join(options.output, "header-original.bin"), target.header.original, { flag: "wx" });
@@ -777,7 +583,7 @@ async function benchmark(options) {
   if (configBytes !== undefined) {
     await writeFile(path.join(options.output, "workspace-config.lua"), configBytes, { flag: "wx" });
   }
-  const report = { schemaVersion: 2, startedAt: new Date().toISOString(), completed: false,
+  const report = { schemaVersion: 3, startedAt: new Date().toISOString(), completed: false,
     server: options.server, serverSha256: digest(await readFile(options.server)),
     workspace: options.root, target: { file: options.file, moduleName: options.moduleName,
       symbol: options.symbol, position: target.position },
@@ -785,10 +591,9 @@ async function benchmark(options) {
       cpuModel: os.cpus()[0]?.model, logicalCpus: os.cpus().length, totalMemoryBytes: os.totalmem(),
       node: process.version, clockTicksPerSecond: target.ticks },
     checkout: checkoutState(options.root),
-    setup: { logLevel: "trace", startupOnly: options.startupOnly, probeCache, queriesPerFeature: options.queries,
+    setup: { logLevel: "trace", startupOnly: options.startupOnly, sdk, queriesPerFeature: options.queries,
       timeoutMs: options.timeoutMs, osPageCacheFlushed: false, source: inputEvidence(target),
       header: inputEvidence(target.header),
-      inheritedProbeCacheDisable: process.env.TITAN_PROBE_CACHE_DISABLE ?? null,
       luaPathOverride: process.env.TITAN_LS_LUA_PATH ?? null,
       luaCpathOverride: process.env.TITAN_LS_LUA_CPATH ?? null,
       projectConfig: { path: configPath, exists: configBytes !== undefined,
@@ -811,23 +616,17 @@ async function benchmark(options) {
     interrupted(options);
     if (target.cacheMetadata) { await rename(target.cache, backup); movedCache = true; }
     ownsCache = true;
-    report.cold = await runSession(options, target, "cold", probeCache, false);
+    report.cold = await runSession(options, target, "cold", sdk, false);
     report.restart = await runSession(options, target,
-      options.startupOnly ? "restart" : "restart-and-edit", probeCache, !options.startupOnly);
+      options.startupOnly ? "restart" : "restart-and-edit", sdk, !options.startupOnly);
     report.reuseAssertions = { unchangedRestart: false,
       ...(options.startupOnly ? {} : { sparseImporter: false, changedHeader: false }) };
     assertWarmReuse(report.restart.initialWork);
-    for (const field of ["header_file_reads","header_file_hashes"]) {
-      assert.equal(report.restart.manifestRestoration.work.cacheStats?.[field],0,
-        `background restoration performed ${field}`);
-      if (!options.startupOnly) assert.equal(report.restart.savedEdit.work.cacheStats?.[field],0,
-        `restoration or importer-only editing performed ${field}`);
-    }
     report.reuseAssertions.unchangedRestart = true;
     const restartWork = report.restart.initialWork;
     report.cacheBehavior = {
-      restartAvoidedSourceAnalysis: restartWork.analysisCalls === 0 && restartWork.sourceProfileCalls === 0,
-      restartReencodedProjects: restartWork.encodedProjects.reduce((sum, record) => sum + record.modules, 0)
+      restartAvoidedAnalysis: restartWork.analysisCalls === 0,
+      restartAvoidedHeaderQueries: restartWork.headerQueryCalls === 0
     };
     if (!options.startupOnly) {
       assertImporterReuse(report.restart.savedEdit.work, options.moduleName);
@@ -840,10 +639,9 @@ async function benchmark(options) {
       await writeFile(target.header.filename, target.header.edited);
       const changedHeaderTime = BigInt(Date.now()) * 1_000_000n > target.header.metadata.mtimeNs
         ? BigInt(Date.now()) * 1_000_000n : target.header.metadata.mtimeNs + 1_000_000_000n;
-      python(options,"import os, sys; os.utime(sys.argv[1], ns=(int(sys.argv[2]),int(sys.argv[3])))",
-        [target.header.filename,String(target.header.metadata.atimeNs),String(changedHeaderTime)]);
+      setTimes(target.header.filename, target.header.metadata.atimeNs, changedHeaderTime);
       const headerMutationWallMs = round(performance.now() - headerMutationStarted);
-      report.headerChange = await runSession(options, target, "changed-header", probeCache, false);
+      report.headerChange = await runSession(options, target, "changed-header", sdk, false);
       report.headerChange.mutation = { wallMs: headerMutationWallMs, mtimePreserved: false,
         originalBytes: target.header.original.length, changedBytes: target.header.edited.length,
         scenario: "header-only bytes changed while the server was closed; preceding saved source edit retained" };
@@ -852,17 +650,11 @@ async function benchmark(options) {
       const editWork = report.restart.savedEdit.work;
       report.cacheBehavior = {
         ...report.cacheBehavior,
-        savedEditProfileVisitedModules: editWork.sourceModules,
-        savedEditParsedModules: editWork.parsedSourceModules,
-        savedEditCheckedModules: editWork.checkedSourceModules,
-        savedEditAvoidedHeaderPreprocessAndParse: editWork.preprocessingCalls === 0 && editWork.headerParseCalls === 0,
-        savedEditFfiReplayHits: editWork.ffiReplayHits,
-        savedEditFfiConversionCalls: editWork.ffiConversionCalls,
-        headerChangeProfileVisitedModules: report.headerChange.initialWork.sourceModules,
-        headerChangeParsedModules: report.headerChange.initialWork.parsedSourceModules,
-        headerChangeCheckedModules: report.headerChange.initialWork.checkedSourceModules,
-        headerChangePreprocessingCalls: report.headerChange.initialWork.preprocessingCalls,
-        headerChangeFfiConversionCalls: report.headerChange.initialWork.ffiConversionCalls
+        savedEditAnalyzedModules: editWork.analyzedModules,
+        savedEditHeaderQueryCalls: editWork.headerQueryCalls,
+        savedEditHeaderQueryMemoHits: editWork.headerQueryMemoHits,
+        headerChangeAnalyzedModules: report.headerChange.initialWork.analyzedModules,
+        headerChangeHeaderQueryCalls: report.headerChange.initialWork.headerQueryCalls
       };
     }
     for (const operation of Object.keys(report.cold.features)) {
@@ -924,13 +716,6 @@ async function benchmark(options) {
       restorationErrors.push(cause.stack ?? String(cause));
       failure ??= cause;
     }
-    try {
-      report.probeCache = await probeCacheSizes(probeCache);
-    } catch (cause) {
-      report.completed = false;
-      report.probeCacheError = cause.stack ?? String(cause);
-      failure ??= cause;
-    }
     report.restored = report.sourceRestored && report.headerRestored && report.cacheRestored;
     if (restorationErrors.length > 0) report.restorationErrors = restorationErrors;
     report.completed = report.completed && report.restored;
@@ -962,4 +747,4 @@ async function main() {
 if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
 
 export { assertHeaderInvalidation, assertImporterReuse, assertWarmReuse, benchmarkEnvironment,
-  parseArguments, probeCacheConfiguration, probeCacheEvidence, probeCacheSizes, recordsFromLog, workSummary };
+  parseArguments, recordsFromLog, sdkConfiguration, workSummary };

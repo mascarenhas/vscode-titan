@@ -1,32 +1,41 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFile, lstat, mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import {
-  browserDirectory, externalArchive, fixtureRoot, semanticFiles, stageBrowserFixture
-} from "./browser-analysis-fixture.mjs";
+import { browserDirectory, externalArchive, fixtureFiles, fixtureRoot, stageBrowserFixture } from "./browser-analysis-fixture.mjs";
+import { compilerDiscoveryEnvironment, titanCompilerCommand } from "./titan-sdk.mjs";
 
-const script = fileURLToPath(new URL("./browser-analysis-fixture.lua", import.meta.url));
+const PROBE = [
+  'local browser = import "browser"',
+  'local gc = import "gc"',
+  'local external = import "browser_external"',
+  "function label(): string return external.explicit_archive(7) end",
+  ""
+].join("\n");
 
-function compiler(mode, root, error) {
+// Analyze a browser probe with the installed compiler and the staged fixture as
+// its whole installation root, offline and without wasi-sdk.
+async function analyze(root, error) {
   assert.ok(process.env.TITAN_ROOT, "set TITAN_ROOT to the installed test SDK");
   const sdk = resolve(process.env.TITAN_ROOT);
-  const lua = join(sdk, "bin", process.platform === "win32" ? "lua.exe" : "lua");
-  const result = spawnSync(lua, ["-E", script, mode, sdk, root], {
-    encoding: "utf8", timeout: 30_000
-  });
+  const source = join(root, "probe");
+  await mkdir(source, { recursive: true });
+  await writeFile(join(source, "fixture_probe.titan"), PROBE);
+  const invocation = titanCompilerCommand(sdk, ["--lint", "--target", "browser", "-q", "-t", source,
+    "--binary-root", join(root, "providers"), "fixture_probe"]);
+  const env = { ...compilerDiscoveryEnvironment(), TITAN_ROOT: join(root, "sdk") };
+  for (const name of ["WASI_SDK_PATH", "BINARYEN_ROOT", "WASM_OPT", "TITAN_TARGET_PACK", "TITAN_BROWSER_SDK"]) delete env[name];
+  const result = spawnSync(invocation.command, invocation.args, { cwd: root, env, encoding: "utf8", timeout: 60_000 });
   assert.ifError(result.error);
   if (error) {
-    assert.equal(result.status, 1, result.stderr);
-    assert.match(result.stderr, error);
+    assert.notEqual(result.status, 0, result.stdout);
+    assert.match(result.stderr + result.stdout, error);
   } else {
-    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.status, 0, result.stderr + result.stdout);
   }
-  return result.stdout;
 }
 
 async function temporaryRoot(context) {
@@ -41,9 +50,9 @@ async function stagedFixture(context) {
   return root;
 }
 
-test("the browser fixture hashes cover the exact SDK, provider, source and notices", async () => {
+test("the browser fixture hashes cover the exact pack, provider, source and notices", async () => {
   const expected = ["LICENSE", "lua-LICENSE", "provenance.json", `providers/${externalArchive}`,
-    ...semanticFiles.map((name) => `sdk/${browserDirectory}/${name}`), "source/browser_external.titan"];
+    ...fixtureFiles.map((name) => `sdk/${browserDirectory}/${name}`), "source/browser_external.titan"];
   const lines = (await readFile(join(fixtureRoot, "SHA256SUMS"), "utf8")).trimEnd().split("\n");
   assert.equal(lines.length, expected.length);
   for (const [index, name] of expected.entries()) {
@@ -52,15 +61,17 @@ test("the browser fixture hashes cover the exact SDK, provider, source and notic
     const digest = createHash("sha256").update(await readFile(file)).digest("hex");
     assert.equal(lines[index], `${digest}  ${name}`);
   }
-});
   const provenance = JSON.parse(await readFile(join(fixtureRoot, "provenance.json"), "utf8"));
   assert.equal(provenance.wasi_sdk_version, "34");
-  assert.equal(provenance.build_profile, "production");
-  assert.equal(provenance.emscripten_version, undefined);
+  assert.equal(provenance.build_profile, (await readFile(join(fixtureRoot, "sdk", browserDirectory, "build-profile"), "utf8")).trim());
+  const manifest = provenance.source_pack.find((entry) => entry.path === `${browserDirectory}/target.tpk`);
+  assert.equal(manifest.sha256, createHash("sha256")
+    .update(await readFile(join(fixtureRoot, "sdk", browserDirectory, "target.tpk"))).digest("hex"));
+});
 
-test("the relocated Wasm fixture resolves the real SDK and explicit archive offline", async (context) => {
+test("the relocated fixture resolves the browser modules and explicit archive offline", async (context) => {
   const root = await stagedFixture(context);
-  assert.match(compiler("verify", root), /validated browser semantic fixture/);
+  await analyze(root);
   await assert.rejects(stageBrowserFixture(root), { code: "EEXIST" });
 });
 
@@ -86,20 +97,24 @@ test("fixture staging cannot create files through an interior directory link", a
   await assert.rejects(lstat(join(shared, "titan-browser")), { code: "ENOENT" });
 });
 
-test("browser SDK admission rejects a missing descriptor, not an absent import", async (context) => {
+test("browser analysis rejects a missing or truncated pack manifest", async (context) => {
   const root = await stagedFixture(context);
-  await rm(join(root, "sdk", browserDirectory, "analysis-target"));
-  compiler("verify", root, /analysis-target: (?:missing file|[Nn]o such file)/);
+  const manifest = join(root, "sdk", browserDirectory, "target.tpk");
+  const bytes = await readFile(manifest);
+  await writeFile(manifest, bytes.subarray(0, 64));
+  await analyze(root, /truncated target pack/);
+  await rm(manifest);
+  await analyze(root, /target[.]tpk/);
 });
 
-test("browser SDK admission rejects a descriptor for another target", async (context) => {
+test("browser analysis rejects a native pack manifest and a native archive", async (context) => {
   const root = await stagedFixture(context);
-  compiler("wrong-target", root);
-  compiler("verify", root, /analysis-target: incompatible browser semantic target/);
-});
-
-test("browser SDK admission rejects authentic Wasm bytes from the wrong pack", async (context) => {
-  const root = await stagedFixture(context);
-  await copyFile(join(root, "providers", externalArchive), join(root, "sdk", browserDirectory, "titan.a"));
-  compiler("verify", root, /titan\.a: digest disagrees with analysis-target/);
+  const sdk = resolve(process.env.TITAN_ROOT);
+  const pack = join(root, "sdk", browserDirectory);
+  const manifest = await readFile(join(pack, "target.tpk"));
+  await copyFile(join(sdk, "lib/titan/0.7/target.tpk"), join(pack, "target.tpk"));
+  await analyze(root, /cross-compilation is not supported/);
+  await writeFile(join(pack, "target.tpk"), manifest);
+  await copyFile(join(root, "providers", externalArchive), join(pack, "titan.a"));
+  await analyze(root, /cannot check imported module 'titan[.]browser'|module 'titan[.]browser' not found/);
 });

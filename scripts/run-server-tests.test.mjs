@@ -65,7 +65,7 @@ test("runs both shards concurrently in isolated directories and records results"
   assert.deepEqual(await readdir(options.logs), ["shard-1.log", "shard-2.log", "summary.json"]);
 });
 
-test("Make execution targets query the selected Lua for paths outside its installed tree", {
+test("Make execution targets run the aggregate against the selected SDK only", {
   skip: process.platform === "win32" ? "Windows uses build-windows.mjs instead of the Unix Makefile" : false
 }, async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "titan-test-runtime-"));
@@ -74,18 +74,18 @@ test("Make execution targets query the selected Lua for paths outside its instal
   await mkdir(path.join(root, "src/server"), { recursive: true });
   await writeFile(path.join(root, "scripts/run-server-tests.mjs"),
     await readFile(new URL("./run-server-tests.mjs", import.meta.url)));
-  await writeFile(path.join(root, "src/server/tests.titan"),
-    await readFile(new URL("../src/server/tests.titan", import.meta.url)));
+  await writeFile(path.join(root, "src/server/tests.titan"), serverTestShards.flat()
+    .map((name) => `local ${name.split(".").at(-1)} = import "${name}"\n`).join(""));
   const binary = path.join(root, "suite");
   const script = path.join(root, "suite.mjs");
   await writeFile(binary, `#!/bin/sh\nunset NODE_TEST_CONTEXT\nexec '${process.execPath}' '${script}' "$@"\n`);
   await chmod(binary, 0o755);
   await writeFile(script, `import { writeFile } from "node:fs/promises";
 import * as path from "node:path";
-await writeFile(path.join(${JSON.stringify(root)}, process.pid + ".environment"), JSON.stringify({
-  versioned: process.env.TITAN_PATH_0_6 ?? null, fallback: process.env.TITAN_PATH ?? null,
-  lua: process.env.LUA_PATH_5_5, c: process.env.LUA_CPATH_5_5, cache: process.env.CCACHE_DISABLE
-}));
+const names = ["TITAN_ROOT", "TITAN_PATH_0_7", "TITAN_PATH_0_6", "TITAN_PATH", "TITAN_PREFIX",
+  "TITAN_LS_LUA_PATH", "TITAN_LS_LUA_CPATH", "TITAN_ROUTER_WORKER_FIXTURE"];
+await writeFile(path.join(${JSON.stringify(root)}, process.pid + ".environment"),
+  JSON.stringify(Object.fromEntries(names.map((name) => [name, process.env[name] ?? null]))));
 for (const filter of process.argv.slice(2)) {
   const owner = filter.slice("--filter=^".length, -2).replaceAll("%.", ".");
   console.log("[ RUN      ] " + owner + ".test_case");
@@ -93,35 +93,22 @@ for (const filter of process.argv.slice(2)) {
 `);
   const prefix = path.join(root, "selected-sdk");
   await mkdir(path.join(prefix, "bin"), { recursive: true });
-  const lua = path.join(prefix, "bin/lua");
-  const query = path.join(prefix, "bin/query.mjs");
-  await writeFile(lua, `#!/bin/sh\nunset NODE_TEST_CONTEXT\nexec '${process.execPath}' '${query}' "$@"\n`);
-  await chmod(lua, 0o755);
-  await writeFile(query, `import assert from "node:assert/strict";
-import * as path from "node:path";
-assert.deepEqual(process.argv.slice(2, 4), ["-E", "-e"]);
-const prefix = path.dirname(path.dirname(process.argv[1]));
-switch (process.argv[4]) {
-  case "io.write(package.path)": process.stdout.write(prefix + "/share/lua/5.5/?.lua"); break;
-  case "io.write(package.cpath)": process.stdout.write(prefix + "/lib/lua/5.5/?.so;" + prefix + "/lib/lua/5.5/loadall.so"); break;
-  default: throw new Error("unexpected Lua query");
-}
-`);
+  await writeFile(path.join(prefix, "bin/titanc"), "#!/bin/sh\nexit 0\n");
+  const build = path.join(root, "build");
   for (const ambient of [false, true]) {
     const env = { ...process.env };
-    delete env.TITAN_PATH_0_6;
-    delete env.TITAN_PATH;
+    for (const name of ["MAKEFLAGS", "MFLAGS", "MAKELEVEL", "TITAN_PATH_0_7", "TITAN_PATH_0_6", "TITAN_PATH",
+      "TITAN_ROOT"]) delete env[name];
     if (ambient) {
-      env.TITAN_PATH_0_6 = path.join(root, "unrelated-versioned");
+      env.TITAN_ROOT = path.join(root, "unrelated-root");
+      env.TITAN_PATH_0_7 = path.join(root, "unrelated-versioned");
+      env.TITAN_PATH_0_6 = path.join(root, "unrelated-previous");
       env.TITAN_PATH = path.join(root, "unrelated-fallback");
-      env.LUA_PATH_5_5 = path.join(root, "unrelated-lua/?.lua");
-      env.LUA_CPATH_5_5 = path.join(root, "unrelated-c/?.so");
     }
     for (const target of ["server-test-run", "server-test-sharded"]) {
       const result = spawnSync("make", ["--no-print-directory",
         "-f", fileURLToPath(new URL("../Makefile", import.meta.url)),
-        "-o", "server-test-build", "NON_NATIVE_GOALS=server-test-run server-test-sharded",
-        `TITAN_PREFIX=${prefix}`, `SERVER_TEST=${binary}`, "CCACHE_DISABLE=1", target],
+        "-o", "server-test-build", `TITAN_PREFIX=${prefix}`, `BUILD_ROOT=${build}`, `SERVER_TEST=${binary}`, target],
       { cwd: root, env, encoding: "utf8", timeout: 15_000 });
       assert.equal(result.status, 0, result.error?.message ?? result.stderr);
     }
@@ -130,9 +117,11 @@ switch (process.argv[4]) {
   assert.equal(captures.length, 6, "two serial executions and four shards must run");
   for (const filename of captures) {
     assert.deepEqual(JSON.parse(await readFile(path.join(root, filename), "utf8")), {
-      versioned: null, fallback: null,
-      lua: path.join(prefix, "share/lua/5.5/?.lua"),
-      c: path.join(prefix, "lib/lua/5.5/?.so") + ";" + path.join(prefix, "lib/lua/5.5/loadall.so"), cache: "1"
+      TITAN_ROOT: prefix, TITAN_PATH_0_7: path.join(prefix, "lib/titan/0.7"),
+      TITAN_PATH_0_6: null, TITAN_PATH: null, TITAN_PREFIX: null,
+      TITAN_LS_LUA_PATH: `${prefix}/share/lua/5.5/?.lua;${prefix}/share/lua/5.5/?/init.lua`,
+      TITAN_LS_LUA_CPATH: `${prefix}/lib/lua/5.5/?.so`,
+      TITAN_ROUTER_WORKER_FIXTURE: path.join(build, "native/router_worker_fixture")
     });
   }
 });

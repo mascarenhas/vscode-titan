@@ -1,0 +1,217 @@
+-- What the checked tree adds to a written name: the type arguments a call or
+-- function value selected, and the conversion its value goes through.
+
+local record Uses
+  const selectors: {source.Span: syntax.Identifier}
+  -- Both keyed by the span of the written name.
+  const applied: {source.Span: types.Application}
+  const casts: {source.Span: types.Type}
+end
+
+local function Uses:apply(span: source.Span, application: types.Application?)
+  const name? = self.selectors[span]
+  if name and application then self.applied[name.span] = application end
+end
+
+-- The outermost conversion of a plain read is the type its context asked for.
+-- A written cast covers more than the name it reads.
+local function Uses:cast(expr: checker.Expression)
+  local inner = expr
+  while true do
+    case inner.kind
+    when convert(input) then inner = input
+    when adjust(input) then inner = input
+    when from_foreign(input) then inner = input
+    when borrow(input) then inner = input
+    when read() then break
+    else return
+    end
+  end
+  if expr.span.first == inner.span.first and expr.span.limit == inner.span.limit then
+    self:converted(inner, expr.ty)
+  end
+end
+
+local function Uses:converted(read: checker.Expression, ty: types.Type)
+  const name? = self.selectors[read.span]
+  if name and not self.casts[name.span] and ty:display() ~= read.ty:display() then
+    self.casts[name.span] = ty
+  end
+end
+
+local function Uses:place(place: checker.PlacePlan)
+  case place
+  when field(base) then self:expression(base)
+  when index(base, key) then self:pair(base, key)
+  when c_field(base) then self:expression(base)
+  when c_index(base, key) then self:pair(base, key)
+  else
+  end
+end
+
+local function Uses:pair(left: checker.Expression, right: checker.Expression)
+  self:expression(left)
+  self:expression(right)
+end
+
+local function Uses:list(values: const {checker.Expression})
+  for index = 1, #values do self:expression(values[index]) end
+end
+
+local function Uses:actuals(values: const {checker.Actual})
+  for index = 1, #values do
+    const actual = values[index]
+    case actual.conversion
+    when int_to_float() then self:converted(actual.expr, types.Type.float())
+    when wrap(ty) then self:converted(actual.expr, ty)
+    when foreign(raw) then self:converted(actual.expr, types.Type.foreign(raw))
+    else
+    end
+    self:expression(actual.expr)
+  end
+end
+
+local function Uses:optional(expr: checker.Expression?)
+  if expr then self:expression(expr) end
+end
+
+local function Uses:call(span: source.Span, plan: checker.CallPlan)
+  self:apply(span, plan.application)
+  case plan.callee
+  when indirect(input) then self:expression(input)
+  when immediate(closure) then self:block(closure.body)
+  when foreign(_, pointer) then self:optional(pointer)
+  else
+  end
+  self:optional(plan.receiver)
+  self:actuals(plan.actuals)
+end
+
+local function Uses:expression(expr: checker.Expression)
+  case expr.kind
+  when read(place) then self:place(place)
+  when add(left, right) then self:pair(left, right)
+  when sub(left, right) then self:pair(left, right)
+  when mul(left, right) then self:pair(left, right)
+  when less(left, right) then self:pair(left, right)
+  when binary(_, left, right) then self:pair(left, right)
+  when compare(_, left, right) then self:pair(left, right)
+  when logical(left, right) then self:pair(left, right)
+  when unary(_, input) then self:expression(input)
+  when length(input) then self:expression(input)
+  when array(items) then self:list(items)
+  when string_length(input) then self:expression(input)
+  when number_text(input) then self:expression(input)
+  when concat(parts) then self:list(parts)
+  when convert(input) then
+    self:cast(expr)
+    self:expression(input)
+  when adjust(input) then
+    self:cast(expr)
+    self:expression(input)
+  when from_foreign(input) then
+    self:cast(expr)
+    self:expression(input)
+  when borrow(input) then
+    self:cast(expr)
+    self:expression(input)
+  when type_test(input) then self:expression(input)
+  when call(plan) then self:call(expr.span, plan)
+  when lambda(closure) then self:block(closure.body)
+  when dots_index(key) then self:expression(key)
+  when spread(origin, _, first, last) then
+    case origin
+    when array(base) then self:expression(base)
+    when map(base) then self:expression(base)
+    else
+    end
+    self:optional(first)
+    self:optional(last)
+  when expand(input) then self:expression(input)
+  when nil_after(input) then self:expression(input)
+  when tail_value(input) then self:expression(input)
+  when construct(_, fields) then self:list(fields)
+  when construct_variant(_, _, parts) then self:list(parts)
+  when bound_method(receiver) then self:expression(receiver)
+  when instantiate(input, application) then
+    self:apply(input.span, application)
+    self:expression(input)
+  when record_literal(_, values) then self:actuals(values)
+  when map(entries) then
+    for index = 1, #entries do self:pair(entries[index].key, entries[index].item) end
+  when c_literal(_, fields) then
+    for index = 1, #fields do self:expression(fields[index].item) end
+  when c_bytes(input, count) then
+    self:expression(input)
+    self:optional(count)
+  when allocate_c(_, count) then self:optional(count)
+  when own_c(input) then self:expression(input)
+  when c_reference(input) then self:expression(input)
+  when c_address(place) then self:place(place)
+  when record_field(object) then self:expression(object)
+  when c_truth(input) then self:expression(input)
+  else
+  end
+end
+
+local function Uses:optional_block(block: checker.Block?)
+  if block then self:block(block) end
+end
+
+local function Uses:block(block: checker.Block)
+  for index = 1, #block.statements do
+    case block.statements[index].kind
+    when bind(_, values) then self:list(values)
+    when assign(places, values) then
+      for place = 1, #places do self:place(places[place]) end
+      self:list(values)
+    when branch(condition, yes, no) then
+      self:expression(condition)
+      self:block(yes)
+      self:optional_block(no)
+    when while_loop(condition, body) then
+      self:expression(condition)
+      self:block(body)
+    when repeat_loop(body, condition) then
+      self:block(body)
+      self:expression(condition)
+    when numeric_for(_, first, last, step, body) then
+      self:pair(first, last)
+      self:optional(step)
+      self:block(body)
+    when iterate(plan, body) then
+      self:list(plan.values)
+      self:block(body)
+    when case_of(input, arms, otherwise) then
+      self:expression(input)
+      for arm = 1, #arms do self:block(arms[arm].body) end
+      self:optional_block(otherwise)
+    when scope(body) then self:block(body)
+    when evaluate(input) then self:expression(input)
+    when return_values(values) then self:list(values)
+    when raise_error(payload, trace) then
+      self:optional(payload)
+      self:optional(trace)
+    when protected(body, handler, cleanup) then
+      self:block(body)
+      if handler then self:block(handler.body) end
+      self:optional_block(cleanup)
+    when publish(place, _, body) then
+      self:place(place)
+      self:block(body)
+    when adopt(token, body, handler, refused) then
+      self:expression(token)
+      self:block(body)
+      self:block(handler.body)
+      self:optional_block(refused)
+    else
+    end
+  end
+end
+
+local function checked_uses(module: checker.CheckedModule, outline: Outline): Uses
+  const uses = Uses(outline.selectors, {}, {})
+  for index = 1, #module.functions do uses:block(module.functions[index].body) end
+  if module.initializer then uses:block(module.initializer) end
+  return uses
+end

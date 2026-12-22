@@ -21,6 +21,7 @@ Point the Codex environment at the matching installed Titan SDK:
 
 ```sh
 export TITAN_ROOT='/opt/titan'
+export TITAN_PATH_0_7='/opt/titan/lib/titan/0.7'
 export TITAN_LS_LUA_PATH='/opt/titan/share/lua/5.5/?.lua;/opt/titan/share/lua/5.5/?/init.lua'
 export TITAN_LS_LUA_CPATH='/opt/titan/lib/lua/5.5/?.so'
 ```

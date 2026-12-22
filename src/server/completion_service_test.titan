@@ -12,7 +12,6 @@ local storage = import "server.completion_store.titan"
 local fact_types = import "server.completion_types"
 local bridge = import "server.compiler_bridge"
 local scheduler = import "server.compiler_scheduler"
-local loader = import "server.project_loader"
 local sql = import "server.workspace_store.titan"
 local semantic = import "server.semantic_index"
 local lsp = import "server.lsp_types"
@@ -31,31 +30,20 @@ local function seed(store: sql.Store, projects: {bridge.ProjectModule},
   local access = store:acquire()
   defer access:release()
   semantic.initialize_schema(access.connection)
-  sql.execute(access.connection,
-    "CREATE TABLE IF NOT EXISTS main.header_graphs(key BLOB PRIMARY KEY,payload BLOB NOT NULL) WITHOUT ROWID")
-  sql.execute(access.connection,
-    "CREATE TABLE IF NOT EXISTS main.ffi_conversion_snapshots(key BLOB PRIMARY KEY,payload BLOB NOT NULL) WITHOUT ROWID")
-  local descriptors: {storage.SavedDescriptor} = {}
-  local names: {string} = {}
+  local modules: {storage.SavedModule} = {}
   for index = 1, #projects do
     local project = projects[index]
-    names[index] = project.module_name
-    local files: {string} = {}
+    modules[index] = storage.SavedModule.new(project.module_name, "project")
     sql.execute(access.connection, "INSERT INTO main.semantic_projects VALUES(?,?,1,2)",
       sqlite3.Blob.new(project.module_name), index)
     for file_index = 1, #project.files do
       local file = project.files[file_index]
-      files[file_index] = file.filename
       sql.execute(access.connection, "INSERT INTO main.semantic_files VALUES(?,?,?,?,?,0)",
         sqlite3.Blob.new(file.filename), sqlite3.Blob.new(project.module_name),
         sqlite3.Blob.new(file.contents), index, file_index)
     end
-    descriptors[index] = storage.SavedDescriptor.new(project.module_name, 1, 2,
-      "project", files[1], "root-not-decoded", "", nil, files, {}, {}, {})
   end
-  storage.publish_saved(access.connection, descriptors, names,
-    bridge.CompilerConfiguration.new({ROOT}, nil, nil, nil),
-    {ROOT}, {}, inactive_files)
+  storage.publish_saved(access.connection, modules, {ROOT}, {ROOT}, {}, inactive_files)
   sql.execute(access.connection, "UPDATE main.store_state SET published_generation=7 WHERE singleton=1")
 end
 
@@ -65,34 +53,16 @@ local function open(documents: buffers.BufferStore, path: string, version: integ
     lsp.TextDocument.new(uri, path), version, text)))
 end
 
+-- As indexing leaves it: published, and checked by this process's compiler.
 local function seed_checked(store: sql.Store, projects: {bridge.ProjectModule})
   seed(store, projects)
-  local compiler = bridge.load()
-  local configuration = bridge.CompilerConfiguration.new({ROOT}, nil, nil, nil)
-  compiler:configure(configuration)
-  local analysis = compiler:analyze(projects[1].module_name, projects)
-  test.assert(#analysis.diagnostics == 0, "saved dependency fixture did not compile")
-  local names: {string} = {}
+  const compiler = bridge.load()
+  compiler:configure(bridge.CompilerConfiguration({ROOT}, nil, nil, nil))
+  const names: {string} = {}
   for index = 1, #projects do names[index] = projects[index].module_name end
-  local payloads = compiler:export_projects(projects, names)
-  test.assert(#payloads == #projects, "saved dependency descriptors were not exported")
-  local descriptors: {storage.SavedDescriptor} = {}
-  for index = 1, #projects do
-    local project = projects[index]
-    local module? = analysis:find_module(project.module_name)
-    local files: {string} = {}
-    for file_index = 1, #project.files do files[file_index] = project.files[file_index].filename end
-    local payload = ""
-    for payload_index = 1, #payloads do
-      if payloads[payload_index].module_name == project.module_name then payload = payloads[payload_index].payload end
-    end
-    descriptors[index] = storage.SavedDescriptor.new(project.module_name, 1, 2, "project",
-      files[1], payload, module.manifest.serialized, module.manifest.source_serialized,
-      files, module.imports, module.c_header_dependencies, {})
-  end
-  local access = store:acquire()
-  defer access:release()
-  storage.publish_saved(access.connection, descriptors, names, configuration, {ROOT}, {})
+  const analysis = compiler:analyze_incremental(projects, names)
+  test.assert(#analysis.diagnostics == 0, "saved dependency fixture did not compile: " ..
+    (#analysis.diagnostics > 0 and analysis.diagnostics[1].message or ""))
 end
 
 local function request(path: string, contents: string, needle: string,
@@ -225,8 +195,9 @@ function test_completion_service_hover_retains_analysis_until_refresh_and_retire
     test.assert(suffix_hover ~= nil and strings.find(suffix_hover, "Type: `string`") ~= nil,
       "hover did not remap an occurrence after the dummy and UTF-16 text")
     local hole = documents:capture(PATH, source_text.Position.new(2, 10))
-    test.assert(completion:hover(hole) == nil,
-      "the dummy token became a real editor occurrence")
+    local hole_hover? = hover_markdown(completion:hover(hole))
+    test.assert(hole_hover ~= nil and strings.find(hole_hover, "Type: `integer`") ~= nil,
+      "a complete name at the caret had no hover")
     do
       local access = store:acquire()
       defer access:release()
@@ -274,6 +245,8 @@ function test_completion_service_acceptance_refreshes_full_source_and_coalesces_
     local edit? = wire.as_object(item["textEdit"])
     test.assert(wire.as_string(edit["newText"]) == "combine(${1:count})$0",
       "acceptance fixture did not obtain the real callable snippet")
+    test.assert(completion:hover(documents:capture(PATH, source_text.Position.new(1, 48))) == nil,
+      "an unfinished name was described")
     local accepted = "function combine(count: integer): integer return count end\n" ..
       "function read(): integer local count = 1 return combine(count) end\n"
     local previous_requests = completion.requests
@@ -590,24 +563,23 @@ function test_completion_service_bounded_while_shared_compiler_permit_held(_cont
     open(documents, PATH, 1, text)
     local work = completion:capture(request(PATH, text, "return al"))
     local paused = false
-    local barrier = async.ResumeToken.new("completion.test.hydration-held")
-    local hydration = loader.restoration(function (): {string}
+    local barrier = async.ResumeToken.new("completion.test.analysis-held")
+    local analysis = async.run<|nil, value|>(function (): nil
       local permit = scheduler.acquire()
       defer permit:release()
       paused = true
       async.suspend(barrier, function () paused = false end)
-      return {}
+      return nil
     end)
-    defer hydration:close()
-    hydration:start()
     while not paused do async.yield() end
     local started = ffi.vscode_titan_monotonic_ms()
     local names, incomplete = labels(work())
     local elapsed = ffi.vscode_titan_monotonic_ms() - started
-    test.assert(paused, "completion resumed workspace hydration")
-    hydration:close()
+    test.assert(paused, "completion resumed saved analysis")
+    analysis:cancel(async.CancellationReason.simple("completion test released the permit"))
+    async.join(analysis)
     test.assert(#names == 0 and incomplete and elapsed < 2000.0,
-      "completion waited for shared hydration permit instead of returning bounded fallback")
+      "completion waited for the shared compiler permit instead of returning bounded fallback")
     await_preparation(completion)
     test.assert(contains(labels(work()), "alpha"), "private preparation did not resume after permit release")
   end)
@@ -676,66 +648,49 @@ function test_completion_service_provisional_candidates_follow_current_token_dur
   end)
 end
 
-function test_completion_service_restart_prepares_while_hydration_paused_and_select_never_decodes(_context: test.Context)
+function test_completion_service_completes_import_strings(_context: test.Context)
   runtime.run(function ()
-    local path = fs.tmpname()
-    defer fs.unlink(path)
-    do
-      local first = sql.open(path)
-      defer first:close()
-      seed_checked(first, {
-        bridge.ProjectModule.new("app", {bridge.SourceFile.new(PATH,
-          "local dep = import \"dep\"\nfunction f(): integer return dep.public() end\n")}),
-        bridge.ProjectModule.new("dep", {bridge.SourceFile.new(ROOT .. "/dep.titan",
-          "local record Box<|T|>\n value: T\nend\nfunction public(): integer return 1 end\n")}),
-      })
-    end
-    local store = sql.open(path)
+    local store = sql.open(":memory:")
     defer store:close()
-    local driver = lua.require("titan-compiler.driver") as {string: value}
-    local types = lua.require("titan-compiler.types") as {string: value}
-    local previous_imported = driver["imported"]
-    local previous_registry = types["registry"]
-    local imported: {string: value} = {}
-    local registry: {string: value} = {}
-    driver["imported"], types["registry"] = imported, registry
-    defer driver["imported"] = previous_imported
-    defer types["registry"] = previous_registry
-    local original_decode = driver["decode_project_entry"] as function (string, value): (value, value)
-    local decodes = 0
-    driver["decode_project_entry"] = function (payload: string, options: value): (value, value)
-      decodes = decodes + 1
-      return original_decode(payload, options)
-    end
-    defer driver["decode_project_entry"] = original_decode
-    local paused = false
-    local barrier = async.ResumeToken.new("completion.test.hydration-free")
-    local hydration = loader.restoration(function (): {string}
-      paused = true
-      async.suspend(barrier, function () paused = false end)
-      return {}
-    end)
-    defer hydration:close()
-    hydration:start()
-    while not paused do async.yield() end
+    seed(store, {
+      bridge.ProjectModule.new("app", {bridge.SourceFile.new(PATH, "local saved = 1\n")}),
+      bridge.ProjectModule.new("dep", {bridge.SourceFile.new(ROOT .. "/dep.titan", "function f() end\n")}),
+    })
     local documents = buffers.create()
     local completion = service.create(store, documents)
     defer completion:close()
-    local text = "local dep = import \"dep.titan\"\nfunction f(box: dep.Box<|integer|>): integer\n return box.va\nend\n"
+    local text = "local any = import \"\"\n"
     open(documents, PATH, 1, text)
-    local work = completion:capture(request(PATH, text, "box.va"))
+    local work = completion:capture(request(PATH, text, "import \""))
     work()
     await_preparation(completion)
-    test.assert(paused and contains(labels(work()), "value"),
-      "private generic completion required shared workspace hydration")
-    test.assert(decodes == 1, "preparation decoded more than its one required detached dependency")
-    local permit = scheduler.acquire()
-    defer permit:release()
-    for index = 1, 3 do
-      test.assert(contains(labels(work()), "value"), "published TEMP selection waited for the compiler permit")
+    local names, incomplete = labels(work())
+    test.assert(not incomplete and contains(names, "dep") and not contains(names, "app"),
+      "an import string did not offer the project's other modules")
+    -- Nothing in the project imports a standard module yet.
+    test.assert(contains(names, "titan.fs") and contains(names, "titan.string"),
+      "an import string did not offer the standard library")
+    test.assert(not contains(names, "titan.browser"), "an import string offered another target's module")
+    -- A later publication that did not check `dep` again keeps its prose.
+    for pass = 1, 2 do
+      local written: string? = nil
+      if pass == 1 then written = "About dep." end
+      do
+        local access = store:acquire()
+        defer access:release()
+        storage.publish_saved(access.connection, {storage.SavedModule("app", "project"),
+          storage.SavedModule("dep", "project", written)}, {ROOT}, {ROOT}, {}, nil)
+        sql.execute(access.connection, "UPDATE main.store_state SET published_generation=? WHERE singleton=1", 7 + pass)
+      end
+      completion:saved_changed(7 + pass, false)
+      local again = completion:capture(request(PATH, text, "import \""))
+      again()
+      await_preparation(completion)
+      local item = selected_item(again(), "dep")
+      local prose? = wire.as_object(item["documentation"])
+      test.assert(prose ~= nil and wire.as_string(prose["value"]) == "About dep.",
+        "an import string lost the module's own description")
     end
-    test.assert(decodes == 1 and driver["imported"] == imported and types["registry"] == registry,
-      "SELECT decoded a compiler payload or private preparation populated the shared registry")
   end)
 end
 
@@ -861,7 +816,36 @@ function test_completion_service_detached_dependencies_ignore_dirty_imports(_con
   end)
 end
 
-function test_completion_service_hover_declines_unwatched_unsaved_headers(_context: test.Context)
+function test_completion_service_rechecks_unwatched_unsaved_headers(_context: test.Context)
+  runtime.run(function ()
+    local header = fs.tmpname()
+    defer fs.unlink(header)
+    fs.write_file(header, "int prior_call(int argument);\n")
+    local store = sql.open(":memory:")
+    defer store:close()
+    seed(store, {bridge.ProjectModule.new("app", {bridge.SourceFile.new(PATH, "local saved = 1\n")})})
+    local documents = buffers.create()
+    local completion = service.create(store, documents)
+    defer completion:close()
+    local text = "foreign import " .. strings.format("%q", header) ..
+      "\nlocal kept = 1\nfunction read(): integer return kept + ffi. end\n"
+    open(documents, PATH, 1, text)
+    local offered = function (): {string}
+      local work = completion:capture(request(PATH, text, "ffi."))
+      work()
+      await_preparation(completion)
+      return labels(work())
+    end
+    test.assert(contains(offered(), "prior_call"), "an unsaved header's names were not offered")
+    test.assert(completion.hover_context == nil, "a hover rests on a header that nothing watches")
+    fs.write_file(header, "int fresh_call(int argument);\n")
+    local names = offered()
+    test.assert(contains(names, "fresh_call") and not contains(names, "prior_call"),
+      "a repeated request kept names from the header's old text")
+  end)
+end
+
+function test_completion_service_completes_beside_an_unsaved_header(_context: test.Context)
   runtime.run(function ()
     local header = fs.tmpname()
     defer fs.unlink(header)
@@ -879,12 +863,7 @@ function test_completion_service_hover_declines_unwatched_unsaved_headers(_conte
     work()
     await_preparation(completion)
     test.assert(contains(labels(work()), "newLocal"),
-      "volatile header fixture did not prepare compiler candidates")
-    test.assert(completion.ready ~= nil and #completion.ready.volatile_headers > 0,
-      "new unsaved header was incorrectly treated as watcher-owned")
-    test.assert(completion.hover_context == nil and
-      completion:hover(documents:capture(PATH, source_text.Position.new(1, 8))) == nil,
-      "hover retained C knowledge without watcher-owned header freshness")
+      "an unsaved header import hid the edited file's candidates")
   end)
 end
 
@@ -1007,11 +986,8 @@ function test_completion_service_ignores_open_inactive_variants_and_completes_se
     do
       local access = store:acquire()
       defer access:release()
-      storage.publish_saved(access.connection, {
-        storage.SavedDescriptor.new("pkg", 1, 2, "project", main_path,
-          "root-not-decoded", "", nil, {main_path, active_ops}, {}, {}, {}),
-      }, {"pkg"}, bridge.CompilerConfiguration.new({ROOT}, nil, nil, nil),
-        {ROOT}, {}, {})
+      storage.publish_saved(access.connection, {storage.SavedModule.new("pkg", "project")},
+        {ROOT}, {ROOT}, {}, {})
     end
     local empty_inventory_work = completion:capture(
       request(main_path, main_text, "return active"))

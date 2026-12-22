@@ -15,37 +15,41 @@ make install-server INSTALL_PREFIX="$HOME/.local"
 
 `install-server` installs `bin/titan-language-server` alongside the repository,
 Titan, and third-party licenses under `share/doc/titan-language-server`. It
-does not copy compiler Lua modules.
+does not copy the Titan providers or any other SDK file.
 
-### Why compiler Lua stays external
+### Why the compiler stays in the SDK
 
-The native binary statically links the Titan standard-library runtime, an
-embedded Lua 5.5 interpreter, libuv, llhttp, SQLite, and metadata-only standard
-interfaces (with OpenSSL following the build SDK), and exports the Lua C API so
-compiler native dependencies (`lfs`, `lpeglabel`, `luv`) bind into the same Lua
-state. Keeping `titan-compiler` external lets one executable serve multiple
-installed Titan SDKs across workspace roots without rebuilding the server.
+The native executable embeds Lua 5.5 and the Titan runtime and exports the Lua
+C API. At run time it loads the SDK's standard-library provider (`titan.so`)
+and compiler provider (`titan-compiler.so`; `.dll` on Windows) from
+`lib/titan/0.7`, and the compiler runs the SDK's Clang query worker
+(`libexec/titan/0.7/query`) for C imports. Only the TypeScript bindings
+generator (`titan-compiler.dts`) and its LPegLabel dependency load through
+Lua. Keeping the compiler in the SDK lets one executable serve multiple
+installed Titan `0.7` SDKs across workspace roots without rebuilding the
+server; C-header analysis needs LLVM/Clang 23 on `PATH` or in `TITAN_CLANG`.
 
 ### Environment variables and CLI options
 
-Configure the server environment to point at a compatible Titan SDK (Titan ABI
-`2`, `LANGUAGE_SERVER_API_VERSION == 1`):
+Configure the server environment to point at an installed Titan `0.7` SDK:
 
 ```sh
 export TITAN_ROOT="$HOME/.local/titan"
+export TITAN_PATH_0_7="$TITAN_ROOT/lib/titan/0.7"
 export TITAN_LS_LUA_PATH="$TITAN_ROOT/share/lua/5.5/?.lua;$TITAN_ROOT/share/lua/5.5/?/init.lua"
 export TITAN_LS_LUA_CPATH="$TITAN_ROOT/lib/lua/5.5/?.so"
 ```
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `TITAN_ROOT` | parent of executable directory | Default Titan SDK prefix supplying headers (`include/`), Lua sources (`src/`), and target providers (`lib/titan/0.6`, `lib/titan-browser/0.6`) |
-| `TITAN_LS_LUA_PATH` | `./?.lua` | Complete `package.path` template for `titan-compiler` Lua modules, used verbatim without `;;` expansion (ambient `LUA_PATH` is ignored) |
-| `TITAN_LS_LUA_CPATH` | `./?.so` (`./?.dll` on Windows) | Complete `package.cpath` template for compiler native Lua modules, used verbatim (ambient `LUA_CPATH` is ignored) |
+| `TITAN_ROOT` | found through `titanc --print-root` on `PATH` | Default Titan SDK prefix supplying the target packs (`lib/titan/0.7`, `lib/titan-browser/0.7`), their headers, and the C query worker |
+| `TITAN_PATH_0_7` | `!;!/../lib/titan/0.7`, then `TITAN_ROOT/lib/titan/0.7` | Titan provider path from which the server loads `titan` and `titan-compiler`; set it to the SDK's `lib/titan/0.7` so no other installation's providers load |
+| `TITAN_CLANG` | `clang` on `PATH` | LLVM/Clang 23 driver used for C-header analysis |
+| `TITAN_LS_LUA_PATH` | `./?.lua` | Complete `package.path` template for the `titan-compiler.dts` Lua modules, used verbatim without `;;` expansion (ambient `LUA_PATH` is ignored) |
+| `TITAN_LS_LUA_CPATH` | `./?.so` (`./?.dll` on Windows) | Complete `package.cpath` template for LPegLabel, used verbatim (ambient `LUA_CPATH` is ignored) |
 | `TITAN_LANGUAGE_SERVER_LOG_LEVEL` | `info` | Structured stderr log level: `off`, `error`, `info`, `debug`, or `trace` (invalid values log `logging.invalid_level` and use `info`) |
 | `TITAN_LS_TRUSTED_ROOTS` | empty | OS path-list (`:` on Unix, `;` on Windows) of absolute directories whose roots may honor `compiler_root` |
 | `TITAN_LS_MAX_WORKERS` | `4` | Maximum concurrent worker processes (overridden by `initializationOptions.maxWorkers`) |
-| `TITAN_PREFIX` | `<root>/.titan-ls` | Optional override relocating only the C probe cache; see [Cache and probe prefix layout](#cache-and-probe-prefix-layout) |
 
 Supported command-line options (`parse_options` in
 [`src/titan_language_server.titan`](../src/titan_language_server.titan)):
@@ -133,8 +137,8 @@ See [protocol boundary](server-data-flow.md#protocol-boundary) and
 ## Multi-root routing and dynamic workspaces
 
 One router session owns the client transport and spawns one isolated `--worker`
-child process per Titan root. Each worker keeps its own embedded Lua compiler,
-SQLite index, watchers, and caches.
+child process per Titan root. Each worker keeps its own compiler, SQLite
+index, watchers, and caches.
 
 ### Root discovery and document ownership
 
@@ -206,15 +210,15 @@ the same router session. See
 [project configuration](vscode-extension.md#project-configuration) for all
 `titan-config.lua` fields and browser-root requirements.
 
-In standalone sessions, browser roots using a Titan `0.6.4`+ SDK run the same
-automatic `.d.ts` binding synchronization, watching, diagnostics, safe orphan
-cleanup, `.d.ts` definition routing, and `.browser.titan` implementation routing
-as the VS Code extension, and degrade cleanly to a no-op on older SDKs. See
-[Browser roots](vscode-extension.md#browser-roots).
+In standalone sessions, browser roots run the same automatic `.d.ts` binding
+synchronization, watching, diagnostics, safe orphan cleanup, `.d.ts` definition
+routing, and `.browser.titan` implementation routing as the VS Code extension;
+binding generation is skipped when the SDK lacks the `titan-compiler.dts` Lua
+modules from `titan-browser`. See [Browser roots](vscode-extension.md#browser-roots).
 
 ### Trust policy and SDK validation
 
-Because loading a selected SDK executes its Lua and native C modules, the router
+Because loading a selected SDK executes its native providers and query worker, the router
 honors `compiler_root` only for trusted roots—roots whose canonical path equals
 or lies inside a directory from `initializationOptions.trustedRoots` or
 `TITAN_LS_TRUSTED_ROOTS`.
@@ -225,12 +229,16 @@ publishes a `configuration` diagnostic on the file that set `compiler_root`
 (cleared once trust is granted). Roots without `compiler_root` require no trust
 configuration.
 
-Before launching a worker, the router verifies that `compiler_root` contains a
-complete installed SDK (`share/lua/5.5/titan-compiler/driver.lua`,
-`lib/lua/5.5`, support module `lib/lua/5.5/titan.so` or `titan.dll`, standard
-provider `lib/titan/0.6/titan.a` or `titan.dll` plus `bin/lua.exe` on Windows,
-and `lib/titan-browser/0.6/{analysis-target,absent-modules,titan.a}` for
-`target = "browser"`). Missing or incompatible SDKs fail only that root. See
+Before launching a worker, the router verifies that `compiler_root` contains an
+installed Titan `0.7` SDK (`lib/titan/0.7/target.tpk`,
+`lib/titan/0.7/titan.so` and `titan-compiler.so` or their `.dll` forms, and
+`libexec/titan/0.7/query`, plus `lib/titan-browser/0.7/{target.tpk,titan.a}`
+for `target = "browser"`), then starts the worker with `TITAN_ROOT` and
+`TITAN_PATH_0_7` naming that SDK so it loads the SDK's own providers. A missing
+entry fails only that root with `compiler_root '<root>' is not an installed
+Titan SDK: missing <entry>`; a worker that cannot load the SDK's providers
+exits, and its root reports the exit. Replacing `target.tpk` or either
+provider changes the SDK identity and restarts that root's worker. See
 [compiler compatibility](server-data-flow.md#compiler-compatibility).
 
 ### Inspecting live workers (`titan/workspaceStatus`)
@@ -251,11 +259,10 @@ object per root:
 | `workerPid` | Live worker process ID, or `null` |
 | `generation` | Restart generation counter for this root |
 | `titanRoot` | Actual `TITAN_ROOT` reported by the running worker, or `null` |
-| `probePrefix` | Actual `TITAN_PREFIX` reported by the running worker, or `null` |
 
-Because `titanRoot` and `probePrefix` originate from the running worker process
-itself, they verify live per-root SDK and probe-cache isolation directly. The
-router also logs every root lifecycle transition to `stderr` with the root path.
+Because `titanRoot` originates from the running worker process itself, it
+verifies live per-root SDK isolation directly. The router also logs every root
+lifecycle transition to `stderr` with the root path.
 
 ## Agent harnesses
 
@@ -282,8 +289,8 @@ covering the parent directory that holds your worktrees:
 }
 ```
 
-`omp` inherits `TITAN_ROOT`, `TITAN_LS_LUA_PATH`, and `TITAN_LS_LUA_CPATH` from
-the process environment for roots without an override. Each slice under
+`omp` inherits `TITAN_ROOT`, `TITAN_PATH_0_7`, `TITAN_LS_LUA_PATH`, and
+`TITAN_LS_LUA_CPATH` from the process environment for roots without an override. Each slice under
 `/home/you/work` selects its own prefix in gitignored `titan-config.local.lua`,
 and `titan/workspaceStatus` confirms which worker and SDK serve each slice.
 
@@ -294,18 +301,10 @@ one-shot `titan-lsp-query.mjs` client, which handles server launch, readiness
 waiting, querying, and clean shutdown. See
 [Codex Plugin and Query Client](codex.md).
 
-## Cache and probe prefix layout
+## Cache layout
 
-Each root persists its SQLite index at `<root>/.titan-ls/index.sqlite3` and, by
-default, writes the compiler's C probe cache under
-`<root>/.titan-ls/var/cache/titan-probes/2`.
-
-Setting a nonempty `TITAN_PREFIX` in the server environment relocates only the
-probe cache: the router assigns each root its own isolated subdirectory
-`<TITAN_PREFIX>/roots/<digest>` keyed by a 16-hex-character digest of the
-canonical root path (`probe_prefix` in
-[`src/server/root_settings.titan`](../src/server/root_settings.titan)). Roots
-never share a probe directory because probe results depend on each root's SDK
-headers and preprocessing flags. See
+Each root persists its SQLite index at `<root>/.titan-ls/index.sqlite3`. C-header
+query answers are memoized in the worker process only; there is no persistent
+probe cache, and `TITAN_PREFIX` has no effect on the server. See
 [workspace storage](sqlite-backend-storage.md#location-and-opening) for cache
 schema and invalidation rules.

@@ -23,7 +23,7 @@ Indexing callers pass a work-accounting callback through `coordinate_index_with_
 
 `prepare` and `prepare_update` run outside any SQLite lease. For each replaced clean module, `append_snapshot_occurrences` drops symbols whose source file belongs to an imported module, then calls `validate_span` to verify that the compiler's exact span stays on one line, falls within `CoordinateIndex`, matches `symbol.name` byte for byte in saved source, and converts cleanly to UTF-16 coordinates. Hover summaries for modules, records, unions, and interfaces are pre-rendered to Markdown (`render_hover_summary`) so request handlers perform only scalar lookups.
 
-When a `PublicationPlan` (`publication_plan`) accompanies an update, it inspects `main.sqlite_master` for all five core semantic tables (`semantic_projects`, `semantic_files`, `semantic_summaries`, `semantic_occurrences`, and `semantic_dts_origins`) before `initialize_schema` recreates missing tables. If any table is absent—for example after an incomplete rebuild or partial deletion—`rebuild_all` is set so every module republishes its `@dts_origin` mappings and facts. Otherwise, modules whose `(revision, state)` pair matches the committed generation retain their existing `semantic_files`, `semantic_summaries`, `semantic_occurrences`, and `semantic_dts_origins` rows. `Cache:unpublished_projects` and `reusable_publication` in [`src/server/workspace_cache.titan`](../src/server/workspace_cache.titan) enforce the same `semantic_dts_origins` presence check.
+When a `PublicationPlan` (`publication_plan`) accompanies an update, it inspects `main.sqlite_master` for all five core semantic tables (`semantic_projects`, `semantic_files`, `semantic_summaries`, `semantic_occurrences`, and `semantic_dts_origins`) before `initialize_schema` recreates missing tables. If any table is absent—for example after an incomplete rebuild or partial deletion—`rebuild_all` is set so every module republishes its `@dts_origin` mappings and facts. Otherwise, modules whose `(revision, state)` pair matches the committed generation retain their existing `semantic_files`, `semantic_summaries`, `semantic_occurrences`, and `semantic_dts_origins` rows. `reusable_publication` in [`src/server/workspace_cache.titan`](../src/server/workspace_cache.titan) enforces the same `semantic_dts_origins` presence check.
 
 ### Staging and generation-fenced queries
 
@@ -61,7 +61,7 @@ end
 
 `item(string)` declares a single part named `value`. In a named pattern, the local binding sits on the left of `=` and the declared part name sits on the right. The shorthand `when pair{left}` binds a local `left` from the part `left`, so one source span simultaneously acts as a local definition and a part reference.
 
-The compiler bridge walks union `parts`, case-arm `bindings`, and constructor `values` via `AST_CHILD_FIELDS` in [`src/server/compiler_bridge/compiler_bridge.titan`](../src/server/compiler_bridge/compiler_bridge.titan). Part declarations, named constructor labels, and named pattern selectors share one declaration identity within their variant; a same-named part in another variant is independent, and a pattern alias (`label` above) has its own local binding identity. Saved-file analysis records every part's type reference and case binding; variant hover displays all declared part names and types, and generic constructor hover preserves applied payload types (for `Packet<|integer|>.moved`, a part declared `x: T` displays as `x: integer`) because analysis-only mode inspects the checked source expression prior to runtime generic erasure. The TextMate grammar in [`syntaxes/titan.tmLanguage.json`](../syntaxes/titan.tmLanguage.json) scopes variant names as `entity.name.tag.titan` and part names as `variable.parameter.titan` (see [Using the Titan VS Code Extension](vscode-extension.md) for line-scanner notes on contextual names such as `end`).
+The compiler reports a fact for every written union part, case binding and constructor label, and [`src/server/compiler_bridge/symbols.titan`](../src/server/compiler_bridge/symbols.titan) turns those into occurrences. Part declarations, named constructor labels, and named pattern selectors share one declaration identity within their variant; a same-named part in another variant is independent, and a pattern alias (`label` above) has its own local binding identity. Saved-file analysis records every part's type reference and case binding; variant hover displays all declared part names and types, and generic constructor hover preserves applied payload types (for `Packet<|integer|>.moved`, a part declared `x: T` displays as `x: integer`) because the checked expression still records the type arguments it was applied to ([`uses.titan`](../src/server/compiler_bridge/uses.titan)). The TextMate grammar in [`syntaxes/titan.tmLanguage.json`](../syntaxes/titan.tmLanguage.json) scopes variant names as `entity.name.tag.titan` and part names as `variable.parameter.titan` (see [Using the Titan VS Code Extension](vscode-extension.md) for line-scanner notes on contextual names such as `end`).
 
 To avoid overlapping spans in `main.semantic_occurrences`, a shorthand token is stored once under its local binding's `declaration_id` while persisting the selected part in `case_part_id` (indexed by the partial index `semantic_occurrences_case_part`). Workspaces built against an incompatible schema rebuild on startup; see [Location and opening](sqlite-backend-storage.md#location-and-opening). `SharedCaseName` represents this dual role at the query boundary: `occurrence_at` resolves the local binding at the caret, whereas `Index:occurrences` also matches `case_part_id` and projects the row as `SharedCaseName.part`:
 
@@ -92,11 +92,11 @@ end
 
 `server.semantic_features` is a three-file folder module layered directly over `server.semantic_index`:
 
-- [`semantic_features.titan`](../src/server/semantic_features/semantic_features.titan) owns module imports, `FOLDABLE_TAGS`, schema DDL for `main.semantic_hovers` and `main.semantic_folds`, `Features` query dispatch (`definition`, `implementation`, `references`, `matches_source`), and `PreparedView:publish`.
-- [`hover_and_folding.titan`](../src/server/semantic_features/hover_and_folding.titan) extracts hover type layers, formats hover Markdown, exports scalar hover rows for unsaved completion, and scans long-bracket comments for folding.
+- [`semantic_features.titan`](../src/server/semantic_features/semantic_features.titan) owns module imports, schema DDL for `main.semantic_folds`, `Features` query dispatch (`definition`, `implementation`, `references`, `matches_source`), and `PreparedView:publish`.
+- [`hover_and_folding.titan`](../src/server/semantic_features/hover_and_folding.titan) formats hover Markdown, exports scalar hover rows for unsaved completion, and converts the bridge's folds to editor lines.
 - [`rename.titan`](../src/server/semantic_features/rename.titan) builds in-memory edited modules, refuses renames on generated `.browser.titan` declarations, expands shorthand union patterns, and verifies compiler preflight results.
 
-`Features:definition`, `Features:implementation`, and `Features:references` resolve `occurrence_at` and map project-owned occurrences to `Location` records; symbols declared in external or foreign sources yield no navigation target. During publication, `PreparedView:publish` prunes `semantic_hovers` and `semantic_folds` by joining `main.semantic_files` *before* calling `self.index:publish`, ensuring removed folder contributors or files reassigned to another module leave no stale rows behind.
+`Features:definition`, `Features:implementation`, and `Features:references` resolve `occurrence_at` and map project-owned occurrences to `Location` records; symbols declared in external sources or C headers yield no navigation target. A `foreign function` or `foreign type` written in the project does, and it can be renamed. During publication, `PreparedView:publish` prunes `semantic_folds` by joining `main.semantic_files` *before* calling `self.index:publish`, ensuring removed folder contributors or files reassigned to another module leave no stale rows behind.
 
 ### Generated `.d.ts` navigation
 
@@ -107,61 +107,20 @@ Browser bindings generated from `.d.ts` files split definition and implementatio
   When the target lives in a generated `.browser.titan` file with a stored `DtsOrigin`, `resolve_dts_origin_location` builds candidate paths from `dts_inputs` and `resolve_logical_relative` against the owning `WritableRoot`. Each candidate must be a `.d.ts` path outside `excluded_child_roots` and `nested_config_boundaries` both lexically and after `fs.realpath`, its real path must lie inside `canonical_project_root`, and it must have no live nested `titan-config.lua` ancestor (`has_nested_config_ancestor`). The accepted `.d.ts` file is read via `dts_sync.read_checked_leaf` (`MAX_DTS_ORIGIN_BYTES`) and mapped from `(line, column, end_column)` through `source_text.coordinate_index` to a UTF-16 `Location`. If no safe `.d.ts` target resolves, `Features:definition` falls back to the `.browser.titan` location.
 - **`Features:implementation` (`textDocument/implementation`):** Resolves `occurrence_at` and `definition` directly to `location_for(definition)`, jumping to the generated `.browser.titan` declaration for `.d.ts`-backed symbols and falling back to the ordinary Titan declaration for non-generated symbols.
 
-### Hover extraction and long-comment folding
+### Hover and folding
 
-During `prepare_internal`, `hover_nodes` indexes AST nodes by `(filename, byte_offset, name)` and `materialize_hover` walks up enclosing `semantic_container` nodes (`expression`, `variable`, `type_syntax`) to capture `inferred_type`, `declared_type`, and coercion pairs (`original_type` -> `coerced_type`). Persisting those four scalar type slots in `main.semantic_hovers` lets `Features:hover` serve complete Markdown via `Hover:markdown` — summary or callable signature or type, optional `Cast to` line, visibility (`block`, `module`, `exported`), and LDoc documentation — without holding ASTs in memory. `PreparedView:completion_hovers` reuses `Hover:markdown` for unsaved completion hover under the `MAX_HOVER_ROWS` and `MAX_HOVER_BYTES` caps.
+A hover is the occurrence at the caret. Its row in `main.semantic_occurrences` already carries everything `Hover:markdown` prints:
 
-Folding combines two sources in deterministic order. First, `prepare_internal` converts non-synthetic AST nodes whose tag appears in `FOLDABLE_TAGS` (functions, methods, records, unions, interfaces, blocks, loops, `if`, `try`, `case`) into ranges ending at `converted.finish.line - 1` so closing `end` lines remain visible. Second, because the compiler AST discards comments, `SavedFile:append_long_comment_folds` scans raw saved bytes for `--[=[ ... ]=]` blocks while skipping short quoted strings and non-comment long-bracket string literals:
+1. The rendered summary of a module, record, union or Interface, or else a callable's signature with parameter names, or else the type.
+2. A `Cast to` line, when the expression is converted where it stands.
+3. The visibility: `block`, `module` or `exported`.
+4. The LDoc documentation.
 
-```titan
-local record LongBracket
-  const level: integer
-  const contents_start: integer
-end
--- ...
-local function SavedFile:append_long_comment_folds(filename: string,
-                                                   folds: {MaterializedFold},
-                                                   state: ExtractionState)
-  local source = self.contents
-  local index = 1
-  while index <= #source do
-    state:account()
-    local byte: integer = strings.byte(source, index)
-    if byte == 34 or byte == 39 then
-      index = skip_short_string(source, index, state)
-    elseif byte == 91 then
-      local literal? = long_bracket(source, index, state)
-      if literal == nil then
-        index = index + 1
-      else
-        local finish? = literal:finish(source, state)
-        if finish == nil then return end
-        index = finish
-      end
-    elseif byte == 45 and index < #source and
-        strings.byte(source, index + 1) == 45 then
-      local comment? = long_bracket(source, index + 2, state)
-      if comment == nil then
-        index = index + 2
-        while index <= #source and strings.byte(source, index) ~= 10 do
-          state:account()
-          index = index + 1
-        end
-      else
-        local finish? = comment:finish(source, state)
-        if finish == nil then return end
-        self:append_comment_fold(filename, index - 1, finish - 1, folds, state)
-        index = finish
-      end
-    else
-      index = index + 1
-    end
-  end
-end
-```
-*Source: [`src/server/semantic_features/hover_and_folding.titan`](../src/server/semantic_features/hover_and_folding.titan) — `LongBracket`, `SavedFile:append_long_comment_folds`*
+No syntax tree is needed to answer. `PreparedView:completion_hovers` renders the same Markdown for unsaved text, within `MAX_HOVER_ROWS` and `MAX_HOVER_BYTES`.
 
-`SavedFile:append_comment_fold` pulls `end_line` back by one line if non-whitespace code follows the closing `]=]` on the same line. Because structural ranges are appended first and `PreparedView:publish` writes `semantic_folds` with `INSERT OR IGNORE`, a structural fold takes precedence whenever both share the same start and end line.
+Folds come from the compiler bridge ([`outline.titan`](../src/server/compiler_bridge/outline.titan)), which walks the parsed syntax for declarations and nested blocks and then adds the long comments the parser kept. `SavedFile:append_fold` converts each one to editor lines. A structure folds up to the line before its closing line, so `end` stays visible. A long comment folds through its closing line, unless code follows the `]=]` there.
+
+Because structural ranges are appended first and `PreparedView:publish` writes `semantic_folds` with `INSERT OR IGNORE`, a structural fold takes precedence whenever both share the same start and end line.
 
 ### Shorthand-preserving rename and compiler preflight
 
@@ -219,9 +178,7 @@ The server's own tagged unions follow one rule: use named payload parts for data
 - `View` in [`src/server/application/application.titan`](../src/server/application/application.titan), the published saved-feature snapshot;
 - `DispatchResult`, `SemanticRequest`, and `CompletionRequest` in [`src/server/dispatcher.titan`](../src/server/dispatcher.titan), consumed outside request routing;
 - `OpenDocument`, `ChangeDocument`, and `TextDocument` in [`src/server/lsp_types.titan`](../src/server/lsp_types.titan), typed parser results shared across transport and buffers;
-- `InputDelivery` in [`src/server/protocol.titan`](../src/server/protocol.titan), a mutable owner whose methods manage reader acknowledgement;
-- `AdjustmentInfo` in [`src/server/compiler_bridge/compiler_bridge.titan`](../src/server/compiler_bridge/compiler_bridge.titan), the common shape shared by all six `Adjustment` variants.
-
+- `InputDelivery` in [`src/server/protocol.titan`](../src/server/protocol.titan), a mutable owner whose methods manage reader acknowledgement.
 Because a named variant is not a standalone type, flattening a record into variant parts pays off only when consumers handle the union and its destructured fields rather than passing the value independently.
 
 Runtime reflection stays confined to [`src/server/wire.titan`](../src/server/wire.titan). `wire.as_array` matches `reflect.inspect(subject)` against `is_array{array = value}` and returns the original array; JSON-RPC encodes explicit `wire.Object` and `wire.Array` containers and never serializes server model unions directly.

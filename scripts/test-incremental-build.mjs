@@ -31,7 +31,7 @@ function test_answer(context: test.Context) test.assert(leaf.answer() == 7) end
 `);
 const env = { ...process.env };
 for (const name of ["MAKEFLAGS", "MFLAGS", "MAKELEVEL", "LUA_PATH", "LUA_CPATH", "LUA_PATH_5_5", "LUA_CPATH_5_5",
-  "TITAN_SOURCE_PATH", "TITAN_PATH", "TITAN_PATH_0_6", "TITAN_FILTER"]) delete env[name];
+  "TITAN_PATH", "TITAN_PATH_0_6", "TITAN_PATH_0_7", "TITAN_FILTER"]) delete env[name];
 function run(label, command, args, expected = 0) {
   const result = spawnSync(command, args, { cwd: repository, env, encoding: "utf8", timeout: 600_000, maxBuffer: 32 * 1024 * 1024 });
   assert.equal(result.status, expected, `${label}: ${result.error?.message ?? result.stderr}`);
@@ -39,7 +39,7 @@ function run(label, command, args, expected = 0) {
 }
 async function make(label) {
   const log = run(label, "make", ["--no-print-directory", "-j2", `TITAN_PREFIX=${prefix}`, `SOURCE_ROOT=${source}`,
-    `BUILD_ROOT=${build}`, `SERVER=${server}`, "BUILD_PROFILE=validation", "TITAN_FLAGS=-v", "server", "server-test-build"]);
+    `BUILD_ROOT=${build}`, `SERVER=${server}`, "TITAN_FLAGS=-v", "server", "server-test-build"]);
   await writeFile(path.join(output, label + ".log"), log);
   assert.equal(run(label + " server", server, [], 7), "");
   const native = run(label + " tests", "make", ["--no-print-directory", `TITAN_PREFIX=${prefix}`, `BUILD_ROOT=${build}`, "server-test-run"]);

@@ -1,9 +1,16 @@
 # Using the Titan VS Code Extension
 
-The Titan VS Code extension bundles a platform-specific native language server,
-compatible `titan-compiler` Lua modules, SDK headers, Lua sources, and the
-release-matched browser semantic pack. Editing native or browser Titan projects
-in VS Code requires no separate Titan installation.
+The Titan VS Code extension bundles a platform-specific native language server
+with the Titan `0.7` standard-library and compiler providers it loads, the
+native and browser target packs with their headers, the Clang C-header query
+worker, and the TypeScript bindings generator. Editing native or browser Titan
+projects in VS Code requires no separate Titan installation. Analyzing C headers
+requires LLVM/Clang 23 on the host: the bundled query worker links its shared
+libraries, and the server asks `clang` (from `TITAN_CLANG`, or `PATH` in the
+environment launching VS Code) for its builtin headers. This covers
+`foreign import` and the standard modules whose interfaces expose C types,
+such as `titan.lua`. On macOS the
+bundled standard-library provider also links Homebrew's `openssl@3`.
 
 ## Installing and updating
 
@@ -39,7 +46,7 @@ Packages are target-specific (`linux-x64`, `linux-arm64`, `darwin-arm64`,
 supported by `Makefile`; see [Windows](#windows) and
 [Windows builds](native-build.md#experimental-windows-build)).
 Packaging inputs, glibc baselines, and bundled-library notices are covered in
-[browser semantic SDK](native-build.md#paired-browser-semantic-pack).
+[concurrent builds and packaging](native-build.md#concurrent-builds-and-packaging).
 
 The extension declares `untrustedWorkspaces.supported: false` and
 `virtualWorkspaces.supported: false` in [`package.json`](../package.json). Open
@@ -68,9 +75,9 @@ diagnostics or cross-file navigation.
   stable generation. Renaming a symbol declared in a generated `.browser.titan`
   module is refused; edit the source `.d.ts` declaration (or its `@titan-rename`
   directive) instead.
-- **Out-of-scope navigation:** FFI definition navigation, external-source
-  navigation, and watching external source trees are excluded from editor
-  navigation.
+- **Out-of-scope navigation:** Definitions and renames of names from C headers,
+  external-source navigation, and watching external source trees are excluded
+  from editor navigation.
 
 Completion and live hover operate on unsaved editor buffers:
 
@@ -132,17 +139,16 @@ for the rename implementation.
 
 `foreign import "header.h"` declarations and explicit `.titan` source imports
 contribute in declaration order to the module's builtin `ffi` namespace.
-Written `ffi` roots and C value members support hover and references within
-their module (without definition or rename targets). Foreign types live in their
-own unqualified namespace (`foreign int`, `foreign *Name`,
-`foreign type Name = ...`).
+Written `ffi` roots and C value members from headers support hover and
+references within their module (without definition or rename targets). A
+`foreign function` or `foreign type` written in the project also supports
+definition and rename. Foreign types live in their own unqualified namespace
+(`foreign int`, `foreign *Name`, `foreign type Name = ...`).
 
-Ordinary Titan analysis needs no C compiler. A native root that imports C
-headers requires a native C toolchain on the host. The VSIX supplies Titan, Lua,
-libuv, llhttp, and SQLite headers, plus OpenSSL headers when built against a
-bundled-OpenSSL SDK; with system OpenSSL or third-party C libraries, supply
-headers through the host C toolchain or `extra_ffi_include_dirs` and
-`extra_ffi_cppflags`.
+Analyzing C headers needs the host's LLVM/Clang 23, as described at the top of
+this page. The VSIX supplies the Titan runtime, Lua, libuv, llhttp, and SQLite
+headers; supply OpenSSL and other third-party headers through the host's system
+include directories or `extra_ffi_include_dirs` and `extra_ffi_cppflags`.
 
 A `foreign function` omits the `foreign` prefix on C types in its signature and
 body (for example `local count: *int = context as *int`), while
@@ -173,10 +179,10 @@ fields are rejected. Relative paths resolve from the workspace root.
 include = { "./titan", "./spec/stdlib/titan" }
 exclude = { "./examples", "./spec/fixtures" }
 source_module_roots = { ".", "./spec/stdlib/titan", "./vendor/titan" }
-binary_modules_root = ".titan/lib/titan/0.6"
+binary_modules_root = ".titan/lib/titan/0.7"
 target = "native"
 extra_ffi_include_dirs = { "include", "vendor/include" }
-extra_ffi_cppflags = "-DPROJECT_FFI=1 '-Ivendor path/include'"
+extra_ffi_cppflags = "-DPROJECT_FFI=1 -Ivendor/include"
 ```
 
 | Field | Default | Meaning |
@@ -187,7 +193,7 @@ extra_ffi_cppflags = "-DPROJECT_FFI=1 '-Ivendor path/include'"
 | `target` | `"native"` | Analysis target: `"native"` or `"browser"` (tracked `titan-config.lua` only) |
 | `binary_modules_root` | selected SDK provider directory | Compiled provider directory for the active target |
 | `extra_ffi_include_dirs` | `{}` | Additional C include directories for `foreign import` |
-| `extra_ffi_cppflags` | none | `-I` and `-D` flags in `TITAN_EXTRA_CPPFLAGS` shell-word syntax, appended to the inherited environment for editor analysis only (pass matching flags to `titanc`) |
+| `extra_ffi_cppflags` | none | Shell-quoted `-I DIR`, `-D NAME[=VALUE]` and `-U NAME` words, with or without the space, for editor analysis only; the last word about a macro wins (pass matching `-I`/`-D` switches to `titanc`); any other word is a configuration error |
 | `compiler_root` | server's `TITAN_ROOT` | Installed Titan SDK prefix for this root; relative paths resolve from the root |
 
 ### Logical module identity and target variants
@@ -216,25 +222,24 @@ unlabeled files and reads standard-library interfaces from Wasm provider
 archives. The language server performs typechecking only; building, linking, and
 running browser targets remain command-line tasks.
 
-The default VSIX carries the matching browser semantic pack (`analysis-target`,
-`absent-modules`, and Wasm `titan.a`), so ordinary browser editing requires no
-`wasi-sdk` installation. When a browser root imports C headers or requires a C
-probe, install **`wasi-sdk` 34** and set `WASI_SDK_PATH` to its root (or place
-its `bin` directory on `PATH`) in the environment launching VS Code. Without
-`wasi-sdk` 34, only the affected C-importing module receives a diagnostic; the
-server never runs a native C compiler for browser analysis.
+The default VSIX carries the browser target pack (`target.tpk`, Wasm
+`titan.a`, and the pack's Lua, runtime and WASI sysroot headers), so browser
+editing, including browser C imports, requires no `wasi-sdk` installation. Browser
+C imports still use the host's LLVM/Clang 23, or `wasi-sdk`'s own Clang when
+`WASI_SDK_PATH` is set.
 
 When a browser root also sets `compiler_root`, that SDK must supply its own
-matching `lib/titan-browser/0.6/{analysis-target,absent-modules,titan.a}`. An
-incomplete or mismatched SDK fails that root without borrowing the VSIX pack.
+`lib/titan-browser/0.7/{target.tpk,titan.a}` from the `titan-browser` rock. An
+incomplete SDK fails that root without borrowing the VSIX pack.
 
-When running against a Titan `0.6.4` or newer compiler, browser roots also
-automatically watch `.d.ts` files inside `source_module_roots` within the
-workspace root (skipping `node_modules`, excluded paths, and nested project
-directories) and synchronize generated `.browser.titan` and `.bindings.mjs`
-bindings before each analysis pass. On pre-`0.6.4` compilers, binding
-synchronization is skipped automatically without affecting ordinary browser
-editing.
+Browser roots also automatically watch `.d.ts` files inside
+`source_module_roots` within the workspace root (skipping `node_modules`,
+excluded paths, and nested project directories) and synchronize generated
+`.browser.titan` and `.bindings.mjs` bindings before each analysis pass.
+Binding synchronization is skipped when the selected SDK lacks the
+`titan-compiler.dts` Lua modules that `titan-browser` installs, without
+affecting ordinary browser editing. Modules that are present but cannot load are
+reported as an error, so outdated bindings are never kept silently.
 
 - **Incremental caching:** The server caches file metadata and content digests
   so unchanged `.d.ts` files avoid unnecessary regeneration. On a fresh
@@ -340,30 +345,30 @@ starts one server session per VS Code workspace folder.
   `verbose` for full JSON-RPC payloads (live, without restarting). Reset to
   `off` afterward because `verbose` traces can contain source text.
 - **Workspace cache (`.titan-ls`):** Each root stores its SQLite index in
-  `<root>/.titan-ls/index.sqlite3` and its C probe cache in
-  `<root>/.titan-ls/var/cache/titan-probes/2` (`.titan-ls` includes a
-  `.gitignore` and is never scanned or watched). Compatible restarts answer from
-  SQLite immediately while restoring compiler declarations in the background;
-  compiler, server-build, or semantic config changes rebuild automatically. If
+  `<root>/.titan-ls/index.sqlite3` (`.titan-ls` includes a `.gitignore` and
+  is never scanned or watched). Compatible restarts answer from SQLite
+  immediately; compiler, server-build, or semantic config changes rebuild automatically. If
   the database cannot open, the server logs the error and runs in memory. To
-  reset the cache, close VS Code (or stop the server) and delete `.titan-ls`—or
-  delete only `index.sqlite3` to keep C probe results. Clear the probe directory
-  separately when host headers change or when `TITAN_PREFIX` relocates probes
-  ([cache and probe prefix layout](language-server.md#cache-and-probe-prefix-layout)).
-  See [workspace storage](sqlite-backend-storage.md#location-and-opening).
+  reset the cache, close VS Code (or stop the server) and delete `.titan-ls`.
+  C-header query answers are memoized only inside the running server
+  ([cache layout](language-server.md#cache-layout)). See
+  [workspace storage](sqlite-backend-storage.md#location-and-opening).
 
 ## Windows
 
-Windows x64 support is experimental. It uses a native CLANG64/UCRT Titan SDK, a
-DLL application, and a shared Lua DLL; the extension launches
-`bin/titan-language-server.exe` and loads `.dll` compiler modules. See
+Windows x64 support is experimental. It uses a native CLANG64/UCRT Titan SDK and
+a shared Lua DLL; the extension launches `bin/titan-language-server.exe`, which
+loads the bundled `titan.dll` and `titan-compiler.dll` providers. Native C
+imports need the MSYS2 CLANG64 LLVM/Clang 23 `bin` directory on `PATH` (or
+`TITAN_CLANG`), whose DLLs the bundled `query.exe` worker also loads. See
 [experimental Windows builds](native-build.md#experimental-windows-build) for
 build setup and validation gates.
 
-A trusted root's `compiler_root` on Windows requires `bin/lua.exe` and
-`lib/titan/0.6/titan.dll` in the selected SDK (the language server retains its
-own runtime DLLs); an incomplete or incompatible SDK fails that root without
-substituting the bundled SDK. See
+A trusted root's `compiler_root` on Windows requires
+`lib/titan/0.7/{target.tpk,titan.dll,titan-compiler.dll}` and
+`libexec/titan/0.7/query.exe` in the selected SDK (the language server retains
+its own runtime DLLs); an incomplete SDK fails that root without substituting
+the bundled SDK. See
 [compiler compatibility](server-data-flow.md#compiler-compatibility).
 
 Windows source paths must be fully qualified drive paths (`C:/project`,

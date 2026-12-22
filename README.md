@@ -3,23 +3,25 @@
 This repository provides the VS Code extension and the standalone stdio
 language server for the
 [Titan programming language](https://github.com/mascarenhas/titan). The server
-is written in Titan (~35,700 lines) and speaks standard `Content-Length`-framed
+is written in Titan (~29,600 lines) and speaks standard `Content-Length`-framed
 JSON-RPC over stdio. A bundled, skills-only Codex plugin queries the same
 executable; see [Codex Plugin and Query Client](docs/codex.md).
 
-A target-specific VSIX is self-contained for ordinary native and browser
-editing: it bundles the statically linked `titan-language-server` executable
-(Titan runtime, embedded Lua 5.5, libuv, llhttp, SQLite, and metadata-only
-standard interfaces), compatible `titan-compiler` Lua modules, SDK headers, Lua
-sources, and the matching browser semantic pack. Running `titan-language-server`
-outside VS Code acts as a multi-root router that loads external compiler
-modules from an installed Titan SDK.
+A target-specific VSIX bundles the `titan-language-server` executable (Titan
+runtime and embedded Lua 5.5) together with the Titan `0.7` standard-library
+and compiler providers it loads, the native and browser target packs with
+their headers, the Clang C-header query worker, and the TypeScript bindings
+generator. Running `titan-language-server` outside VS Code acts as a multi-root
+router that loads the providers of an installed Titan SDK. C-header analysis
+(`foreign import`) uses the host's LLVM/Clang 23, which the VSIX does not
+bundle; on macOS the bundled standard-library provider also uses Homebrew's
+`openssl@3`.
 
 ## Using the VS Code extension
 
 Download the prebuilt platform VSIX (and `SHA256SUMS`) for your system from the
 [latest GitHub Release](https://github.com/mascarenhas/vscode-titan/releases/latest)
-(version `0.1.3` bundles Titan `0.6.7` and ships `titan-linux-x64.vsix`, `titan-linux-arm64.vsix`,
+(version `0.2.0` bundles Titan `0.7.0` and ships `titan-linux-x64.vsix`, `titan-linux-arm64.vsix`,
 `titan-darwin-arm64.vsix`, `titan-darwin-x64.vsix`, `titan-win32-x64.vsix`, and
 `SHA256SUMS`), verify its checksum, install it, and open any trusted workspace
 folder containing `.titan` files:
@@ -45,9 +47,8 @@ Out of the box, the extension provides:
 - LDoc-style module and declaration documentation in hover and completion, with
   links into the Titan manual.
 - Native and browser (`target = "browser"`) typechecking in separate roots of
-  one workspace. With Titan `0.6.4` or newer compilers, browser roots also watch
-  `.d.ts` files and keep generated `.browser.titan` and `.bindings.mjs` bindings
-  synchronized (skipped automatically on older compilers). **Go to Definition**
+  one workspace. Browser roots also watch `.d.ts` files and keep generated
+  `.browser.titan` and `.bindings.mjs` bindings synchronized. **Go to Definition**
   opens the source `.d.ts` declaration, **Go to Implementation** opens the
   generated `.browser.titan` module, and hover displays the generated
   provenance.
@@ -79,11 +80,12 @@ make -j2 server
 make install-server INSTALL_PREFIX="$HOME/.local"
 ```
 
-Because compiler Lua modules stay external to the binary, point the server's
-environment at the matching installed Titan SDK:
+The executable loads the Titan compiler and standard library from an installed
+Titan `0.7` SDK at run time; point the server's environment at it:
 
 ```sh
 export TITAN_ROOT="$HOME/.local/titan"
+export TITAN_PATH_0_7="$TITAN_ROOT/lib/titan/0.7"
 export TITAN_LS_LUA_PATH="$TITAN_ROOT/share/lua/5.5/?.lua;$TITAN_ROOT/share/lua/5.5/?/init.lua"
 export TITAN_LS_LUA_CPATH="$TITAN_ROOT/lib/lua/5.5/?.so"
 ```
@@ -97,15 +99,15 @@ layout.
 
 Building from source requires:
 
-- an installed Titan `0.6.x` SDK (`titanc` on `PATH`, or `TITAN_PREFIX`
+- an installed Titan `0.7.x` SDK (`titanc` on `PATH`, or `TITAN_PREFIX`
   pointing to its prefix), installed via `luarocks install titan` and, for full
-  builds and VSIX packaging, `luarocks install titan-browser` (or the
-  [browser semantic SDK](docs/native-build.md#paired-browser-semantic-pack);
+  builds and VSIX packaging, `luarocks install titan-browser` (the
+  [browser target pack](docs/native-build.md#the-browser-target-pack);
   `make server` needs only the native SDK);
-- `wasi-sdk` 34, Binaryen `version_133`, and Node.js 26+ when installing
-  `titan-browser` from LuaRocks (and `wasi-sdk` 34 for live browser foreign-C
-  checks);
-- a C toolchain with Titan's native prerequisites;
+- LLVM/Clang 23 and LLD, which build the Titan SDK, link the server, and
+  analyze C headers;
+- Node.js 26+ to install the Titan source rocks, and `wasi-sdk` 34 with
+  Binaryen `version_133` to install `titan-browser`;
 - GNU Make 4.2 or newer (on macOS, install Homebrew `make` and place its
   `libexec/gnubin` directory first on `PATH`; see
   [SDK selection](docs/native-build.md#sdk-selection));
@@ -147,9 +149,9 @@ To launch the extension in a VS Code Extension Development Host:
 | Document | Covers |
 | --- | --- |
 | [Using the Titan VS Code Extension](docs/vscode-extension.md) | VSIX installation, editing features, `titan-config.lua`, extension settings, multi-root/symlink/remote workspaces, logs, `.titan-ls` cache, Windows notes |
-| [Using the Standalone Language Server](docs/language-server.md) | `titan-language-server` CLI install, compiler discovery, LSP initialization options, multi-root routing, per-root SDKs and trust, `omp` setup, probe cache layout |
+| [Using the Standalone Language Server](docs/language-server.md) | `titan-language-server` CLI install, compiler discovery, LSP initialization options, multi-root routing, per-root SDKs and trust, `omp` setup, cache layout |
 | [Codex Plugin and Query Client](docs/codex.md) | Repository marketplace setup, `titan-lsp-query.mjs` one-shot JSON CLI, sandbox escalation, exit codes |
-| [*Inside `vscode-titan`*](docs/index.md) | Architecture book: multi-root routing, framing and async concurrency, Lua/C compiler bridge, SQLite indexing, semantic features, completion, native builds, coverage, benchmarks |
+| [*Inside `vscode-titan`*](docs/index.md) | Architecture book: multi-root routing, framing and async concurrency, compiler bridge, SQLite indexing, semantic features, completion, native builds, coverage, benchmarks |
 
 Titan issue [mascarenhas/titan#91](https://github.com/mascarenhas/titan/issues/91)
 defines the initial scope, and

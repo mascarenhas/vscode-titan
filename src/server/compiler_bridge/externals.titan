@@ -1,0 +1,87 @@
+-- Where an imported module outside the project would come from now, without
+-- reading or checking it.
+
+--- The files that can satisfy one import. `paths` lists the elected source
+-- files and every compiled provider candidate present; `state` is their
+-- filesystem identity.
+record ExternalLocation
+  const module_name: string
+  const paths: string
+  const state: string
+end
+
+--- An import with no file that could satisfy it.
+function unlocated(module_name: string): ExternalLocation
+  const nothing = content_identity.digest("")
+  return ExternalLocation(module_name, nothing, nothing)
+end
+
+local function Compiler:provider_extensions(): {string}
+  case self.pack.spec.object_format
+  when coff() then return {".dll"}
+  when wasm() then return {".a"}
+  else return {".so", ".a"}
+  end
+end
+
+-- `a.b` can be carried by the bundle `a` as well as by its own `a/b`.
+local function carriers(module_name: string): {string}
+  const stem = strings.gsub(module_name, "[.]", function(_: string): string return "/" end)
+  const result: {string} = {}
+  local first = 1
+  while true do
+    const slash? = strings.find(stem, "/", first, true)
+    if slash == nil then break end
+    result[#result + 1] = strings.sub(stem, 1, slash - 1)
+    first = slash + 1
+  end
+  result[#result + 1] = stem
+  return result
+end
+
+local function Compiler:locate(sources: resolver.Sources, module_name: string): ExternalLocation
+  const located = strings.writer()
+  const state = strings.writer()
+  case sources:select(module_name, Running())
+  when ok(selection) then
+    case selection
+    when selected(unit) then
+      for index = 1, #unit.files do
+        const path = unit.files[index].canonical_path
+        located:write("s" .. #path .. ":" .. path)
+        state:write(content_identity.stat_identity(path))
+      end
+    else
+    end
+  when failed(issues) then located:write("f" .. first_failure(issues))
+  else
+  end
+  const extensions = self:provider_extensions()
+  const stems = carriers(module_name)
+  for root = 1, #self.binaries do
+    for stem = 1, #stems do
+      for extension = 1, #extensions do
+        const path = paths.join(self.binaries[root], stems[stem] .. extensions[extension])
+        if fs.stat(path) ~= nil then
+          located:write("b" .. #path .. ":" .. path)
+          state:write(content_identity.stat_identity(path))
+        end
+      end
+    end
+  end
+  return ExternalLocation(module_name, content_identity.digest(located:drain()),
+    content_identity.digest(state:drain()))
+end
+
+--- Locate each named module under the configured source and provider roots.
+function Compiler:locate_externals(module_names: {string}): {ExternalLocation}
+  const result: {ExternalLocation} = {}
+  case resolver.sources(resolver.filesystem(), self.source_roots as const {string},
+                        self.pack.spec.source_label, {}, self.options.installed_source)
+  when ok(sources) then
+    for index = 1, #module_names do result[index] = self:locate(sources, module_names[index]) end
+  when failed(issues) then raise BridgeError(COMPILER_MODULE, first_failure(issues))
+  else raise BridgeError(COMPILER_MODULE, "compiler request was cancelled")
+  end
+  return result
+end

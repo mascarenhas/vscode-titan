@@ -1,0 +1,621 @@
+-- Detached occurrences of one checked module: every checker fact, plus the
+-- namespaces, type binders and union parts that only the syntax names.
+
+--- Saved project files of one analysis, keyed by canonical path.
+local record SavedFiles
+  const names: {string: string}
+  const modules: {string: string}
+end
+
+local function SavedFiles:filename(file: source.SourceFile): string
+  return self.names[file.canonical_path] or file.canonical_path
+end
+
+local function SavedFiles:location(file: source.SourceFile, offset: integer): SourceLocation
+  const line, column = file:line_column(offset)
+  return SourceLocation(self:filename(file), line, column)
+end
+
+local function SavedFiles:span(span: source.Span): SourceSpan
+  return SourceSpan(self:location(span.file, span.first), self:location(span.file, span.limit))
+end
+
+local function module_imports(tree: syntax.ModuleSyntax, files: SavedFiles): {Import}
+  const result: {Import} = {}
+  for index = 1, #tree.declarations do
+    const declaration = tree.declarations[index]
+    case declaration.kind
+    when import_module(name, path) then
+      const module_name, required = syntax.normalize_import(path)
+      result[#result + 1] = Import(name.text, module_name, required,
+        files:location(name.span.file, name.span.first))
+    else
+    end
+  end
+  return result
+end
+
+local function type_tag(ty: types.Type): string
+  case ty
+  when nil_type() then return "nil"
+  when boolean() then return "boolean"
+  when integer() then return "integer"
+  when float() then return "float"
+  when string() then return "string"
+  when value() then return "value"
+  when option() then return "option"
+  when array() then return "array"
+  when map() then return "map"
+  when callable() then return "function"
+  when nominal() then return "nominal"
+  when parameter() then return "parameter"
+  when foreign() then return "foreign"
+  when owned() then return "owned"
+  else return "type"
+  end
+end
+
+local function document_text(document: types.Document?): (string?, DtsOrigin?)
+  if document == nil then return nil, nil end
+  const tags: {documentation.Tag} = {}
+  local origin: DtsOrigin? = nil
+  for index = 1, #document.tags do
+    const tag = document.tags[index]
+    tags[index] = documentation.Tag(tag.name, tag.value)
+    if tag.name == "dts_origin" and origin == nil then origin = parse_dts_origin(tag.value) end
+  end
+  const rendered = documentation.Documentation(document.summary, document.description, tags):markdown()
+  if rendered == "" then return nil, origin end
+  return rendered, origin
+end
+
+local function position_id(span: source.Span): string
+  return span.file.canonical_path .. ":" .. span.first
+end
+
+local record ModuleAlias
+  const name: syntax.Identifier
+  const module: string
+  const source_required: boolean
+end
+
+--- The identity of every declaration in one module that others can refer to, keyed by
+-- where its name is written. An importer keeps its published occurrences while
+-- the declaring file is edited, so these identities are names, not positions.
+local record Identities
+  const by_position: {string: string}
+  const known: {string: boolean}
+end
+
+local function Identities:add(module: string, name: syntax.Identifier, key: string)
+  const id = module .. "\0" .. key
+  if self.known[id] then return end
+  self.known[id] = true
+  self.by_position[position_id(name.span)] = id
+end
+
+-- Parameters are numbered as the checker numbers named-argument labels.
+local function Identities:parameters(module: string, callable: string, parameters: const {syntax.Parameter})
+  for index = 1, #parameters do
+    self:add(module, parameters[index].name, callable .. "\0" .. index)
+  end
+end
+
+local function Identities:union(module: string, owner: string, variants: const {syntax.Variant})
+  for index = 1, #variants do
+    const variant = variants[index]
+    const key = owner .. "." .. variant.name.text
+    self:add(module, variant.name, key)
+    for part = 1, #variant.parts do
+      const name? = variant.parts[part].name
+      if name then self:add(module, name, key .. "\0" .. name.text) end
+    end
+  end
+end
+
+local function Identities:interface(module: string, owner: string, members: const {syntax.InterfaceMember})
+  for index = 1, #members do
+    case members[index]
+    when field(name) then self:add(module, name, owner .. "." .. name.text)
+    when method(name, signature) then
+      self:add(module, name, owner .. "." .. name.text)
+      self:parameters(module, owner .. "." .. name.text, signature.parameters)
+    end
+  end
+end
+
+local function Identities:declaration(module: string, declaration: syntax.Decl)
+  case declaration.kind
+  when raw_func(name, parameters) then
+    self:add(module, name, name.text)
+    self:parameters(module, name.text, parameters)
+  when c_alias(name) then self:add(module, name, name.text .. "\0foreign")
+  when alias(name) then self:add(module, name, name.text .. "\0type")
+  when record_type(name, fields) then
+    self:add(module, name, name.text)
+    for index = 1, #fields do self:add(module, fields[index].name, name.text .. "." .. fields[index].name.text) end
+  when union_type(name, variants) then
+    self:add(module, name, name.text)
+    self:union(module, name.text, variants)
+  when interface_type(name, members) then
+    self:add(module, name, name.text .. "\0type")
+    self:interface(module, name.text, members)
+  when func(name, parameters) then
+    self:add(module, name, name.text)
+    self:parameters(module, name.text, parameters)
+  when method(owner, _, name, signature) then
+    self:add(module, name, owner.text .. "." .. name.text)
+    self:parameters(module, owner.text .. "." .. name.text, signature.parameters)
+  when static(owner, _, name, signature) then
+    self:add(module, name, owner.text .. "." .. name.text)
+    self:parameters(module, owner.text .. "." .. name.text, signature.parameters)
+  when variable(_, binding) then self:add(module, binding.name, binding.name.text)
+  else
+  end
+end
+
+-- A compiled provider has no source positions, so it knows no identity.
+local function Catalogs:identity(name: string): Identities
+  const known? = self.identities[name]
+  if known then return known end
+  const identities = Identities({}, {})
+  self.identities[name] = identities
+  const entry? = self:entry(name)
+  if entry and entry.module then
+    const tree = entry.module.syntax
+    for index = 1, #tree.declarations do identities:declaration(name, tree.declarations[index]) end
+  end
+  return identities
+end
+
+--- The identity a checker declaration key stands for. A named-argument label
+-- of a default constructor is the field, and of a variant the part, it fills.
+local function Catalogs:member_identity(module: string, member: string): string
+  const id = module .. "\0" .. member
+  const label? = strings.find(member, "\0", 1, true)
+  if label == nil or self:identity(module).known[id] then return id end
+  const index? = math.tointeger(strings.sub(member, label + 1))
+  const callable = strings.sub(member, 1, label - 1)
+  const catalog = self:module(module)
+  const symbol? = catalog.callables[callable]
+  if index == nil or symbol == nil or symbol.owner == nil or index > #symbol.names then return id end
+  if catalog:variant(callable) then return module .. "\0" .. callable .. "\0" .. symbol.names[index] end
+  if symbol.name == "new" then return module .. "\0" .. symbol.owner.name .. "." .. symbol.names[index] end
+  return id
+end
+
+-- A local declaration is only referred to from its own module, which is
+-- rechecked whenever its files change; its position identifies it.
+local function Identities:at(position: string): string
+  return self.by_position[position] or position
+end
+
+local record Occurrences
+  const module: string
+  const files: SavedFiles
+  const uses: Uses
+  const summaries: Summaries
+  const aliases: {string: ModuleAlias}
+  const identities: Identities
+  -- The union part each shorthand case binding also names.
+  const shorthands: {string: string}
+  const list: {SymbolOccurrence}
+  const seen: {string: boolean}
+end
+
+--- What one occurrence says about its declaration.
+local record Description
+  const visibility: DeclarationVisibility
+  const type_info: TypeInfo?
+  const signature: CallableSignature?
+  const summary_id: integer?
+  const document: types.Document?
+end
+
+local function Occurrences:add(name: source.Span, declaration_id: string?, description: Description,
+                               defines: boolean?)
+  const position = position_id(name)
+  if self.seen[position] or name.limit <= name.first then return end
+  self.seen[position] = true
+  const text?, origin? = document_text(description.document)
+  const cast? = self.uses.casts[name]
+  self.list[#self.list + 1] = SymbolOccurrence {
+    name = name:text(),
+    declaration_id = declaration_id,
+    role = defines and OccurrenceRole.definition() or OccurrenceRole.reference(),
+    location = self.files:location(name.file, name.first),
+    exact_span = self.files:span(name),
+    visibility = description.visibility,
+    type_info = description.type_info,
+    cast_type = cast and cast:display(),
+    callable_signature = description.signature,
+    summary_id = description.summary_id,
+    case_part_id = self.shorthands[position],
+    documentation = text,
+    dts_origin = origin,
+  }
+end
+
+local function type_description(visibility: DeclarationVisibility, ty: types.Type): Description
+  return Description(visibility, TypeInfo(type_tag(ty), ty:display()), nil, nil, nil)
+end
+
+local function name_byte(byte: integer): boolean
+  return byte == 95 or (byte >= 48 and byte <= 57) or (byte >= 65 and byte <= 90) or
+    (byte >= 97 and byte <= 122)
+end
+
+-- A type written through a direct `.titan` import, or in its own module,
+-- shows its local members too.
+local function Occurrences:sees_local(name: source.Span, module: string): boolean
+  if module == self.module then return true end
+  const bytes = name.file.bytes
+  const limit = name.first - 1
+  if limit < 1 or strings.sub(bytes, limit, limit) ~= "." then return false end
+  local first = limit
+  while first > 1 and name_byte(strings.byte(bytes, first - 1)) do first = first - 1 end
+  const alias? = self.aliases[strings.sub(bytes, first, limit - 1)]
+  return alias ~= nil and alias.module == module and alias.source_required
+end
+
+local function result_type(ty: types.Type, application: types.Application?): types.Type
+  if application and #application.applied.results > 0 then return application.applied.results[1] end
+  case ty
+  when callable(signature) then
+    if #signature.results > 0 then return signature.results[1] end
+    return ty
+  else return ty
+  end
+end
+
+-- `member` is a declaration key: `name`, `Owner.member`, or either followed by
+-- NUL and a parameter ordinal for a named-argument label.
+local function Occurrences:declared(fact: checker.Fact, module: string, member: string): Description
+  const catalog = self.summaries.catalogs:module(module)
+  const label? = strings.find(member, "\0", 1, true)
+  if label and strings.sub(member, label + 1) ~= "type" then
+    const callable = strings.sub(member, 1, label - 1)
+    const symbol? = catalog.callables[callable]
+    -- Only a constructor's labels name declarations visible outside it.
+    if symbol and symbol.owner and (catalog:variant(callable) or symbol.name == "new") and
+       catalog.visible[callable] then
+      return type_description(DeclarationVisibility.exported(), fact.ty)
+    end
+    return type_description(DeclarationVisibility.block(), fact.ty)
+  end
+  local visibility = DeclarationVisibility.module()
+  if catalog.visible[member] then visibility = DeclarationVisibility.exported() end
+  const application? = self.uses.applied[fact.span]
+  local signature: string? = nil
+  local summary_id: integer? = nil
+  const symbol? = catalog.callables[member]
+  if symbol then
+    local arguments: const {types.Type} = {}
+    local subject: string? = nil
+    if application then
+      arguments = application.owner_args
+      if symbol.owner and not symbol.receiver and #arguments > 0 then
+        subject = types.Type.nominal(symbol.owner, arguments):display()
+      end
+    end
+    signature = self.summaries.catalogs:callable_text(symbol, subject, arguments)
+  else
+    const item? = catalog:item(member)
+    if item then
+      case item
+      when raw(entry) then signature = prototype_text(module .. "." .. entry.name, entry.prototype)
+      when variable() then
+      when alias(name, target) then
+        const parameters = alias_binders(target)
+        if parameters ~= "" and fact.ty:display() == target:display() then
+          return Description(visibility, TypeInfo("alias", module .. "." .. name .. parameters .. " = " ..
+            target:display()), nil, nil, fact.documentation)
+        end
+        -- An alias hides what its target's own module keeps local.
+        case fact.ty
+        when nominal(owner) then
+          summary_id = self.summaries:nominal(fact.ty, self:sees_local(fact.span, owner.module))
+        else
+        end
+      else summary_id = self.summaries:nominal(result_type(fact.ty, application),
+        self:sees_local(fact.span, module))
+      end
+    end
+  end
+  return Description(visibility, TypeInfo(type_tag(fact.ty), fact.ty:display()),
+    signature and CallableSignature(signature), summary_id, fact.documentation)
+end
+
+local function Occurrences:module_name(name: source.Span, alias: ModuleAlias, document: types.Document?)
+  self:add(name, position_id(alias.name.span), Description(DeclarationVisibility.module(),
+    TypeInfo("module", "module " .. alias.module), nil,
+    self.summaries:module(alias.module, alias.source_required), document), name.first == alias.name.span.first)
+end
+
+-- Record a declaring name under its own identity.
+local function Occurrences:define(name: source.Span, description: Description)
+  self:add(name, self.identities:at(position_id(name)), description, true)
+end
+
+local function Occurrences:fact(fact: checker.Fact)
+  const span = fact.span
+  const alias? = self.aliases[span:text()]
+  if alias and alias.name.span.first == span.first and
+     alias.name.span.file.canonical_path == span.file.canonical_path then
+    self:module_name(span, alias, fact.documentation)
+    return
+  end
+  const module?, member? = fact:origin()
+  local declaration_id: string? = nil
+  if fact.definition then declaration_id = self.identities:at(position_id(fact.definition))
+  elseif module and member then declaration_id = self.summaries.catalogs:member_identity(module, member) end
+  const defines = declaration_id ~= nil and self.identities:at(position_id(span)) == declaration_id
+  if module and member then
+    self:add(span, declaration_id, self:declared(fact, module, member), defines)
+    return
+  end
+  -- `self` has no written declaration; it stands for its owner.
+  local summary_id: integer? = nil
+  if span:text() == "self" and (fact.definition == nil or fact.definition:text() ~= "self") then
+    summary_id = self.summaries:nominal(fact.ty, true)
+  end
+  self:add(span, declaration_id, Description(DeclarationVisibility.block(),
+    TypeInfo(type_tag(fact.ty), fact.ty:display()), nil, summary_id, fact.documentation), defines)
+end
+
+-- Named case patterns: the arm's own fact says which variant it selects.
+local function Occurrences:case_labels(labels: const? {CaseLabel}, arms: {string: checker.Fact},
+                                       bindings: {string: boolean})
+  for index = 1, #labels do
+    const label = labels[index]
+    const arm? = arms[position_id(label.variant.span)]
+    if arm then
+      const module?, member? = arm:origin()
+      if module and member then
+        const id = module .. "\0" .. member .. "\0" .. label.part.text
+        const position = position_id(label.part.span)
+        if bindings[position] then self.shorthands[position] = id
+        else self:case_part(label.part.span, id, module, member, false) end
+      end
+    end
+  end
+end
+
+local function Occurrences:case_part(name: source.Span, declaration_id: string, module: string,
+                                     variant: string, defines: boolean)
+  const catalog = self.summaries.catalogs:module(module)
+  local visibility = DeclarationVisibility.module()
+  if catalog.visible[variant] then visibility = DeclarationVisibility.exported() end
+  const constructor? = catalog.callables[variant]
+  if constructor == nil then return end
+  for index = 1, #constructor.names do
+    if constructor.names[index] == name:text() then
+      self:add(name, declaration_id, type_description(visibility, constructor.declared.inputs[index]), defines)
+      return
+    end
+  end
+end
+
+local function Occurrences:declared_members(tree: syntax.ModuleSyntax)
+  for index = 1, #tree.declarations do
+    case tree.declarations[index].kind
+    when union_type(owner, variants) then
+      for variant = 1, #variants do
+        const parts = variants[variant].parts
+        for part = 1, #parts do
+          const name? = parts[part].name
+          if name then
+            self:case_part(name.span, self.identities:at(position_id(name.span)), self.module,
+              owner.text .. "." .. variants[variant].name.text, true)
+          end
+        end
+      end
+    when interface_type(owner, members) then self:declared_interface(owner.text, members)
+    else
+    end
+  end
+end
+
+local function Occurrences:declared_interface(owner: string, members: const {syntax.InterfaceMember})
+  const catalog = self.summaries.catalogs:module(self.module)
+  const item? = catalog:item(owner .. "\0type")
+  if item == nil then return end
+  local visibility = DeclarationVisibility.module()
+  if catalog.visible[owner .. "\0type"] then visibility = DeclarationVisibility.exported() end
+  case item
+  when interface_type(_, fields) then
+    for index = 1, #members do
+      case members[index]
+      when field(name) then
+        for field = 1, #fields do
+          if fields[field].name == name.text then
+            const ty = fields[field].ty
+            self:define(name.span, Description(visibility,
+              TypeInfo(type_tag(ty), ty:display()), nil, nil, catalog.docs[owner .. "." .. name.text]))
+          end
+        end
+      when method(name, signature) then
+        const symbol? = catalog.callables[owner .. "." .. name.text]
+        if symbol then
+          const text = self.summaries.catalogs:callable_text(symbol, nil, {})
+          self:define(name.span, Description(visibility,
+            TypeInfo("function", types.Type.callable(symbol.declared):display()), CallableSignature(text), nil,
+            catalog.docs[owner .. "." .. name.text]))
+          for index = 1, #signature.parameters do
+            const parameter = signature.parameters[index].name
+            self:define(parameter.span,
+              type_description(DeclarationVisibility.block(), symbol.declared.inputs[index]))
+          end
+        end
+      end
+    end
+  else
+  end
+end
+
+local function Occurrences:owner_name(written: OwnerName)
+  if self.seen[position_id(written.name.span)] then return end
+  local module = self.module
+  local include_local = true
+  if written.module then
+    const alias? = self.aliases[written.module.text]
+    -- `M` is the module itself.
+    if alias == nil and written.module.text ~= "M" then return end
+    if alias then module, include_local = alias.module, alias.source_required end
+  end
+  const catalog = self.summaries.catalogs:module(module)
+  local key = written.name.text
+  local item? = catalog:item(key)
+  if item == nil then
+    key = key .. "\0type"
+    item = catalog:item(key)
+  end
+  if item == nil then return end
+  local visibility = DeclarationVisibility.module()
+  if catalog.visible[key] then visibility = DeclarationVisibility.exported() end
+  const id = module .. "\0" .. key
+  case item
+  when record_type(owner) then self:nominal_name(written, id, visibility, owner, include_local)
+  when union_type(owner) then self:nominal_name(written, id, visibility, owner, include_local)
+  when alias(_, target) then self:add(written.name.span, id, type_description(visibility, target))
+  else
+  end
+end
+
+local function Occurrences:nominal_name(written: OwnerName, declaration_id: string,
+                                        visibility: DeclarationVisibility, owner: types.Owner, include_local: boolean)
+  const application? = self.uses.applied[written.member.span]
+  local arguments: const {types.Type} = {}
+  if application then arguments = application.owner_args end
+  const ty = types.Type.nominal(owner, arguments)
+  self:add(written.name.span, declaration_id, Description(visibility, TypeInfo("nominal", ty:display()), nil,
+    self.summaries:nominal(ty, include_local), self.summaries.catalogs:module(owner.module).docs[owner.name]))
+end
+
+local function Occurrences:ffi_labels(item: FfiMember, prototype: cmodel.Prototype)
+  for index = 1, #item.labels do
+    const label = item.labels[index]
+    for position = 1, #prototype.names do
+      if prototype.names[position] == label.text then
+        self:add(label.span, "ffi\0" .. self.module .. "\0" .. item.name.text .. "\0" .. label.text,
+          type_description(DeclarationVisibility.block(), types.Type.foreign(prototype.inputs[position])))
+      end
+    end
+  end
+end
+
+local function Occurrences:ffi_member(item: FfiMember, declarations: const {cmodel.Declaration})
+  const name = item.name.span
+  const text = item.name.text
+  for index = 1, #declarations do
+    const declaration = declarations[index]
+    local is_tag = false
+    case declaration.origin.namespace
+    when tag() then is_tag = true
+    else
+    end
+    if declaration.origin.name == text and not is_tag then
+      const ty = types.Type.foreign(declaration.ty)
+      local signature: CallableSignature? = nil
+      case cmodel.normalized(declaration.ty)
+      when function_type(prototype) then
+        signature = CallableSignature(prototype_text("ffi." .. text, prototype))
+        self:ffi_labels(item, prototype)
+      else
+      end
+      self:add(name, "ffi\0" .. self.module .. "\0" .. text,
+        Description(DeclarationVisibility.module(), TypeInfo("foreign", ty:display()), signature, nil, nil))
+      return
+    end
+  end
+end
+
+-- A C type is one this module declares with `foreign type`, or its headers'.
+-- The primitives have no declaration.
+local function Occurrences:c_type(name: source.Span, declarations: const {cmodel.Declaration})
+  const text = name:text()
+  const id = self.module .. "\0" .. text .. "\0foreign"
+  const description = Description(DeclarationVisibility.module(), TypeInfo("foreign", "foreign " .. text), nil, nil, nil)
+  if self.identities.known[id] then
+    self:add(name, id, description, self.identities:at(position_id(name)) == id)
+    return
+  end
+  for index = 1, #declarations do
+    if declarations[index].origin.name == text and declarations[index].category == nil then
+      self:add(name, "ffi\0" .. self.module .. "\0" .. text .. "\0foreign", description)
+      return
+    end
+  end
+end
+
+-- Names the checker resolved without a fact are namespaces: an import alias,
+-- or the C members of `ffi`.
+local function Occurrences:namespaces(outline: Outline, checked: checker.CheckedModule,
+                                      documents: {string: types.Document})
+  const namespace: {string: boolean} = {}
+  for index = 1, #outline.names do
+    const name = outline.names[index]
+    if not self.seen[position_id(name.span)] then
+      const alias? = self.aliases[name.text]
+      if alias then self:module_name(name.span, alias, documents[name.text])
+      elseif name.text == "ffi" then
+        namespace[position_id(name.span)] = true
+        self:add(name.span, "ffi\0" .. self.module, Description(DeclarationVisibility.module(),
+          TypeInfo("module", "C module ffi"), nil, nil, nil))
+      end
+    end
+  end
+  for index = 1, #outline.ffi_members do
+    const item = outline.ffi_members[index]
+    if namespace[position_id(item.root.span)] then self:ffi_member(item, checked.c_declarations) end
+  end
+end
+
+local function module_aliases(tree: syntax.ModuleSyntax): {string: ModuleAlias}
+  const aliases: {string: ModuleAlias} = {}
+  for index = 1, #tree.declarations do
+    case tree.declarations[index].kind
+    when import_module(name, path) then
+      const module_name, required = syntax.normalize_import(path)
+      aliases[name.text] = ModuleAlias(name, module_name, required)
+    else
+    end
+  end
+  return aliases
+end
+
+local function module_symbols(module: analysis.Module, checked: checker.CheckedModule, outline: Outline,
+                              files: SavedFiles, summaries: Summaries): {SymbolOccurrence}
+  const tree = module.syntax
+  const aliases = module_aliases(tree)
+  const occurrences = Occurrences(tree.name, files, checked_uses(checked, outline), summaries, aliases,
+    summaries.catalogs:identity(tree.name), {}, {}, {})
+  const facts: {checker.Fact} = {}
+  const arms: {string: checker.Fact} = {}
+  const bindings: {string: boolean} = {}
+  const documents: {string: types.Document} = {}
+  for index = 1, #module.result.facts do
+    const fact = module.result.facts[index]
+    if files.modules[fact.span.file.canonical_path] == tree.name then
+      facts[#facts + 1] = fact
+      const position = position_id(fact.span)
+      const owner?, _? = fact:origin()
+      if owner then arms[position] = fact else bindings[position] = true end
+      if aliases[fact.span:text()] and fact.documentation and not owner then
+        documents[fact.span:text()] = fact.documentation
+      end
+    end
+  end
+  occurrences:case_labels(outline.labels, arms, bindings)
+  for index = 1, #facts do occurrences:fact(facts[index]) end
+  occurrences:declared_members(tree)
+  for index = 1, #outline.binders do
+    const binder = outline.binders[index]
+    occurrences:define(binder.span,
+      Description(DeclarationVisibility.block(), TypeInfo("parameter", binder.text), nil, nil, nil))
+  end
+  for index = 1, #outline.owners do occurrences:owner_name(outline.owners[index]) end
+  for index = 1, #outline.c_types do occurrences:c_type(outline.c_types[index].span, checked.c_declarations) end
+  occurrences:namespaces(outline, checked, documents)
+  return occurrences.list
+end

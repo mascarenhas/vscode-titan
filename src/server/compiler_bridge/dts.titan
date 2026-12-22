@@ -1,10 +1,11 @@
--- Typed bridge for Titan 0.6.4+ offline .d.ts binding generation and @dts_origin parsing.
+-- Offline .d.ts binding generation through the SDK's Lua `titan-compiler.dts`, and
+-- @dts_origin parsing. The generator remains Lua in Titan 0.7.
 
 local function trim_ascii_whitespace(raw: string): string
   local start = 1
   local finish = #raw
   while start <= finish do
-    local byte: integer = strings.byte(raw, start)
+    const byte: integer = strings.byte(raw, start)
     if byte == 32 or byte == 9 or byte == 10 or byte == 13 then
       start = start + 1
     else
@@ -12,7 +13,7 @@ local function trim_ascii_whitespace(raw: string): string
     end
   end
   while finish >= start do
-    local byte: integer = strings.byte(raw, finish)
+    const byte: integer = strings.byte(raw, finish)
     if byte == 32 or byte == 9 or byte == 10 or byte == 13 then
       finish = finish - 1
     else
@@ -26,17 +27,17 @@ end
 local function parse_positive_digits(segment: string): integer?
   if #segment == 0 then return nil end
   for index = 1, #segment do
-    local byte: integer = strings.byte(segment, index)
+    const byte: integer = strings.byte(segment, index)
     if byte < 48 or byte > 57 then return nil end
   end
-  local parsed? = math.tointeger(segment)
+  const parsed? = math.tointeger(segment)
   if parsed == nil or parsed < 1 then return nil end
   return parsed
 end
 
 --- Parse a structured @dts_origin LDoc tag value (<relpath>:<line>:<col>[:<end_col>]).
 function parse_dts_origin(raw: string): DtsOrigin?
-  local trimmed = trim_ascii_whitespace(raw)
+  const trimmed = trim_ascii_whitespace(raw)
   if #trimmed == 0 then return nil end
 
   local last_colon = 0
@@ -65,11 +66,11 @@ function parse_dts_origin(raw: string): DtsOrigin?
   -- trailing segments are positive decimal integers; otherwise fall back to
   -- the 3-part form <relpath>:<line>:<col>.
   if third_colon > 1 then
-    local maybe_line? = parse_positive_digits(
+    const maybe_line? = parse_positive_digits(
       strings.sub(trimmed, third_colon + 1, second_colon - 1))
-    local maybe_col? = parse_positive_digits(
+    const maybe_col? = parse_positive_digits(
       strings.sub(trimmed, second_colon + 1, last_colon - 1))
-    local maybe_end? = parse_positive_digits(
+    const maybe_end? = parse_positive_digits(
       strings.sub(trimmed, last_colon + 1))
     if maybe_line ~= nil and maybe_col ~= nil and maybe_end ~= nil then
       rel_path = strings.sub(trimmed, 1, third_colon - 1)
@@ -81,9 +82,9 @@ function parse_dts_origin(raw: string): DtsOrigin?
 
   if line == nil then
     if second_colon <= 1 then return nil end
-    local maybe_line? = parse_positive_digits(
+    const maybe_line? = parse_positive_digits(
       strings.sub(trimmed, second_colon + 1, last_colon - 1))
-    local maybe_col? = parse_positive_digits(
+    const maybe_col? = parse_positive_digits(
       strings.sub(trimmed, last_colon + 1))
     if maybe_line == nil or maybe_col == nil then return nil end
     rel_path = strings.sub(trimmed, 1, second_colon - 1)
@@ -106,6 +107,87 @@ function parse_dts_origin(raw: string): DtsOrigin?
   return DtsOrigin(rel_path, line, column, end_column)
 end
 
+-- The generator's results are Lua tables; validate them at this boundary.
+local type_of = lua.load("return type(...)", "=titan-language-server.type", nil) as function (value): string
+
+local function required_map(candidate: value, module_name: string, subject: string): {string: value}
+  if type_of(candidate) ~= "table" then
+    return fail<|{string: value}|>(module_name, subject .. " must be a Lua table")
+  end
+  return candidate as {string: value}
+end
+
+local function required_value_list(candidate: value, subject: string): {integer: value}
+  if type_of(candidate) ~= "table" then
+    return fail<|{integer: value}|>(DTS_MODULE, subject .. " must be a Lua array")
+  end
+  return candidate as {integer: value}
+end
+
+local function required_string(candidate: value, module_name: string, subject: string): string
+  if not (candidate is string) then return fail<|string|>(module_name, subject .. " must be a string") end
+  return candidate as string
+end
+
+local function optional_string(candidate: value, module_name: string, subject: string): string?
+  if candidate == nil then return nil end
+  return required_string(candidate, module_name, subject)
+end
+
+local function required_integer(candidate: value, module_name: string, subject: string): integer
+  const result: integer = candidate
+  return result
+catch
+  return fail<|integer|>(module_name, subject .. " must carry an exact Lua integer")
+end
+
+local function optional_boolean(candidate: value, module_name: string, subject: string): boolean
+  if candidate == nil or candidate == false then return false end
+  const result: boolean = candidate
+  return result
+catch
+  return fail<|boolean|>(module_name, subject .. " must be a boolean")
+end
+
+local function dts_function(dts: {string: value}, member: string): value
+  const candidate: value = dts[member]
+  if type_of(candidate) ~= "function" then
+    return fail<|value|>(DTS_MODULE, "titan-compiler.dts member '" .. member .. "' must be a function")
+  end
+  return candidate
+end
+
+-- Insertion keeps equal results in generator order; lists are small.
+local function sort_list<|T|>(items: {T}, less: function (T, T): boolean)
+  for index = 2, #items do
+    const item = items[index]
+    local position = index - 1
+    while position >= 1 and less(item, items[position]) do
+      items[position + 1] = items[position]
+      position = position - 1
+    end
+    items[position + 1] = item
+  end
+end
+
+local type ModulePresent = function (string): boolean
+
+local module_present = lua.load([[
+  local name = ...
+  return package.loaded[name] ~= nil or package.preload[name] ~= nil or
+    package.searchpath(name, package.path) ~= nil
+]], "=titan-language-server.module_present", nil) as ModulePresent
+
+-- An SDK without the browser rock has no generator. One that is there but does
+-- not load is an error: skipping it would leave stale bindings in place.
+local function Compiler:dts_module(): {string: value}?
+  if not module_present(DTS_MODULE) then return nil end
+  return required_map(lua.require(DTS_MODULE), DTS_MODULE, "titan-compiler.dts")
+catch
+  if error is async.CancellationReason or error is BridgeError then raise end
+  raise BridgeError(DTS_MODULE, "cannot load the .d.ts bindings generator: " .. strings.tostring(error))
+end
+
 local function dts_diagnostic_less(left: DtsDiagnostic,
                                    right: DtsDiagnostic): boolean
   if left.path ~= right.path then return left.path < right.path end
@@ -126,13 +208,13 @@ end
 
 local function decode_dts_diagnostics(raw_list: value,
                                       subject: string): {DtsDiagnostic}
-  local result: {DtsDiagnostic} = {}
+  const result: {DtsDiagnostic} = {}
   if raw_list == nil then return result end
-  local items = required_value_list(raw_list, subject)
+  const items = required_value_list(raw_list, subject)
   for index = 1, #items do
-    local entry = required_map(items[index], DTS_MODULE,
+    const entry = required_map(items[index], DTS_MODULE,
       subject .. "[" .. index .. "]")
-    local path = optional_string(entry["path"], DTS_MODULE,
+    const path = optional_string(entry["path"], DTS_MODULE,
       subject .. "[" .. index .. "].path") or "<project>"
     local line = 1
     if entry["line"] ~= nil then
@@ -144,47 +226,47 @@ local function decode_dts_diagnostics(raw_list: value,
       col = required_integer(entry["col"], DTS_MODULE,
         subject .. "[" .. index .. "].col")
     end
-    local message = required_string(entry["message"], DTS_MODULE,
+    const message = required_string(entry["message"], DTS_MODULE,
       subject .. "[" .. index .. "].message")
     result[#result + 1] = DtsDiagnostic(path, line, col, message)
   end
-  stable_sort<|DtsDiagnostic|>(result, dts_diagnostic_less, NormalizationWork(0))
+  sort_list<|DtsDiagnostic|>(result, dts_diagnostic_less)
   return result
 end
 
 local function decode_emitted_map(raw_map: value,
                                   subject: string): {DtsEmittedFile}
-  local result: {DtsEmittedFile} = {}
+  const result: {DtsEmittedFile} = {}
   if raw_map == nil then return result end
-  local table_map = required_map(raw_map, DTS_MODULE, subject)
+  const table_map = required_map(raw_map, DTS_MODULE, subject)
   for key, raw_value in iteration.pairs(table_map) do
-    local rel_path = required_string(key, DTS_MODULE, subject .. " key")
-    local contents = required_string(raw_value, DTS_MODULE,
+    const rel_path = required_string(key, DTS_MODULE, subject .. " key")
+    const contents = required_string(raw_value, DTS_MODULE,
       subject .. "[" .. rel_path .. "]")
     result[#result + 1] = DtsEmittedFile(rel_path, contents)
   end
-  stable_sort<|DtsEmittedFile|>(result, dts_emitted_less, NormalizationWork(0))
+  sort_list<|DtsEmittedFile|>(result, dts_emitted_less)
   return result
 end
 
 local function encode_existing_files(
     existing_files: {string: string}?): value
   if existing_files == nil then return nil end
-  local raw: {string: value} = {}
+  const raw: {string: value} = {}
   for path, tag in iteration.pairs(existing_files) do
     raw[path] = tag
   end
   return raw
 end
 
---- Report whether the loaded Titan compiler provides titan-compiler.dts (0.6.4+).
+--- Report whether the selected SDK provides titan-compiler.dts.
 function Compiler:has_dts(): boolean
-  return self.dts ~= nil
+  return self:dts_module() ~= nil
 end
 
 --- Return (MAX_FILE_BYTES, MAX_PROJECT_BYTES) from titan-compiler.dts.
 function Compiler:dts_limits(): (integer, integer)
-  local dts? = self.dts
+  const dts? = self:dts_module()
   if dts == nil then
     return fail<|integer|>(DTS_MODULE, "titan-compiler.dts is not available"), 0
   end
@@ -194,7 +276,7 @@ end
 
 --- Return (GENERATOR_TITAN_SENTINEL, GENERATOR_JS_SENTINEL) from titan-compiler.dts.
 function Compiler:dts_sentinels(): (string, string)
-  local dts? = self.dts
+  const dts? = self:dts_module()
   if dts == nil then
     return fail<|string|>(DTS_MODULE, "titan-compiler.dts is not available"), ""
   end
@@ -207,27 +289,26 @@ end
 --- Derive planned logical output paths for one relative .d.ts path without parsing.
 function Compiler:dts_output_paths(
     logical_path: string): (DtsPlannedEntry?, string?)
-  local dts? = self.dts
+  const dts? = self:dts_module()
   if dts == nil then
     return nil, "titan-compiler.dts is not available"
   end
-  local permit = compiler_scheduler.acquire()
+  const permit = compiler_scheduler.acquire()
   defer permit:release()
-  local fn = checked_function(dts, DTS_MODULE, "output_paths_for",
-    self.type_of) as function (string, value): (value, value)
-  local opts: {string: value} = {["no_js"] = false}
+  const fn = dts_function(dts, "output_paths_for") as function (string, value): (value, value)
+  const opts: {string: value} = {["no_js"] = false}
   local raw_out, raw_err = fn(logical_path, opts)
   if raw_out == nil then
-    local msg = optional_string(raw_err, DTS_MODULE, "output_paths_for error")
+    const msg = optional_string(raw_err, DTS_MODULE, "output_paths_for error")
       or "invalid declaration path"
     return nil, msg
   end
-  local out = required_map(raw_out, DTS_MODULE, "output_paths_for result")
-  local path = required_string(out["path"], DTS_MODULE, "output_paths_for.path")
-  local modname = required_string(out["modname"], DTS_MODULE, "output_paths_for.modname")
-  local mod_slash = required_string(out["mod_slash"], DTS_MODULE, "output_paths_for.mod_slash")
-  local titan = required_string(out["titan"], DTS_MODULE, "output_paths_for.titan")
-  local bindings = required_string(out["bindings"], DTS_MODULE, "output_paths_for.bindings")
+  const out = required_map(raw_out, DTS_MODULE, "output_paths_for result")
+  const path = required_string(out["path"], DTS_MODULE, "output_paths_for.path")
+  const modname = required_string(out["modname"], DTS_MODULE, "output_paths_for.modname")
+  const mod_slash = required_string(out["mod_slash"], DTS_MODULE, "output_paths_for.mod_slash")
+  const titan = required_string(out["titan"], DTS_MODULE, "output_paths_for.titan")
+  const bindings = required_string(out["bindings"], DTS_MODULE, "output_paths_for.bindings")
   return DtsPlannedEntry(path, modname, mod_slash, titan, bindings), nil
 catch
   if error is async.CancellationReason then raise end
@@ -240,30 +321,29 @@ end
 function Compiler:plan_dts_project(
     logical_paths: const? {string},
     existing_files: {string: string}?): DtsPlanResult
-  local dts? = self.dts
+  const dts? = self:dts_module()
   if dts == nil then
     return fail<|DtsPlanResult|>(DTS_MODULE, "titan-compiler.dts is not available")
   end
-  local permit = compiler_scheduler.acquire()
+  const permit = compiler_scheduler.acquire()
   defer permit:release()
-  local fn = checked_function(dts, DTS_MODULE, "plan_project",
-    self.type_of) as function (value, value, value): value
-  local stub_inputs: {integer: value} = {}
+  const fn = dts_function(dts, "plan_project") as function (value, value, value): value
+  const stub_inputs: {integer: value} = {}
   for index = 1, #logical_paths do
-    local entry: {string: value} = {
+    const entry: {string: value} = {
       ["path"] = logical_paths[index],
       ["source"] = "",
     }
     stub_inputs[index] = entry
   end
-  local opts: {string: value} = {["no_js"] = false}
-  local raw = required_map(
+  const opts: {string: value} = {["no_js"] = false}
+  const raw = required_map(
     fn(stub_inputs, encode_existing_files(existing_files), opts),
     DTS_MODULE, "plan_project result")
-  local raw_entries = required_value_list(raw["entries"], "plan_project.entries")
-  local entries: {DtsPlannedEntry} = {}
+  const raw_entries = required_value_list(raw["entries"], "plan_project.entries")
+  const entries: {DtsPlannedEntry} = {}
   for index = 1, #raw_entries do
-    local item = required_map(raw_entries[index], DTS_MODULE,
+    const item = required_map(raw_entries[index], DTS_MODULE,
       "plan_project.entries[" .. index .. "]")
     entries[#entries + 1] = DtsPlannedEntry(
       required_string(item["path"], DTS_MODULE, "plan_project entry.path"),
@@ -272,8 +352,8 @@ function Compiler:plan_dts_project(
       required_string(item["titan_path"], DTS_MODULE, "plan_project entry.titan_path"),
       required_string(item["js_path"], DTS_MODULE, "plan_project entry.js_path"))
   end
-  stable_sort<|DtsPlannedEntry|>(entries, dts_planned_less, NormalizationWork(0))
-  local diagnostics = decode_dts_diagnostics(
+  sort_list<|DtsPlannedEntry|>(entries, dts_planned_less)
+  const diagnostics = decode_dts_diagnostics(
     raw["diagnostics"], "plan_project.diagnostics")
   return DtsPlanResult(entries, diagnostics)
 catch
@@ -287,49 +367,48 @@ end
 function Compiler:compile_dts(
     inputs: const? {DtsInput},
     existing_files: {string: string}?): DtsCompileResult
-  local dts? = self.dts
+  const dts? = self:dts_module()
   if dts == nil then
     return fail<|DtsCompileResult|>(DTS_MODULE, "titan-compiler.dts is not available")
   end
-  local permit = compiler_scheduler.acquire()
+  const permit = compiler_scheduler.acquire()
   defer permit:release()
-  local fn = checked_function(dts, DTS_MODULE, "compile_project",
-    self.type_of) as function (value, value, value): value
-  local lua_inputs: {integer: value} = {}
-  local known_inputs: {string: boolean} = {}
+  const fn = dts_function(dts, "compile_project") as function (value, value, value): value
+  const lua_inputs: {integer: value} = {}
+  const known_inputs: {string: boolean} = {}
   for index = 1, #inputs do
-    local item = inputs[index]
+    const item = inputs[index]
     known_inputs[item.path] = true
-    local raw_item: {string: value} = {
+    const raw_item: {string: value} = {
       ["path"] = item.path,
       ["source"] = item.source,
     }
     lua_inputs[index] = raw_item
   end
-  local opts: {string: value} = {["no_js"] = false}
-  local raw = required_map(
+  const opts: {string: value} = {["no_js"] = false}
+  const raw = required_map(
     fn(lua_inputs, encode_existing_files(existing_files), opts),
     DTS_MODULE, "compile_project result")
-  local titan_files = decode_emitted_map(raw["files"], "compile_project.files")
-  local js_files = decode_emitted_map(raw["bindings"], "compile_project.bindings")
-  local diagnostics = decode_dts_diagnostics(
+  const titan_files = decode_emitted_map(raw["files"], "compile_project.files")
+  const js_files = decode_emitted_map(raw["bindings"], "compile_project.bindings")
+  const diagnostics = decode_dts_diagnostics(
     raw["diagnostics"], "compile_project.diagnostics")
-  local failed_dts_paths: {string: boolean} = {}
-  local raw_modules = raw["modules"]
+  const failed_dts_paths: {string: boolean} = {}
+  const raw_modules = raw["modules"]
   if raw_modules ~= nil then
-    local mod_map = required_map(raw_modules, DTS_MODULE, "compile_project.modules")
+    const mod_map = required_map(raw_modules, DTS_MODULE, "compile_project.modules")
     for _, raw_meta in iteration.pairs(mod_map) do
-      local meta = required_map(raw_meta, DTS_MODULE, "compile_project.modules entry")
-      local ok = optional_boolean(meta["ok"], DTS_MODULE, "compile_project module.ok")
+      const meta = required_map(raw_meta, DTS_MODULE, "compile_project.modules entry")
+      const ok = optional_boolean(meta["ok"], DTS_MODULE, "compile_project module.ok")
       if not ok then
-        local dts_path? = optional_string(meta["path"], DTS_MODULE,
+        const dts_path? = optional_string(meta["path"], DTS_MODULE,
           "compile_project module.path")
         if dts_path ~= nil then failed_dts_paths[dts_path] = true end
       end
     end
   end
   for index = 1, #diagnostics do
-    local diag = diagnostics[index]
+    const diag = diagnostics[index]
     if known_inputs[diag.path] then
       failed_dts_paths[diag.path] = true
     end

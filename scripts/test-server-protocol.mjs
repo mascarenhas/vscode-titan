@@ -1520,13 +1520,12 @@ async function testSelfContainedCompilerModules({ sdkHeaders = false } = {}) {
       'foreign import "minicoro.h"',
       'foreign import "llhttp.h"',
       'foreign import "sqlite3.h"',
-      'foreign import "openssl/ssl.h"',
       "local function sdk_layouts(): integer",
       "  return foreign TValue.sizeof + foreign uv_loop_t.sizeof + " +
         "foreign mco_desc.sizeof + foreign llhttp_t.sizeof",
       "end",
       "local function sdk_versions(): integer",
-      "  return ffi.sqlite3_libversion_number() + ffi.OpenSSL_version_num()",
+      "  return ffi.sqlite3_libversion_number()",
       "end",
       ""
     ] : []),
@@ -1575,9 +1574,7 @@ async function testSelfContainedCompilerModules({ sdkHeaders = false } = {}) {
     path.join(root, "titan-config.lua"),
     'include = { "." }\nsource_module_roots = { "." }\n' +
       (sdkHeaders
-        ? `extra_ffi_cppflags = ${JSON.stringify(
-          `-D_GNU_SOURCE -DOPENSSL_API_COMPAT=30000 ${process.env.VSCODE_TITAN_OPENSSL_CPPFLAGS ?? ""}`.trim()
-        )}\n`
+        ? 'extra_ffi_cppflags = "-D_GNU_SOURCE"\n'
         : ""),
     "utf8"
   );
@@ -1606,9 +1603,9 @@ async function testSelfContainedCompilerModules({ sdkHeaders = false } = {}) {
       params: {}
     }));
     phase = "initial indexing";
-    // This fixture combines the complete native SDK header surface without a
-    // warm probe cache; cold preprocessing and conversion exceed the ordinary
-    // 30s limit on Windows and slower Intel macOS runners.
+    // This fixture combines the complete native SDK header surface; its cold
+    // header queries exceed the ordinary 30s limit on Windows and slower Intel
+    // macOS runners.
     await waitForIndexing(responses, "ready", 1, undefined, {
       timeoutMilliseconds: sdkHeaders ? 120_000 : 30_000
     });
@@ -2261,63 +2258,29 @@ async function testDebugCompilerProgress() {
     assert.ok(Number.isInteger(chain.epoch));
     assert.equal(chain.initial, true);
 
+    // One compiler pass hands the dirty module to the compiler and commits it.
     const startIndex = records.findIndex(
-      (record) => record.event === "compiler.attempt.start"
+      (record) => record.event === "analysis.start"
     );
-    assert.ok(startIndex > chainIndex, "compiler attempt preceded indexing start");
+    assert.ok(startIndex > chainIndex, "compiler pass preceded indexing start");
     const start = records[startIndex];
     assert.equal(start.level, "debug");
-    assert.ok(Number.isInteger(start.attempt));
     assert.equal(start.root_module, "sample");
+    assert.deepEqual(start.dirty_modules, { count: 1, sample: ["sample"], truncated: false });
 
     const completeIndex = records.findIndex((record, index) =>
-      index > startIndex &&
-      record.event === "compiler.attempt.end" &&
-      record.attempt === start.attempt
+      index > startIndex && record.event === "analysis.complete"
     );
-    assert.ok(completeIndex > startIndex, "compiler attempt never completed");
+    assert.ok(completeIndex > startIndex, "compiler pass never completed");
     const complete = records[completeIndex];
     assert.equal(complete.level, "debug");
     assert.equal(complete.root_module, start.root_module);
-    assert.equal(complete.outcome, "complete");
-    assert.ok(Number.isInteger(complete.checked_modules));
-    assert.ok(Number.isInteger(complete.completed_modules));
-    assert.ok(Number.isFinite(complete.wall_ms));
-    assert.ok(complete.wall_ms >= 0);
-
-    const progress = records
-      .map((record, index) => ({ record, index }))
-      .filter(({ record }) =>
-        record.event === "compiler.module.complete" &&
-        record.attempt === start.attempt
-      );
-    assert.equal(
-      progress.length,
-      complete.completed_modules,
-      "progress records were not bounded by the attempt summary"
-    );
-    assert.equal(
-      progress.length,
-      complete.checked_modules,
-      "compiler did not emit one progress record per completed source module"
-    );
-    assert.ok(progress.length > 0, "compiler attempt emitted no progress");
-    for (let index = 0; index < progress.length; index += 1) {
-      const entry = progress[index];
-      assert.ok(
-        entry.index > startIndex && entry.index < completeIndex,
-        "compiler progress was outside its attempt boundary"
-      );
-      assert.equal(entry.record.level, "debug");
-      assert.equal(entry.record.root_module, start.root_module);
-      assert.equal(typeof entry.record.module_name, "string");
-      assert.equal(entry.record.completed_modules, index + 1);
-      assert.ok(Number.isFinite(entry.record.wall_ms));
-      assert.ok(entry.record.wall_ms >= 0);
-      assert.ok(Number.isFinite(entry.record.cpu_ms));
-      assert.ok(entry.record.cpu_ms >= 0);
-    }
-    assert.equal(progress.at(-1).record.module_name, "sample");
+    assert.equal(complete.stale, false);
+    assert.deepEqual(complete.committed_modules, { count: 1, sample: ["sample"], truncated: false });
+    assert.equal(complete.failed_modules.count, 0);
+    assert.equal(complete.remaining_dirty.count, 0);
+    assert.ok(Number.isFinite(complete.cpu_ms));
+    assert.ok(complete.cpu_ms >= 0);
 
     const chainCompleteIndex = records.findIndex((record, index) =>
       index > completeIndex &&

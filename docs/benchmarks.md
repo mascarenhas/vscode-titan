@@ -4,16 +4,16 @@ Two Node scripts benchmark a native language-server executable against saved Tit
 
 ## Rules for comparable runs
 
-- **Measure a production build:** `make server` builds the `production` profile by default (see [Build profiles](native-build.md#build-profiles)). Record the profile explicitly whenever comparing against a `validation` (`-O0`, no LTO) binary.
-- **Freeze one binary copy across phases:** `Compiler:cache_identity` in [`src/server/compiler_bridge/cache_and_completion.titan`](../src/server/compiler_bridge/cache_and_completion.titan) fingerprints the server executable, the compiler Lua trees, and their native dependencies. Rebuilding or replacing any of them invalidates the persisted workspace cache.
+- **Measure a production build:** Build and run the server with a `production` SDK, whose sealed profile also covers the compiler and standard-library providers the server loads (see [Build profiles](native-build.md#build-profiles)). Record the SDK's `lib/titan/0.7/build-profile` with every result.
+- **Freeze one server and SDK across phases:** `Compiler:cache_identity` in [`src/server/compiler_bridge/loader.titan`](../src/server/compiler_bridge/loader.titan) follows the SDK's native target pack and the file identities of its `titan` and `titan-compiler` providers. Reinstalling or replacing any of them invalidates the persisted workspace cache.
 - **Keep the workspace idle:** Stop other language servers attached to that root and finish builds and edits before starting.
 - **Hold the preprocessing environment constant:** Variables such as `C_INCLUDE_PATH` determine compiler header search roots; changing them alters header provenance and breaks warm-reuse assertions.
 - **Isolate A/B inputs:** Use isolated source snapshots, pin processes to one CPU (`taskset -c 0`) on heterogeneous-core hosts, and report replays of copied SQLite files separately from ordinary restarts because copying alters OS page-cache residency.
-- **Understand "cold":** A cold run starts with a fresh workspace database and a fresh private probe cache without flushing the OS page cache.
+- **Understand "cold":** A cold run starts with a fresh workspace database without flushing the OS page cache. C-header query answers are memoized only inside one server process, so every process starts without them.
 - **Account for overhead and sample count:** Trace logging and `/proc` sampling add overhead. Treat a single run as one observation rather than a distribution; with five samples, the reported p95 equals the maximum.
 - **Reject failed runs:** Both scripts exit nonzero on failure, and the cache benchmark preserves its evidence directory. Incomplete startups, missing feature responses, and timeouts are invalid measurements.
 
-In both scripts, `TITAN_PREFIX` selects the server's probe-cache prefix rather than the SDK (`benchmark-workspace-cache.mjs` allocates a private one; `benchmark-server.mjs` forwards yours, defaulting to `.titan-ls` when unset). Compiler selection reads `TITAN_ROOT` or falls back to [SDK selection](native-build.md#sdk-selection) via [`scripts/titan-sdk.mjs`](../scripts/titan-sdk.mjs). `TITAN_LS_LUA_PATH` and `TITAN_LS_LUA_CPATH` override derived module paths when set.
+Both scripts read `TITAN_ROOT` or fall back to [SDK selection](native-build.md#sdk-selection) via [`scripts/titan-sdk.mjs`](../scripts/titan-sdk.mjs), and derive the server's [run-time environment](native-build.md#test-execution) from that SDK. `TITAN_LS_LUA_PATH` and `TITAN_LS_LUA_CPATH` override derived module paths when set.
 
 ## Startup and cold-index profile: `scripts/benchmark-server.mjs`
 
@@ -39,17 +39,12 @@ node scripts/benchmark-server.mjs \
   --probe hover:PATH:LINE:CHARACTER --log-level trace
 ```
 
-With `--log-level trace`, the report includes `coldProfile` aggregated from compiler trace records:
+At `--log-level debug` and `trace`, the report includes `coldProfile.cQueries`, aggregated from the server's `compiler.c_query` records (one per Clang query-worker request for a module's C imports):
 
-- `coldProfile.modules`: self compiler CPU plus normalization per module, excluding recursive dependencies (`inclusiveCpuMs` is reported separately and never summed). `parseCpuMs`, `checkCpuMs`, and `otherCpuMs` sum to `selfCpuMs` within rounding tolerance; records where parse plus check exceeds self time fail validation.
-- `firstCallCpuMs`, `reuseTotalCpuMs`, `reuseCalls`, `reuseAverageCpuMs`, and `reuseMaxCpuMs`: separate initial work from subsequent reuse per identity. Source self-time and normalization streams — like header processing and downstream FFI conversion — carry no shared call ID and remain independent streams.
-- `coldProfile.headers`: complete header processing plus downstream FFI conversion per header; component phases are visible without double-counting.
-- `coldProfile.probeCaches`: disk-lookup summaries by `baseline` or `candidate` probe stage with 0–1 hit rates, plus `persistentSuccess` ranking modules by persistent-cache hits.
-- `coldProfile.probeTraces.logical` and `probeTraces.physical`: logical semantic probe requests versus physical execution attempts, spawned children, and wall time (a warm cache records logical requests with zero physical attempts).
+- `modules`: per importing module, `calls`, `cachedCalls` (answered from the process's memo after the observed headers restat unchanged), `questions`, and `wallMs`, sorted by wall time;
+- `totals`: the same counts over the run.
 
-Module and header durations measure process CPU rather than Task-exclusive time, so cooperative yields can admit unrelated work. Because the script sends only one empty immediate-hover probe before readiness, cold rows primarily reflect compiler work.
-
-To compare cold fill against a warm probe cache, point `TITAN_PREFIX` at a fresh absolute directory and reuse it across runs while keeping `TITAN_ROOT` on the SDK. The compiler stores format-2 probe records under `<TITAN_PREFIX>/var/cache/titan-probes/2`.
+Wall time includes the query worker's Clang work and any cooperative wait, so it is not process CPU. Projects without C imports have no `coldProfile`.
 
 ## Restart and saved-edit workload: `scripts/benchmark-workspace-cache.mjs`
 
@@ -70,34 +65,33 @@ node scripts/benchmark-workspace-cache.mjs \
   --output .build/cache-benchmarks/vscode-titan
 ```
 
-By default, it measures this repository using [`src/server/compiler_io.titan`](../src/server/compiler_io.titan) (`--module server.compiler_io`) and [`src/server/compiler_io_clock.h`](../src/server/compiler_io_clock.h). Key options:
+By default, it measures this repository using [`src/server/project_loader.titan`](../src/server/project_loader.titan) (`--module server.project_loader`) and [`src/server/compiler_io_clock.h`](../src/server/compiler_io_clock.h). Key options:
 
 - `--marker` must appear exactly once in `--file` to locate the query symbol.
 - `--module` names the logical module owning `--file` (required because folder-module contributors need not share the module's leaf name).
 - `--header` must be a regular, symlink-free file inside the workspace outside `.titan-ls` (never an SDK or system header). Because headers are unwatched, phase 4 benchmarks startup revalidation.
 - `--output` must be a new directory outside `.titan-ls`.
-- `--timeout-ms` sets each phase deadline (default 1,800,000; cold runs on the Titan repository use `--timeout-ms 7200000`), `--queries` sets samples per feature (default 5), `--keep-database` retains the measured SQLite file, and `--python` selects Python 3 for nanosecond timestamp restoration and read-only SQLite inspection.
+- `--timeout-ms` sets each phase deadline (default 1,800,000), `--queries` sets samples per feature (default 5), and `--keep-database` retains the measured SQLite file.
 
-Every imported C header must resolve from workspace configuration or the SDK; a missing header fails the run. The script requires Linux `/proc` and Python 3 with `sqlite3`, always enables trace logging, rejects `TITAN_PROBE_CACHE_DISABLE=1`, and isolates probes in `OUTPUT/probe-prefix` (excluded from database sizes).
+Every imported C header must resolve from workspace configuration or the SDK; a missing header fails the run. The script requires Linux `/proc` and GNU coreutils `touch` (which restores nanosecond timestamps), inspects the closed database with `node:sqlite`, and always enables trace logging.
 
 ### Report
 
-`summary.json` (`schemaVersion: 2`) records:
+`summary.json` (`schemaVersion: 3`) records:
 
 - `launchToInitialize`, `initialIndex.wallMs` (`initialized` to ready), `launchToReadyWallMs`, `savedEdit.wallMs` (write to next ready epoch), and `headerChange.initialIndex`;
 - `childCpuMs`, `reapedDescendantCpuMs` (from `/proc/PID/stat`), and `peakRssKiB` (`VmHWM`, excluding descendants);
 - per-feature latency distributions (`min`, `median`, `p95`, `max`) and result digests;
-- `manifestRestoration`: background restoration timing relative to SQL readiness (including concurrent query traffic);
 - database and WAL/SHM sidecar sizes at readiness and post-shutdown;
 - `initialWork` and `savedEdit.work` trace counters plus `cacheBehavior`.
 
-`sourceParseCalls` and `sourceCheckCalls` count only profiles with positive parse or check CPU (zero-CPU dependency profiles are cache visits). Startup stages such as `input_validation` overlap component phases and are never summed.
+`analysisCalls` and `analyzedModules` come from the server's `analysis.start` records, which name the dirty modules of each compiler pass; `headerQueryCalls` and `headerQueryModules` count query-worker requests that the process memo could not answer.
 
 Every entry in `reuseAssertions` must pass:
 
-- `unchangedRestart`: SQL readiness precedes restoration, with zero source analysis, header preprocessing/parsing, FFI conversion/replay, cache misses, payload encoding, or unchanged-file content hashing.
-- `sparseImporter` (full mode): the saved comment parses, checks, and encodes only `--module` with zero header/conversion misses and replays persisted FFI conversions.
-- `changedHeader` (full mode): the header edit rechecks the importing module and reruns header preprocessing and FFI conversion.
+- `unchangedRestart`: SQL facts become ready with no compiler pass, no C-header query, and no source or external content reads or hashes.
+- `sparseImporter` (full mode): the saved comment analyzes exactly `--module` in one pass.
+- `changedHeader` (full mode): the header edit reanalyzes the importing module and queries the changed header again.
 
 ### Evidence and cleanup
 
@@ -107,11 +101,11 @@ The script stashes any existing `.titan-ls` before the cold phase and restores i
 
 ## Completion timings
 
-`make completion-protocol-test` drives completion over framed stdio against an 800-field dirty module via [`scripts/test-completion-protocol.mjs`](../scripts/test-completion-protocol.mjs), printing request, preparation (`completion.prepare`), selection, and Linux RSS samples as one JSON object. Run with `BUILD_PROFILE=production` for shipping performance numbers.
+`make completion-protocol-test` drives completion over framed stdio against an 800-field dirty module via [`scripts/test-completion-protocol.mjs`](../scripts/test-completion-protocol.mjs), printing request, preparation (`completion.prepare`), selection, and Linux RSS samples as one JSON object. Run it against a `production` SDK for shipping performance numbers.
 
 ## Measured conclusions
 
-These conclusions summarize the retired records below (each measured on single local Linux runs):
+These conclusions summarize the retired records below, each measured on single local Linux runs with the Titan `0.6` Lua compiler. They have not been re-measured with the Titan `0.7` compiler, whose workspace cache no longer persists declaration payloads, C-header graphs or FFI conversions:
 
 - Unchanged restarts serve validated SQL queries in seconds even on the Titan repository, with background declaration restoration completing seconds later. Cold indexing takes tens of seconds on this repository and several minutes on the Titan repository, dominated by compiler checking, C-header extraction, and C probes.
 - Saved-file features remain responsive during background restoration but contend with it (maxima of several hundred milliseconds observed; no strict latency bound is claimed). Once restoration completes, typical queries finish in a few milliseconds.

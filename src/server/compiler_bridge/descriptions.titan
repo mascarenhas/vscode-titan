@@ -1,0 +1,401 @@
+-- Hover text for declarations: named signatures of callables, and member
+-- summaries of modules, records, unions and Interfaces.
+
+--- Everything one module declares. `visible` holds the names its public
+-- interface carries; the others are local to the module.
+local record Catalog
+  const name: string
+  const items: {types.Export}
+  const positions: {string: integer}
+  const callables: {string: types.Callable}
+  const visible: {string: boolean}
+  -- Published prose, by packed `types.DocKey`.
+  const docs: {string: types.Document}
+end
+
+-- An alias or Interface may share its spelling with a value.
+local function declaration_key(item: types.Export): string
+  case item
+  when alias(name) then return name .. "\0type"
+  when interface_type(owner) then return owner.name .. "\0type"
+  else return item:name()
+  end
+end
+
+-- A private entry replaces the public view of the same nominal, whose local
+-- members only it lists.
+local function Catalog:add(item: types.Export, public: boolean)
+  const key = declaration_key(item)
+  const position = self.positions[key] or #self.items + 1
+  self.positions[key] = position
+  self.items[position] = item
+  if public then self.visible[key] = true end
+  case item
+  when func(symbol) then self.callables[key] = symbol
+  when record_type(owner, fields, _, constructor) then
+    for index = 1, #fields do
+      if public then self.visible[owner.name .. "." .. fields[index].name] = true end
+    end
+    if constructor then
+      const name = owner.name .. ".new"
+      self.callables[name] = constructor
+      if public then self.visible[name] = true end
+    end
+  when union_type(owner, variants) then
+    for index = 1, #variants do
+      const name = owner.name .. "." .. variants[index].name
+      self.callables[name] = variants[index].constructor
+      if public then self.visible[name] = true end
+    end
+  when interface_type(owner, fields, methods) then
+    for index = 1, #fields do
+      if public then self.visible[owner.name .. "." .. fields[index].name] = true end
+    end
+    for index = 1, #methods do
+      const name = owner.name .. "." .. methods[index].name
+      self.callables[name] = methods[index]
+      if public then self.visible[name] = true end
+    end
+  else
+  end
+end
+
+local function Catalog:item(key: string): types.Export?
+  const position? = self.positions[key]
+  if position == nil then return nil end
+  return self.items[position]
+end
+
+--- Catalogs of checked modules, built on first use. `edited` overrides the
+-- modules this process has saved.
+local record Catalogs
+  const saved: {string: ModuleEntry}
+  const edited: {string: ModuleEntry}
+  const built: {string: Catalog}
+  const identities: {string: Identities}
+end
+
+local function Catalogs:entry(name: string): ModuleEntry?
+  return self.edited[name] or self.saved[name]
+end
+
+local function Catalogs:module(name: string): Catalog
+  const built? = self.built[name]
+  if built then return built end
+  const catalog = Catalog(name, {}, {}, {}, {}, {})
+  self.built[name] = catalog
+  const entry? = self:entry(name)
+  if entry == nil then return catalog end
+  const checked? = entry:checked()
+  const view? = entry:public_view()
+  if view then
+    for index = 1, #view.exports do catalog:add(view.exports[index], true) end
+    for index = 1, #view.docs do catalog.docs[view.docs[index].key] = view.docs[index].document end
+  end
+  if checked then
+    case checked:source_view()
+    when source(_, private_entries) then
+      for index = 1, #private_entries do catalog:add(private_entries[index], false) end
+    else
+    end
+    for index = 1, #checked.raw_functions do
+      const symbol = checked.raw_functions[index].symbol
+      if symbol.is_local and symbol.module == name then
+        case symbol.adapter
+        when reverse(_, _, prototype) then
+          catalog:add(types.Export.raw(types.RawEntry(name, symbol.name, prototype)), false)
+        else
+        end
+      end
+    end
+  end
+  return catalog
+end
+
+local function Catalogs:owner_scheme(owner: types.Owner): types.Scheme?
+  const catalog = self:module(owner.module)
+  const item? = catalog:item(owner.name) or catalog:item(owner.name .. "\0type")
+  if item == nil then return nil end
+  return item:scheme()
+end
+
+local function joined(items: const? {string}): string
+  const output = strings.writer()
+  for index = 1, #items do
+    if index > 1 then output:write(", ") end
+    output:write(items[index])
+  end
+  return output:drain()
+end
+
+local function binders(scheme: types.Scheme?): string
+  if scheme == nil then return "" end
+  const names: {string} = {}
+  for index = 1, #scheme.parameters do names[index] = scheme.parameters[index].name end
+  return "<|" .. joined(names) .. "|>"
+end
+
+-- Parameters without a declared name, as in many C prototypes, show only
+-- their type.
+local function inputs_text(inputs: const? {types.Type}, names: const {string}, tail: string?): string
+  const parts: {string} = {}
+  for index = 1, #inputs do
+    local prefix = ""
+    if index <= #names and names[index] ~= "" then prefix = names[index] .. ": " end
+    parts[index] = prefix .. inputs[index]:display()
+  end
+  if tail then parts[#parts + 1] = tail end
+  return "(" .. joined(parts) .. ")"
+end
+
+local function signature_text(subject: string, names: const {string}, signature: types.Signature): string
+  local tail: string? = nil
+  if signature.vararg then tail = "...: " .. signature.vararg:display() end
+  const inputs = subject .. inputs_text(signature.inputs, names, tail)
+  if #signature.results == 1 and not signature.flex then
+    return inputs .. ": " .. signature.results[1]:display()
+  end
+  const results: {string} = {}
+  for index = 1, #signature.results do results[index] = signature.results[index]:display() end
+  if signature.flex then results[#results + 1] = "...: " .. signature.flex:display() end
+  return inputs .. ": (" .. joined(results) .. ")"
+end
+
+local function prototype_text(subject: string, prototype: cmodel.Prototype): string
+  const inputs: {types.Type} = {}
+  for index = 1, #prototype.inputs do inputs[index] = types.Type.foreign(prototype.inputs[index]) end
+  local tail: string? = nil
+  if prototype.variadic then tail = "..." end
+  local result = "()"
+  case cmodel.normalized(prototype.result)
+  when void_type() then
+  else result = types.Type.foreign(prototype.result):display()
+  end
+  return subject .. inputs_text(inputs, prototype.names, tail) .. ": " .. result
+end
+
+-- A callable's declaration line. `owner_arguments` are the type arguments its
+-- owner was applied to; the callable's own binders stay as declared.
+local function Catalogs:callable_text(symbol: types.Callable, subject: string?,
+                                      owner_arguments: const {types.Type}): string
+  local signature = symbol.declared
+  const owner? = symbol.owner
+  local name = symbol.name
+  if owner then
+    if #owner_arguments > 0 then
+      const scheme? = self:owner_scheme(owner)
+      if scheme then signature = types.instantiate(scheme, owner_arguments):signature(signature) end
+    end
+    name = (symbol.receiver and ":" or ".") .. name
+    if subject then name = subject .. name else name = symbol.module .. "." .. owner.name .. name end
+  else name = symbol.module .. "." .. name
+  end
+  return signature_text(name .. binders(symbol.scheme), symbol.names, signature)
+end
+
+--- Lines sort by rank, public before local, then by name.
+local record SummaryLine
+  const rank: integer
+  const name: string
+  const display: string
+end
+
+local function summary_line_less(left: SummaryLine, right: SummaryLine): boolean
+  if left.rank ~= right.rank then return left.rank < right.rank end
+  if left.name ~= right.name then return left.name < right.name end
+  return left.display < right.display
+end
+
+--- The summaries one module's occurrences refer to, numbered in first use.
+local record Summaries
+  const catalogs: Catalogs
+  const list: {HoverSummary}
+  const ids: {string: integer}
+end
+
+local function Summaries:add(key: string, kind: HoverSummaryKind, title: string,
+                             sections: {HoverSummarySection}): integer
+  const id = #self.list + 1
+  self.list[id] = HoverSummary(id, kind, title, sections)
+  self.ids[key] = id
+  return id
+end
+
+local function append_section(sections: {HoverSummarySection}, heading: string, lines: {SummaryLine})
+  if #lines == 0 then return end
+  sort_list(lines, summary_line_less)
+  const displays: {string} = {}
+  for index = 1, #lines do displays[index] = lines[index].display end
+  sections[#sections + 1] = HoverSummarySection(heading, displays)
+end
+
+--- The members one view of an owner shows, with its type arguments applied.
+local record OwnerView
+  const catalogs: Catalogs
+  const catalog: Catalog
+  const owner: types.Owner
+  const title: string
+  const arguments: const {types.Type}
+  const substitution: types.Substitution?
+  const include_local: boolean
+end
+
+local function OwnerView:shows(name: string): boolean
+  return self.include_local or self.catalog.visible[self.owner.name .. "." .. name] == true
+end
+
+local function OwnerView:line(name: string, display: string): SummaryLine
+  if self.catalog.visible[self.owner.name .. "." .. name] then return SummaryLine(0, name, display) end
+  return SummaryLine(1, name, "local " .. display)
+end
+
+local function OwnerView:field_text(field: types.Field): string
+  local ty = field.ty
+  if self.substitution then ty = self.substitution:rewrite(ty) end
+  return (field.is_const and "const " or "") .. field.name .. ": " .. ty:display()
+end
+
+local function OwnerView:fields(fields: const {types.Field}): {SummaryLine}
+  const lines: {SummaryLine} = {}
+  for index = 1, #fields do
+    const field = fields[index]
+    if self:shows(field.name) then lines[#lines + 1] = self:line(field.name, self:field_text(field)) end
+  end
+  return lines
+end
+
+local function OwnerView:variants(variants: const {types.Variant}): {SummaryLine}
+  const lines: {SummaryLine} = {}
+  for index = 1, #variants do
+    const variant = variants[index]
+    if self:shows(variant.name) then
+      const parts: {string} = {}
+      for part = 1, #variant.parts do parts[part] = self:field_text(variant.parts[part]) end
+      lines[#lines + 1] = self:line(variant.name, variant.name .. "(" .. joined(parts) .. ")")
+    end
+  end
+  return lines
+end
+
+local function OwnerView:callables(methods: boolean): {SummaryLine}
+  const lines: {SummaryLine} = {}
+  for name, symbol in iteration.pairs(self.catalog.callables) do
+    const owner? = symbol.owner
+    if owner and owner.name == self.owner.name and (symbol.receiver ~= nil) == methods and
+       self:shows(symbol.name) and not self.catalog:variant(name) then
+      lines[#lines + 1] = self:line(symbol.name,
+        self.catalogs:callable_text(symbol, self.title, self.arguments))
+    end
+  end
+  return lines
+end
+
+--- Whether `name` spells `Union.variant`.
+local function Catalog:variant(name: string): boolean
+  const dot? = strings.find(name, ".", 1, true)
+  if dot == nil then return false end
+  const item? = self:item(strings.sub(name, 1, dot - 1))
+  if item == nil then return false end
+  case item
+  when union_type(_, variants) then
+    for index = 1, #variants do
+      if variants[index].name == strings.sub(name, dot + 1) then return true end
+    end
+    return false
+  else return false
+  end
+end
+
+--- Summarize an applied nominal type, or return nil for any other type.
+local function Summaries:nominal(ty: types.Type, include_local: boolean): integer?
+  case ty
+  when nominal(owner, arguments) then
+    const title = ty:display()
+    const key = title .. (include_local and "\0local" or "\0public")
+    const known? = self.ids[key]
+    if known then return known end
+    const catalog = self.catalogs:module(owner.module)
+    -- A value may share an Interface's name.
+    const item? = catalog:item(owner.name .. "\0type") or catalog:item(owner.name)
+    if item == nil then return nil end
+    const scheme? = item:scheme()
+    local substitution: types.Substitution? = nil
+    if scheme and #arguments > 0 then substitution = types.instantiate(scheme, arguments) end
+    const view = OwnerView(self.catalogs, catalog, owner, title, arguments, substitution, include_local)
+    const sections: {HoverSummarySection} = {}
+    local kind: HoverSummaryKind
+    case item
+    when record_type(_, fields) then
+      kind = HoverSummaryKind.record_summary()
+      append_section(sections, "Fields", view:fields(fields))
+      append_section(sections, "Functions", view:callables(false))
+    when union_type(_, variants) then
+      kind = HoverSummaryKind.union_summary()
+      append_section(sections, "Variants", view:variants(variants))
+      append_section(sections, "Functions", view:callables(false))
+    when interface_type(_, fields) then
+      kind = HoverSummaryKind.interface_summary()
+      append_section(sections, "Fields", view:fields(fields))
+    else return nil
+    end
+    append_section(sections, "Methods", view:callables(true))
+    return self:add(key, kind, title, sections)
+  else return nil
+  end
+end
+
+-- An alias of a generic type repeats the binders it forwards.
+local function alias_binders(target: types.Type): string
+  case target
+  when nominal(_, arguments) then
+    const names: {string} = {}
+    for index = 1, #arguments do
+      case arguments[index]
+      when parameter() then names[#names + 1] = arguments[index]:display()
+      else
+      end
+    end
+    if #names > 0 then return "<|" .. joined(names) .. "|>" end
+    return ""
+  else return ""
+  end
+end
+
+local function Summaries:member_line(item: types.Export): SummaryLine?
+  const name = item:name()
+  case item
+  when func(symbol) then
+    if symbol.owner then return nil end
+    return SummaryLine(2, name, self.catalogs:callable_text(symbol, nil, {}))
+  when raw(entry) then return SummaryLine(2, name, prototype_text(entry.module .. "." .. name, entry.prototype))
+  when variable(_, ty, is_const) then
+    return SummaryLine(2, name, (is_const and "const " or "") .. name .. ": " .. ty:display())
+  when record_type(_, _, _, _, scheme) then return SummaryLine(0, name, "record " .. name .. binders(scheme))
+  when union_type(_, _, _, scheme) then return SummaryLine(0, name, "union " .. name .. binders(scheme))
+  when interface_type(_, _, _, scheme) then
+    return SummaryLine(4, name, "interface " .. name .. binders(scheme))
+  when alias(_, target) then
+    return SummaryLine(4, name, "type " .. name .. alias_binders(target) .. " = " .. target:display())
+  else return nil
+  end
+end
+
+local function Summaries:module(name: string, include_local: boolean): integer
+  const key = "\0module\0" .. name .. (include_local and "\0local" or "\0public")
+  const known? = self.ids[key]
+  if known then return known end
+  const catalog = self.catalogs:module(name)
+  const lines: {SummaryLine} = {}
+  for index = 1, #catalog.items do
+    const item = catalog.items[index]
+    const visible = catalog.visible[declaration_key(item)] == true
+    const line? = self:member_line(item)
+    if line and visible then lines[#lines + 1] = line
+    elseif line and include_local then
+      lines[#lines + 1] = SummaryLine(line.rank + 1, line.name, "local " .. line.display)
+    end
+  end
+  const sections: {HoverSummarySection} = {}
+  append_section(sections, "Members", lines)
+  return self:add(key, HoverSummaryKind.module_summary(), name, sections)
+end
