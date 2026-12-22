@@ -1,7 +1,6 @@
 local test_paths = import "server.test_paths"
 local test_service = import "server.test_service"
 local fs = import "fs"
-local lua = import "lua"
 local async = import "async"
 local sqlite3 = import "sqlite3"
 foreign import "utime.h"
@@ -52,7 +51,6 @@ local record Fixture
   known_files: {string: boolean}
   known_directories: {string: boolean}
   services: {project_service.Service}
-  restorations: {project_loader.Restoration}
 end
 
 local type FixtureBody = function (Fixture): ()
@@ -61,15 +59,11 @@ local function new_fixture(): Fixture
   local root = test_paths.temporary_name()
   fs.unlink(root)
   fs.mkdir(root)
-  return Fixture.new(root, {}, {root}, {}, {[root] = true}, {}, {})
+  return Fixture.new(root, {}, {root}, {}, {[root] = true}, {})
 end
 
 local function Fixture:load_compiler(): (project_service.Service?, project_service.Error?)
-  local loaded?, failure?, restoration? = project_loader.load(self.root)
-  if restoration ~= nil then
-    self.restorations[#self.restorations + 1] = restoration
-  end
-  return loaded, failure
+  return project_loader.load(self.root)
 end
 
 local function remove_cache(path: string)
@@ -107,7 +101,6 @@ local function Fixture:write(relative: string, contents: string)
 end
 
 local function Fixture:cleanup()
-  for index = #self.restorations, 1, -1 do self.restorations[index]:close() end
   for index = #self.services, 1, -1 do self.services[index]:close() end
   remove_cache(workspace_cache.directory(self.root))
   for index = #self.files, 1, -1 do
@@ -239,10 +232,6 @@ local function current_header_identity(
     kind: compiler_bridge.CHeaderDependencyKind, path: string): string
   case kind
   when search() then return search_header_identity(path)
-  when origin() then
-    local real? = fs.realpath(path)
-    if real == nil then return "origin:unresolved" end
-    return "origin:real=" .. real
   when file() then
     local metadata? = fs.stat(path)
     if metadata == nil or metadata.kind ~= "file" then
@@ -263,46 +252,22 @@ local function observed_provider_identity(
 end
 
 
-local function header_observation(path: string): compiler_bridge.HeaderObservation?
-  local observed? = content_identity.observe(path)
-  if observed == nil or observed.kind ~= "file" then return nil end
-  return compiler_bridge.HeaderObservation.new(observed.modified_seconds,
-    observed.modified_nanoseconds, observed.physical_identity)
-end
-
 local function restat_test_headers(
     dependencies: {compiler_bridge.CHeaderDependency},
-    _validation: compiler_bridge.HeaderValidation?):
-    ({compiler_bridge.CHeaderDependency}, boolean)
+    _validation: compiler_bridge.HeaderValidation?): {compiler_bridge.CHeaderDependency}
   local result: {compiler_bridge.CHeaderDependency} = {}
-  local changed = false
   for index = 1, #dependencies do
     local dependency = dependencies[index]
-    local kind = compiler_bridge.CHeaderDependencyKind.file()
-    case dependency.kind
-    when search() then kind = compiler_bridge.CHeaderDependencyKind.search()
-    when origin() then kind = compiler_bridge.CHeaderDependencyKind.origin()
-    when file() then
-    end
-    local observed? = header_observation(dependency.path)
-    local previous? = dependency.observation
-    local reuse = previous ~= nil and observed ~= nil and
-      previous.modified_seconds == observed.modified_seconds and
-      previous.modified_nanoseconds == observed.modified_nanoseconds and
-      previous.physical_identity == observed.physical_identity
-    local identity = dependency.identity
-    if not reuse then identity = current_header_identity(dependency.kind, dependency.path) end
-    if identity ~= dependency.identity then changed = true end
-    result[index] = compiler_bridge.CHeaderDependency.new(
-      kind, dependency.path, identity, observed)
+    result[index] = compiler_bridge.CHeaderDependency(dependency.kind, dependency.path,
+      current_header_identity(dependency.kind, dependency.path))
   end
-  return result, changed
+  return result
 end
 
 local function header_input(kind: compiler_bridge.CHeaderDependencyKind,
                             path: string): compiler_bridge.CHeaderDependency
   return compiler_bridge.CHeaderDependency.new(
-    kind, path, current_header_identity(kind, path), header_observation(path))
+    kind, path, current_header_identity(kind, path))
 end
 
 local function has_missing_file_header(
@@ -314,7 +279,6 @@ local function has_missing_file_header(
       local metadata? = fs.stat(dependency.path)
       if metadata == nil or metadata.kind ~= "file" then return true end
     when search() then
-    when origin() then
     end
   end
   return false
@@ -341,19 +305,10 @@ local function failed_project(
     nil, nil)
 end
 
-local function external_node(filename: string): compiler_bridge.Node
-  return compiler_bridge.Node.new(
-    1, nil, "Ast.TopLevelFunc", compiler_bridge.NodeKind.declaration(),
-    compiler_bridge.SourceLocation.new(filename, 1, 1), nil,
-    "must_not_escape",
-    false, false, nil, nil, nil, nil, nil)
-end
-
 local record RecordingAnalyzer
   runs: integer
   last_module_count: integer
   last_dirty: {string}
-  last_cached_count: integer
   checked_modules: {string}
   expected_source_roots: {string}?
   external_main: string?
@@ -361,14 +316,12 @@ local record RecordingAnalyzer
   external_dependency_main: string?
   external_dependency_files: {string}
   binary_file: string?
-  contextual_owner_file: string?
   project_header_inputs: {string: {compiler_bridge.CHeaderDependency}}
   external_header_inputs: {compiler_bridge.CHeaderDependency}
   write_during_analysis: string?
   write_during_analysis_contents: string?
   suppress_binary_identity_once: boolean
   omit_binary_manifest_once: boolean
-  report_provider_conflict_once: boolean
 end
 
 local function find_bridge_project(
@@ -408,7 +361,6 @@ local function RecordingAnalyzer:analyze(
     self.checked_modules[#self.checked_modules + 1] =
       request.dirty_modules[index]
   end
-  self.last_cached_count = #request.cached_sources
   if self.expected_source_roots ~= nil then
     test.assert(same_paths(request.config.source_module_roots, self.expected_source_roots),
                 "analysis request lost the normalized source root")
@@ -472,7 +424,7 @@ local function RecordingAnalyzer:analyze(
           "vendor.source", "vendor-public",
           external_source_manifest(
             "vendor.source", "vendor-public", external_headers)),
-        {external_node(self.external_main)}, {}, external_imports,
+        {}, {}, external_imports,
         external_headers, nil, nil)
     end
   end
@@ -484,7 +436,7 @@ local function RecordingAnalyzer:analyze(
       compiler_bridge.Manifest.new(
         "vendor.inner", "inner-public",
         external_source_manifest("vendor.inner", "inner-public", {})),
-      {external_node(self.external_dependency_main)}, {}, {}, {}, nil, nil)
+      {}, {}, {}, {}, nil, nil)
   end
   local binary_observations:
     {compiler_bridge.BinaryProviderObservation} = {}
@@ -495,7 +447,7 @@ local function RecordingAnalyzer:analyze(
       self.suppress_binary_identity_once = false
     end
     local binary_manifest?: compiler_bridge.Manifest =
-      compiler_bridge.Manifest.new("vendor.binary", "binary-public", nil)
+      compiler_bridge.Manifest("vendor.binary", "binary-public", "binary-public")
     if self.omit_binary_manifest_once then
       binary_manifest = nil
       self.omit_binary_manifest_once = false
@@ -505,65 +457,50 @@ local function RecordingAnalyzer:analyze(
       compiler_bridge.Provenance.dynamic_binary(
         self.binary_file),
       binary_manifest,
-      {external_node(self.binary_file)}, {}, {}, {}, nil,
+      {}, {}, {}, {}, nil,
       provider_identity)
     binary_observations[1] = compiler_bridge.BinaryProviderObservation.new(
       "vendor.binary", "dynamic", self.binary_file, provider_identity)
-  end
-  local contextual: {compiler_bridge.ContextualResolution} = {}
-  if app_uses_externals and self.binary_file ~= nil and
-     self.contextual_owner_file ~= nil then
-    local owner_file = self.contextual_owner_file as string
-    contextual[1] = compiler_bridge.ContextualResolution.new(
-      "vendor.owner", "vendor.binary",
-      compiler_bridge.Provenance.dynamic_binary(
-        owner_file),
-      true, observed_provider_identity(owner_file))
   end
   if self.write_during_analysis ~= nil then
     fs.write_file(self.write_during_analysis,
                   self.write_during_analysis_contents or "")
     self.write_during_analysis = nil
   end
-  local provider_conflicts: {string} = {}
-  if self.report_provider_conflict_once then
-    provider_conflicts[1] = "vendor.binary"
-    self.report_provider_conflict_once = false
-  end
   return compiler_bridge.Analysis.new(
-    request.root_module, diagnostics, snapshots, contextual,
-    binary_observations, provider_conflicts)
+    request.root_module, diagnostics, snapshots, binary_observations)
 end
 
 local function new_analyzer(): RecordingAnalyzer
   return RecordingAnalyzer.new(
-    0, 0, {}, 0, {}, nil, nil, {}, nil, {}, nil, nil, {}, {}, nil, nil,
-    false, false, false)
+    0, 0, {}, {}, nil, nil, {}, nil, {}, nil, {}, {}, nil, nil, false, false)
 end
 
-local record RecordingResolver
-  runs: integer
-  provenance: {string: compiler_bridge.Provenance}
-  requested: {string}
+-- Locates each external at the files a test names for it.
+local record RecordingLocator
+  paths: {string: {string}}
 end
 
-local function new_resolver(): RecordingResolver
-  return RecordingResolver.new(0, {}, {})
+local function new_locator(): RecordingLocator
+  return RecordingLocator({})
 end
 
-local function RecordingResolver:resolve(
-    _config: project_config.ProjectConfig,
-    _projects: {string},
-    requests: {compiler_bridge.ExternalResolutionRequest}):
-    {compiler_bridge.ExternalResolution}
-  self.runs = self.runs + 1
-  self.requested = {}
-  local result: {compiler_bridge.ExternalResolution} = {}
-  for index = 1, #requests do
-    local request = requests[index]
-    self.requested[index] = request.module_name
-    result[index] = compiler_bridge.ExternalResolution.new(
-      request.module_name, self.provenance[request.module_name], nil)
+local function files_text(files: {string}): string
+  local text = strings.writer()
+  for index = 1, #files do text:write(#files[index] .. ":" .. files[index]) end
+  return text:drain()
+end
+
+local function RecordingLocator:locate(names: {string}): {compiler_bridge.ExternalLocation}
+  local result: {compiler_bridge.ExternalLocation} = {}
+  for index = 1, #names do
+    local files? = self.paths[names[index]]
+    if files == nil then result[index] = compiler_bridge.unlocated(names[index])
+    else
+      local state = strings.writer()
+      for file = 1, #files do state:write(content_identity.stat_identity(files[file])) end
+      result[index] = compiler_bridge.ExternalLocation(names[index], files_text(files), state:drain())
+    end
   end
   return result
 end
@@ -589,13 +526,13 @@ end
 
 local function require_resolved_service(
     fixture: Fixture, analyzer: RecordingAnalyzer,
-    resolver: RecordingResolver): project_service.Service
+    locator: RecordingLocator): project_service.Service
   local service?, failure? =
     test_service.load {
       project_root = fixture.root,
       installed_binary_modules_root = test_paths.sdk_binary_root(),
       analyzer = analyzer:analyze,
-      external_resolver = resolver:resolve,
+      external_locator = locator:locate,
       header_restater = restat_test_headers,
     }
   if service ~= nil then fixture.services[#fixture.services + 1] = service end
@@ -749,8 +686,7 @@ local function loads_multi_module_folder_and_external_metadata()
 
     fixture:write("src/app/main.titan", "-- changed app main\n")
     local cached?, cached_error? = service:refresh()
-    test.assert(cached_error == nil and cached ~= nil and
-                analyzer.last_cached_count == 1,
+    test.assert(cached_error == nil and cached ~= nil,
                 "unchanged external source was not cached or a binary was cached")
 
     fixture:write("src/app/main.titan", "-- NO_EXTERNALS\n")
@@ -1103,8 +1039,7 @@ local function stops_propagation_at_unchanged_manifests()
                   before.project_modules_submitted + 1 and
                 analyzer.last_module_count == 4 and
                 #analyzer.last_dirty == 1 and
-                analyzer.last_dirty[1] == "dep" and
-                analyzer.last_cached_count == 0,
+                analyzer.last_dirty[1] == "dep",
                 "body-only edit did not analyze exactly dep")
     local checked = analyzer.checked_modules
     test.assert(#checked == 5 and checked[5] == "dep",
@@ -1201,8 +1136,6 @@ function run(): integer return dep.hidden(1) end
     test.assert(initial_dep ~= nil and
                 initial_dep.compiler_snapshot ~= nil and
                 initial_dep.compiler_snapshot.manifest ~= nil and
-                initial_dep.compiler_snapshot.manifest.source_serialized ~=
-                  nil and
                 initial_client ~= nil and
                 initial_client.compiler_snapshot ~= nil and
                 initial_friend ~= nil and
@@ -1221,8 +1154,7 @@ function run(): integer return dep.hidden(1) end
     local comment_friend? = find_project(comment_snapshot, "friend")
     test.assert(comment_dep ~= nil and
                 comment_dep.compiler_snapshot ~= nil and
-                comment_dep.compiler_snapshot.manifest ~= nil and
-                comment_dep.compiler_snapshot.manifest.source_serialized ~= nil,
+                comment_dep.compiler_snapshot.manifest ~= nil,
                 "comment-only refresh lost the provider source manifest")
     local source_equal =
       comment_dep.compiler_snapshot.manifest.source_serialized ==
@@ -1272,8 +1204,7 @@ end
     local private_friend? = find_project(private_snapshot, "friend")
     test.assert(private_dep ~= nil and
                 private_dep.compiler_snapshot ~= nil and
-                private_dep.compiler_snapshot.manifest ~= nil and
-                private_dep.compiler_snapshot.manifest.source_serialized ~= nil,
+                private_dep.compiler_snapshot.manifest ~= nil,
                 "private-surface refresh lost the provider source manifest")
     test.assert(private_dep.compiler_snapshot.manifest.source_serialized ~=
                   comment_dep.compiler_snapshot.manifest.source_serialized and
@@ -1294,80 +1225,6 @@ end
 function test_project_service_uses_real_compiler_source_interfaces_for_selective_rechecking(
     _context: test.Context)
   test_runtime.run(rechecks_real_compiler_source_dependants_selectively)
-end
-
-local function publishes_and_recovers_source_serialization_diagnostics()
-  with_fixture(function (fixture: Fixture)
-    fixture:mkdir("src")
-    configure_source_root(fixture)
-    fixture:write("src/main.titan",
-      "function answer(): integer return 41 end\n")
-    local service?, failure? = fixture:load_compiler()
-    if service ~= nil then fixture.services[#fixture.services + 1] = service end
-    test.assert(service ~= nil and failure == nil,
-                "serialization fixture did not load with valid source")
-    test.assert(service:project_ast("main") ~= nil,
-                "serialization fixture had no initial semantic snapshot")
-
-    -- Fault injection stays at the external compiler's documented Lua result
-    -- boundary. The real checker, bridge and SQL publication run unchanged.
-    local driver = lua.require("titan-compiler.driver") as {string: value}
-    local serialize = driver["serialize_source_interface"] as
-      function (value): (value, value)
-    defer driver["serialize_source_interface"] = serialize
-    driver["serialize_source_interface"] = function (entry: value): (value, value)
-      local raw = entry as {string: value}
-      local module_type = raw["type"] as {string: value}
-      if module_type["name"] == "main" then
-        return nil, "forced source-interface failure"
-      end
-      return serialize(entry)
-    end
-
-    fixture:write("src/main.titan",
-      "function answer(): integer return 42 end\n")
-    local failed?, failed_error? = service:refresh()
-    test.assert(failed ~= nil and failed_error == nil and
-                #failed.failed_modules == 1 and failed.failed_modules[1] == "main",
-                "serialization error failed the analyzer instead of its source module")
-    local invalid? = find_project(service:latest(), "main")
-    test.assert(invalid ~= nil and #invalid.diagnostics == 1 and
-                invalid.compiler_snapshot ~= nil and
-                invalid.compiler_snapshot.manifest == nil and
-                service:project_ast("main") == nil,
-                "serialization failure kept stale semantics or lost its diagnostic")
-    local diagnostic = invalid.diagnostics[1]
-    test.assert(diagnostic.location ~= nil and
-                diagnostic.location.filename == fixture:path("src/main.titan") and
-                diagnostic.location.line == 1 and diagnostic.location.column == 1 and
-                diagnostic.owner_module == "main" and
-                strings.find(diagnostic.message,
-                  "could not serialize source interface for module 'main'") ~= nil and
-                strings.find(diagnostic.message, "forced source-interface failure") ~= nil,
-                "serialization diagnostic lost its source attribution or error detail")
-    case diagnostic.kind
-    when compiler() then
-    else test.assert(false, "serialization failure used the wrong diagnostic kind")
-    end
-
-    driver["serialize_source_interface"] = serialize
-    fixture:write("src/main.titan",
-      "function answer(): integer return 43 end\n")
-    local recovered?, recovery_error? = service:refresh()
-    local repaired? = find_project(service:latest(), "main")
-    test.assert(recovered ~= nil and recovery_error == nil and
-                #recovered.failed_modules == 0 and #recovered.committed_modules == 1 and
-                repaired ~= nil and #repaired.diagnostics == 0 and
-                repaired.compiler_snapshot ~= nil and
-                repaired.compiler_snapshot.manifest ~= nil and
-                service:project_ast("main") ~= nil,
-                "a later saved edit did not clear serialization diagnostics and restore semantics")
-  end)
-end
-
-function test_project_service_publishes_and_recovers_source_serialization_diagnostics(
-    _context: test.Context)
-  test_runtime.run(publishes_and_recovers_source_serialization_diagnostics)
 end
 
 local function analyzes_source_qualified_modules_from_narrow_watch_root()
@@ -1443,8 +1300,7 @@ local function revalidates_external_source_when_encountered_again()
                 "external mtime change did not schedule a project refresh")
     local after = service:counters()
     test.assert(after.file_reads == before.file_reads and
-                after.analysis_runs == before.analysis_runs + 1 and
-                analyzer.last_cached_count == 0,
+                after.analysis_runs == before.analysis_runs + 1,
                 "external revalidation did not validate saved sources and analyze once")
     local updated? = service:external_module("vendor.source")
     test.assert(updated ~= nil and #updated.stamps == 2 and
@@ -1457,8 +1313,7 @@ local function revalidates_external_source_when_encountered_again()
                   "-- unrelated saved app edit after external refresh\n")
     local cached_report?, cached_failure? = service:refresh()
     test.assert(cached_failure == nil and cached_report ~= nil and
-                not cached_report.stale and
-                analyzer.last_cached_count == 1,
+                not cached_report.stale,
                 "freshly reanalyzed external source did not become cacheable")
   end)
 end
@@ -1497,8 +1352,7 @@ local function revalidates_transitive_external_dependency()
     test.assert(after.file_reads == before.file_reads and
                 after.analysis_runs == before.analysis_runs + 1 and
                 after.project_modules_submitted ==
-                  before.project_modules_submitted + 1 and
-                analyzer.last_cached_count == 1,
+                  before.project_modules_submitted + 1,
                 "transitive external refresh did not validate sources or rechecked unrelated modules")
     local inner? = service:external_module("vendor.inner")
     test.assert(inner ~= nil and
@@ -1528,11 +1382,9 @@ local function rekeys_externals_after_any_config_change()
     local analyzer = new_analyzer()
     analyzer.external_main = external_main
     analyzer.external_files = {external_main}
-    local resolver = new_resolver()
-    resolver.provenance["vendor.source"] =
-      compiler_bridge.Provenance.external_source(
-          external_main, {external_main})
-    local service = require_resolved_service(fixture, analyzer, resolver)
+    local locator = new_locator()
+    locator.paths["vendor.source"] = {external_main}
+    local service = require_resolved_service(fixture, analyzer, locator)
     local before = service:counters()
 
     fixture:write("titan-config.lua", [[
@@ -1541,15 +1393,14 @@ binary_modules_root = "binary-modules"
 extra_ffi_include_dirs = { "include" }
 ]])
     local report?, failure? = service:refresh()
-    test.assert(failure == nil and report ~= nil and report.stale and
+    test.assert(failure == nil and report ~= nil and
                 #report.committed_modules == 1 and
-                report.committed_modules[1] == "app.main" and
-                analyzer.last_cached_count == 0,
+                report.committed_modules[1] == "app.main",
                 "configuration change reused an external source interface")
     local after = service:counters()
-    test.assert(after.analysis_runs == before.analysis_runs + 2 and
+    test.assert(after.analysis_runs == before.analysis_runs + 1 and
                 after.project_modules_submitted ==
-                  before.project_modules_submitted + 2 and
+                  before.project_modules_submitted + 1 and
                 service:external_module("vendor.source") ~= nil,
                 "configuration change did not re-key and republish externals")
   end)
@@ -1661,22 +1512,16 @@ local function detects_external_provider_and_folder_topology_changes()
     analyzer.external_main = external_main
     analyzer.external_files = {external_main}
     analyzer.binary_file = first
-    local resolver = new_resolver()
-    resolver.provenance["vendor.source"] =
-      compiler_bridge.Provenance.external_source(
-          external_main, {external_main})
-    resolver.provenance["vendor.binary"] =
-      compiler_bridge.Provenance.dynamic_binary(
-        first)
-    local service = require_resolved_service(fixture, analyzer, resolver)
+    local locator = new_locator()
+    locator.paths["vendor.source"] = {external_main}
+    locator.paths["vendor.binary"] = {first}
+    local service = require_resolved_service(fixture, analyzer, locator)
     local before = service:counters()
 
     -- No old provider file changed: only exact resolution precedence selects
     -- the new physical provider.
     analyzer.binary_file = second
-    resolver.provenance["vendor.binary"] =
-      compiler_bridge.Provenance.dynamic_binary(
-        second)
+    locator.paths["vendor.binary"] = {second}
     local switched?, switch_error? = service:refresh()
     local after_switch = service:counters()
     local binary? = service:external_module("vendor.binary")
@@ -1699,9 +1544,7 @@ local function detects_external_provider_and_folder_topology_changes()
     fixture:write("external/part.titan", "-- new constituent\n")
     local part = fixture:path("external/part.titan")
     analyzer.external_files = {external_main, part}
-    resolver.provenance["vendor.source"] =
-      compiler_bridge.Provenance.external_source(
-          external_main, {external_main, part})
+    locator.paths["vendor.source"] = {external_main, part}
     local added?, add_error? = service:refresh()
     local after_add = service:counters()
     local source? = service:external_module("vendor.source")
@@ -1714,9 +1557,7 @@ local function detects_external_provider_and_folder_topology_changes()
 
     fs.unlink(part)
     analyzer.external_files = {external_main}
-    resolver.provenance["vendor.source"] =
-      compiler_bridge.Provenance.external_source(
-          external_main, {external_main})
+    locator.paths["vendor.source"] = {external_main}
     local removed?, remove_error? = service:refresh()
     local after_remove = service:counters()
     source = service:external_module("vendor.source")
@@ -1733,168 +1574,6 @@ end
 function test_project_service_resolves_provider_and_folder_topology_exactly(
     _context: test.Context)
   test_runtime.run(detects_external_provider_and_folder_topology_changes)
-end
-
-local function invalidates_a_compiled_facade_when_its_contextual_owner_moves()
-  with_fixture(function (fixture: Fixture)
-    fixture:mkdir("src")
-    fixture:mkdir("src/app")
-    fixture:mkdir("binary-modules")
-    configure_source_root(fixture)
-    fixture:write("src/app/main.titan", "-- compiled facade consumer\n")
-    fixture:write("src/other.titan", "-- unrelated project\n")
-    fixture:write("binary-modules/facade.so", "compiled facade")
-    fixture:write("binary-modules/owner-one.so", "first owner provider")
-    fixture:write("binary-modules/owner-two.so", "second owner provider")
-
-    local facade = fixture:path("binary-modules/facade.so")
-    local first_owner = fixture:path("binary-modules/owner-one.so")
-    local second_owner = fixture:path("binary-modules/owner-two.so")
-    local analyzer = new_analyzer()
-    analyzer.binary_file = facade
-    analyzer.contextual_owner_file = first_owner
-    local resolver = new_resolver()
-    resolver.provenance["vendor.binary"] =
-      compiler_bridge.Provenance.dynamic_binary(
-        facade)
-    resolver.provenance["vendor.owner"] =
-      compiler_bridge.Provenance.dynamic_binary(
-        first_owner)
-    local service = require_resolved_service(fixture, analyzer, resolver)
-
-    local facade_imports = service:direct_imports("vendor.binary")
-    test.assert(#facade_imports == 1 and
-                facade_imports[1].module_name == "vendor.owner" and
-                service:external_module("vendor.owner") == nil,
-                "contextual owner became ordinary cached module state")
-    local before = service:counters()
-
-    -- The facade file and project are unchanged. Replacing only the ordinary
-    -- interface provider used for contextual owner recovery must traverse the
-    -- metadata-only owner -> facade -> project reverse path.
-    analyzer.contextual_owner_file = second_owner
-    resolver.provenance["vendor.owner"] =
-      compiler_bridge.Provenance.dynamic_binary(
-        second_owner)
-    local report?, failure? = service:refresh()
-    local after = service:counters()
-    test.assert(failure == nil and report ~= nil and not report.stale and
-                #report.committed_modules == 1 and
-                report.committed_modules[1] == "app.main" and
-                after.analysis_runs == before.analysis_runs + 1 and
-                after.project_modules_submitted ==
-                  before.project_modules_submitted + 1 and
-                contains(resolver.requested, "vendor.owner"),
-                "contextual owner provider replacement left facade semantics stale")
-    test.assert(service:external_module("vendor.owner") == nil and
-                #service:direct_imports("vendor.binary") == 1,
-                "contextual owner leaked into ordinary external module cache")
-  end)
-end
-
-function test_project_service_tracks_contextual_owner_provider_replacement(
-    _context: test.Context)
-  test_runtime.run(
-    invalidates_a_compiled_facade_when_its_contextual_owner_moves)
-end
-
-local function restats_a_metadata_only_contextual_owner_without_ordinary_lookup()
-  with_fixture(function (fixture: Fixture)
-    fixture:mkdir("src")
-    fixture:mkdir("src/app")
-    fixture:mkdir("binary-modules")
-    configure_source_root(fixture)
-    fixture:write("src/app/main.titan", "-- compiled facade consumer\n")
-    fixture:write("src/other.titan", "-- unrelated project\n")
-    fixture:write("binary-modules/facade.so", "compiled facade")
-    fixture:write("binary-modules/owner.so", "original owner provider")
-
-    local facade = fixture:path("binary-modules/facade.so")
-    local owner = fixture:path("binary-modules/owner.so")
-    local analyzer = new_analyzer()
-    analyzer.binary_file = facade
-    analyzer.contextual_owner_file = owner
-    local metadata_owner_observations = 0
-    local analyze: project_service.Analyzer =
-      function (request: project_service.AnalysisRequest): compiler_bridge.Analysis
-        for index = 1, #request.external_fingerprints do
-          local fingerprint = request.external_fingerprints[index]
-          if fingerprint.module_name == "vendor.owner" then
-            metadata_owner_observations = metadata_owner_observations + 1
-            test.assert(not fingerprint.topology_resolved,
-              "metadata-only owner acquired an ordinary lookup fingerprint")
-          end
-        end
-        local analysis = analyzer:analyze(request)
-        test.assert(#analysis.contextual_resolutions == 1,
-          "fixture did not expose its contextual owner")
-        analysis.contextual_resolutions[1].ordinary_lookup = false
-        return analysis
-      end
-    local resolver = new_resolver()
-    resolver.provenance["vendor.binary"] =
-      compiler_bridge.Provenance.dynamic_binary(facade)
-    local resolve: project_service.ExternalResolver =
-      function (config: project_config.ProjectConfig, projects: {string},
-                requests: {compiler_bridge.ExternalResolutionRequest}):
-          {compiler_bridge.ExternalResolution}
-        for index = 1, #requests do
-          test.assert(requests[index].module_name ~= "vendor.owner",
-            "metadata-only contextual owner entered ordinary resolution")
-        end
-        return resolver:resolve(config, projects, requests)
-      end
-    local service?, load_error? = test_service.load {
-      project_root = fixture.root,
-      installed_binary_modules_root = test_paths.sdk_binary_root(),
-      analyzer = analyze,
-      external_resolver = resolve,
-      header_restater = restat_test_headers,
-    }
-    if service ~= nil then fixture.services[#fixture.services + 1] = service end
-    test.assert(service ~= nil and load_error == nil,
-      "metadata-only contextual owner fixture did not load")
-    local before = service:counters()
-    local unchanged?, unchanged_error? = service:refresh()
-    test.assert(unchanged ~= nil and unchanged_error == nil and
-                not unchanged.stale and #unchanged.committed_modules == 0 and
-                service:counters().analysis_runs == before.analysis_runs,
-      "unchanged metadata-only owner scheduled redundant compiler work")
-
-    -- Its physical path stays fixed. Only the contextual owner's bytes change;
-    -- neither the compiled facade nor either project source is rewritten.
-    fixture:write("binary-modules/owner.so", "replacement owner provider bytes")
-    local report?, failure? = service:refresh()
-    local after = service:counters()
-    test.assert(report ~= nil and failure == nil and not report.stale and
-                #report.committed_modules == 1 and
-                report.committed_modules[1] == "app.main" and
-                after.analysis_runs == before.analysis_runs + 1 and
-                after.project_modules_submitted ==
-                  before.project_modules_submitted + 1 and
-                after.file_reads == before.file_reads and
-                metadata_owner_observations == 1 and
-                analyzer.last_cached_count == 0,
-      "owner byte replacement did not narrowly recheck the unchanged facade consumer")
-    local imports = service:direct_imports("vendor.binary")
-    test.assert(#imports == 1 and imports[1].module_name == "vendor.owner" and
-                service:external_module("vendor.binary") ~= nil and
-                service:external_module("vendor.owner") == nil and
-                service:project_ast("vendor.binary") == nil and
-                service:project_ast("vendor.owner") == nil,
-      "metadata-only contextual owner retained an external body or cache entry")
-    local stable?, stable_error? = service:refresh()
-    test.assert(stable ~= nil and stable_error == nil and not stable.stale and
-                #stable.committed_modules == 0 and
-                service:counters().analysis_runs == after.analysis_runs,
-      "accepted contextual owner bytes remained dirty after rechecking")
-  end)
-end
-
-function test_project_service_restats_metadata_only_contextual_owner(
-    _context: test.Context)
-  test_runtime.run(
-    restats_a_metadata_only_contextual_owner_without_ordinary_lookup)
 end
 
 local function missing_provider_appearance_recovers_failed_revision()
@@ -1943,23 +1622,22 @@ local function missing_provider_appearance_recovers_failed_revision()
             compiler_bridge.Provenance.dynamic_binary(
               provider),
             compiler_bridge.Manifest.new(
-              "vendor.binary", "binary-public", nil),
+              "vendor.binary", "binary-public", "binary-public"),
             {}, {}, {}, {}, nil, provider_identity)
           binary_observations[1] =
             compiler_bridge.BinaryProviderObservation.new(
               "vendor.binary", "dynamic", provider, provider_identity)
         end
         return compiler_bridge.Analysis.new(
-          request.root_module, diagnostics, modules, {},
-          binary_observations, {})
+          request.root_module, diagnostics, modules, binary_observations)
       end
-    local resolver = new_resolver()
+    local locator = new_locator()
     local service?, load_error? =
       test_service.load {
         project_root = fixture.root,
         installed_binary_modules_root = test_paths.sdk_binary_root(),
         analyzer = analyzer,
-        external_resolver = resolver:resolve,
+        external_locator = locator:locate,
         header_restater = restat_test_headers,
       }
     if service ~= nil then fixture.services[#fixture.services + 1] = service end
@@ -1978,9 +1656,7 @@ local function missing_provider_appearance_recovers_failed_revision()
                 "unchanged missing provider retried its failed importer")
 
     fixture:write("binary-modules/provider.so", "available provider")
-    resolver.provenance["vendor.binary"] =
-      compiler_bridge.Provenance.dynamic_binary(
-        provider)
+    locator.paths["vendor.binary"] = {provider}
     available = true
     local recovered?, recovery_error? = service:refresh()
     local current? = find_project(service:latest(), "app.main")
@@ -2011,12 +1687,10 @@ local function accepts_stable_first_binary_provider()
     local provider = fixture:path("binary-modules/provider.so")
     local analyzer = new_analyzer()
     analyzer.binary_file = provider
-    local resolver = new_resolver()
-    resolver.provenance["vendor.binary"] =
-      compiler_bridge.Provenance.dynamic_binary(
-        provider)
+    local locator = new_locator()
+    locator.paths["vendor.binary"] = {provider}
 
-    local service = require_resolved_service(fixture, analyzer, resolver)
+    local service = require_resolved_service(fixture, analyzer, locator)
     local counters = service:counters()
     test.assert(counters.analysis_runs == 1 and
                 counters.project_modules_submitted == 1 and
@@ -2080,7 +1754,7 @@ local function validates_binary_observation_before_source_result()
               "vendor.mixed", "mixed-public",
               external_source_manifest(
                 "vendor.mixed", "mixed-public", {})),
-            {external_node(source_provider)}, {}, {}, {}, nil, nil),
+            {}, {}, {}, {}, nil, nil),
         }
         if replace_binary then
           fs.write_file(
@@ -2089,10 +1763,10 @@ local function validates_binary_observation_before_source_result()
           replace_binary = false
         end
         return compiler_bridge.Analysis.new(
-          request.root_module, {}, modules, {}, {
+          request.root_module, {}, modules, {
             compiler_bridge.BinaryProviderObservation.new(
               "vendor.mixed", "dynamic", binary_provider, identity),
-          }, {})
+          })
       end
 
     local service?, load_error? = test_service.load {
@@ -2162,54 +1836,6 @@ function test_project_service_retries_unvalidated_binary_without_resolver(
   test_runtime.run(retries_unvalidated_binary_without_topology_resolver)
 end
 
-local function retries_conflicting_binary_against_existing_baseline()
-  with_fixture(function (fixture: Fixture)
-    fixture:mkdir("src")
-    fixture:mkdir("src/app")
-    fixture:mkdir("binary-modules")
-    configure_source_root(fixture)
-    fixture:write("src/app/main.titan", "-- binary consumer\n")
-    fixture:write("src/bad.titan", "-- initially valid\n")
-    fixture:write("binary-modules/provider.so", "stable provider")
-
-    local provider = fixture:path("binary-modules/provider.so")
-    local analyzer = new_analyzer()
-    analyzer.binary_file = provider
-    local resolver = new_resolver()
-    resolver.provenance["vendor.binary"] =
-      compiler_bridge.Provenance.dynamic_binary(
-        provider)
-    local service = require_resolved_service(fixture, analyzer, resolver)
-    local before = service:counters()
-
-    -- Model a successful early root which selected another provider followed
-    -- by a failing root that returned to this baseline and therefore omitted
-    -- the external manifest. Neither the unchanged final fingerprint nor the
-    -- nil manifest may hide the bridge's explicit cross-attempt conflict.
-    analyzer.suppress_binary_identity_once = true
-    analyzer.omit_binary_manifest_once = true
-    analyzer.report_provider_conflict_once = true
-    fixture:write(
-      "src/app/main.titan", "-- changed binary consumer is longer\n")
-    fixture:write("src/bad.titan", "MALFORMED later root\n")
-    local report?, report_error? = service:refresh()
-    local after = service:counters()
-    test.assert(report_error == nil and report ~= nil and report.stale and
-                after.analysis_runs == before.analysis_runs + 2 and
-                after.project_modules_submitted ==
-                  before.project_modules_submitted + 4 and
-                contains(report.committed_modules, "app.main") and
-                contains(report.failed_modules, "bad") and
-                #service:latest().dirty_modules == 0,
-                "existing provider baseline hid a mixed compiler analysis")
-  end)
-end
-
-function test_project_service_retries_binary_conflict_against_existing_baseline(
-    _context: test.Context)
-  test_runtime.run(retries_conflicting_binary_against_existing_baseline)
-end
-
 local function retries_replaced_first_binary_provider()
   with_fixture(function (fixture: Fixture)
     fixture:mkdir("src")
@@ -2222,11 +1848,9 @@ local function retries_replaced_first_binary_provider()
     local provider = fixture:path("binary-modules/provider.so")
     local analyzer = new_analyzer()
     analyzer.binary_file = provider
-    local resolver = new_resolver()
-    resolver.provenance["vendor.binary"] =
-      compiler_bridge.Provenance.dynamic_binary(
-        provider)
-    local service = require_resolved_service(fixture, analyzer, resolver)
+    local locator = new_locator()
+    locator.paths["vendor.binary"] = {provider}
+    local service = require_resolved_service(fixture, analyzer, locator)
     local before = service:counters()
 
     analyzer.write_during_analysis = provider
@@ -2251,108 +1875,6 @@ function test_project_service_retries_replaced_first_binary_provider(
   test_runtime.run(retries_replaced_first_binary_provider)
 end
 
-local function accepts_stable_first_contextual_provider()
-  with_fixture(function (fixture: Fixture)
-    fixture:mkdir("src")
-    fixture:mkdir("src/app")
-    fixture:mkdir("binary-modules")
-    configure_source_root(fixture)
-    fixture:write("src/app/main.titan", "-- compiled facade consumer\n")
-    fixture:write("binary-modules/facade.so", "compiled facade")
-    fixture:write("binary-modules/owner.so", "stable owner provider")
-
-    local facade = fixture:path("binary-modules/facade.so")
-    local owner = fixture:path("binary-modules/owner.so")
-    local analyzer = new_analyzer()
-    analyzer.binary_file = facade
-    local resolver = new_resolver()
-    resolver.provenance["vendor.binary"] =
-      compiler_bridge.Provenance.dynamic_binary(
-        facade)
-    resolver.provenance["vendor.owner"] =
-      compiler_bridge.Provenance.dynamic_binary(
-        owner)
-
-    local service = require_resolved_service(fixture, analyzer, resolver)
-    local before = service:counters()
-    analyzer.contextual_owner_file = owner
-    fixture:write(
-      "src/app/main.titan",
-      "-- changed consumer discovers its contextual owner\n")
-    local discovered?, discovery_error? = service:refresh()
-    local loaded = service:counters()
-    test.assert(discovery_error == nil and discovered ~= nil and
-                not discovered.stale and
-                loaded.analysis_runs == before.analysis_runs + 1 and
-                loaded.project_modules_submitted ==
-                  before.project_modules_submitted + 1 and
-                #service:direct_imports("vendor.binary") == 1,
-                "stable first contextual provider forced a duplicate analysis")
-
-    local unchanged?, unchanged_error? = service:refresh()
-    local after = service:counters()
-    test.assert(unchanged_error == nil and unchanged ~= nil and
-                not unchanged.analyzed and not unchanged.stale and
-                after.analysis_runs == loaded.analysis_runs,
-                "stable contextual provider was not retained as the baseline")
-  end)
-end
-
-function test_project_service_accepts_stable_first_contextual_provider_once(
-    _context: test.Context)
-  test_runtime.run(accepts_stable_first_contextual_provider)
-end
-
-local function retries_replaced_first_contextual_provider()
-  with_fixture(function (fixture: Fixture)
-    fixture:mkdir("src")
-    fixture:mkdir("src/app")
-    fixture:mkdir("binary-modules")
-    configure_source_root(fixture)
-    fixture:write("src/app/main.titan", "-- compiled facade consumer\n")
-    fixture:write("binary-modules/facade.so", "compiled facade")
-    fixture:write("binary-modules/owner.so", "first owner provider")
-
-    local facade = fixture:path("binary-modules/facade.so")
-    local owner = fixture:path("binary-modules/owner.so")
-    local analyzer = new_analyzer()
-    analyzer.binary_file = facade
-    local resolver = new_resolver()
-    resolver.provenance["vendor.binary"] =
-      compiler_bridge.Provenance.dynamic_binary(
-        facade)
-    resolver.provenance["vendor.owner"] =
-      compiler_bridge.Provenance.dynamic_binary(
-        owner)
-
-    local service = require_resolved_service(fixture, analyzer, resolver)
-    local before = service:counters()
-    analyzer.contextual_owner_file = owner
-    analyzer.write_during_analysis = owner
-    analyzer.write_during_analysis_contents =
-      "replacement owner provider with different bytes"
-    fixture:write(
-      "src/app/main.titan",
-      "-- changed consumer discovers a racing contextual owner\n")
-    local report?, report_error? = service:refresh()
-    local counters = service:counters()
-    local latest = service:latest()
-    test.assert(report_error == nil and report ~= nil and report.stale and
-                counters.analysis_runs == before.analysis_runs + 2 and
-                counters.project_modules_submitted ==
-                  before.project_modules_submitted + 2 and
-                #latest.dirty_modules == 0 and
-                fs.read_file(owner) ==
-                  "replacement owner provider with different bytes",
-                "first contextual provider replacement was published or churned")
-  end)
-end
-
-function test_project_service_retries_replaced_first_contextual_provider(
-    _context: test.Context)
-  test_runtime.run(retries_replaced_first_contextual_provider)
-end
-
 local function rejects_external_change_during_analysis()
   with_fixture(function (fixture: Fixture)
     fixture:mkdir("src")
@@ -2366,11 +1888,9 @@ local function rejects_external_change_during_analysis()
     local analyzer = new_analyzer()
     analyzer.external_main = external_main
     analyzer.external_files = {external_main}
-    local resolver = new_resolver()
-    resolver.provenance["vendor.source"] =
-      compiler_bridge.Provenance.external_source(
-          external_main, {external_main})
-    local service = require_resolved_service(fixture, analyzer, resolver)
+    local locator = new_locator()
+    locator.paths["vendor.source"] = {external_main}
+    local service = require_resolved_service(fixture, analyzer, locator)
     local before = service:counters()
 
     fixture:write("src/app/main.titan", "-- app changed\n")
@@ -2387,7 +1907,7 @@ local function rejects_external_change_during_analysis()
                 after.analysis_runs == before.analysis_runs + 2 and
                 after.project_modules_submitted ==
                   before.project_modules_submitted + 2 and
-                analyzer.last_cached_count == 0 and external ~= nil and
+                external ~= nil and
                 external.stamps[1].size ==
                   #"-- external changed while compiler result was in flight\n",
                 "compiler-read external identity was paired with a later stamp")
@@ -2810,7 +2330,7 @@ local function external_header_invalidation_avoids_cached_interface()
     local external? = service:external_module("vendor.source")
     test.assert(edit_error == nil and edited ~= nil and
                 contains(edited.committed_modules, "app.main") and
-                analyzer.last_cached_count == 0 and external ~= nil and
+                external ~= nil and
                 #external.c_header_dependencies == 1 and
                 service:project_ast("vendor.source") == nil,
                 "external-header edit reused a stale interface or retained its AST")
@@ -2818,14 +2338,12 @@ local function external_header_invalidation_avoids_cached_interface()
     fs.unlink(header)
     local deleted?, delete_error? = service:refresh()
     test.assert(delete_error == nil and deleted ~= nil and
-                contains(deleted.failed_modules, "app.main") and
-                analyzer.last_cached_count == 0,
+                contains(deleted.failed_modules, "app.main"),
                 "deleted external header reused the cached interface")
     fixture:write("vendor/source.h", "#define EXTERNAL 3\n")
     local recovered?, recovery_error? = service:refresh()
     test.assert(recovery_error == nil and recovered ~= nil and
                 contains(recovered.committed_modules, "app.main") and
-                analyzer.last_cached_count == 0 and
                 service:project_ast("vendor.source") == nil,
                 "external header recovery did not force a current-source analysis")
   end)
@@ -2887,9 +2405,9 @@ local function loads_compiler_owned_default_binary_root()
                 "default compiler-owned project service did not load")
     local snapshot = service:latest()
     test.assert(strings.sub(snapshot.config.binary_modules_root, -4) ==
-                  "/0.6" and
+                  "/0.7" and
                 snapshot.config.binary_modules_root ~=
-                  fixture.root .. "/0.6",
+                  fixture.root .. "/0.7",
                 "default binary root was guessed instead of read from compiler installation paths")
     local counters = service:counters()
     test.assert(counters.analysis_runs == 0 and
@@ -3034,10 +2552,9 @@ function test_project_service_same_content_external_touch_preserves_cached_inter
         if mode == 1 then
           service = require_service(fixture, analyzer)
         else
-          local resolver = new_resolver()
-          resolver.provenance["vendor.source"] = compiler_bridge.Provenance.external_source(
-            path, {path})
-          service = require_resolved_service(fixture, analyzer, resolver)
+          local locator = new_locator()
+          locator.paths["vendor.source"] = {path}
+          service = require_resolved_service(fixture, analyzer, locator)
         end
         if service == nil then raise "external touch fixture Service is missing" end
         local before = service:counters()
@@ -3073,7 +2590,6 @@ function test_project_service_same_content_external_touch_preserves_cached_inter
         fixture:write("src/app/main.titan", "-- app main changed body\n")
         local edited?, edit_error? = service:refresh()
         test.assert(edited ~= nil and edit_error == nil and edited.analyzed and
-          analyzer.last_cached_count == 1 and
           service:counters().external_file_reads == after.external_file_reads,
           "harmless external touch revoked its cached source interface on a later importer edit")
       end)
@@ -3292,10 +2808,8 @@ function test_project_service_restores_only_projects_revalidated_after_store_reo
       if reopened == nil then reopened_store:close() raise "reopened Service is missing" end
       test.assert(reopened:project_ast("main") == nil and
         #reopened:latest().dirty_modules == 0 and
-        reopened:counters().file_reads == 0 and reopened:counters().file_hashes == 0 and
-        not reopened:accepts_project_manifest("main", revision + 1) and
-        reopened:accepts_project_manifest("main", revision),
-        "reopen fabricated a compiler body or rejected a validated clean manifest")
+        reopened:counters().file_reads == 0 and reopened:counters().file_hashes == 0,
+        "reopen fabricated a compiler body or read unchanged saved sources")
       local warm?, warm_error? = reopened:run_pending()
       test.assert(warm ~= nil and warm_error == nil and not warm.analyzed and
         reopened:counters().analysis_runs == 0 and reopened:counters().file_reads == 0 and
@@ -3315,9 +2829,8 @@ function test_project_service_restores_only_projects_revalidated_after_store_reo
       if changed ~= nil then fixture.services[#fixture.services + 1] = changed end
       test.assert(changed ~= nil and change_error == nil, "changed-header persistent fixture did not reopen")
       if changed == nil then changed_store:close() raise "changed-header Service is missing" end
-      test.assert(contains(changed:latest().dirty_modules, "main") and
-        not changed:accepts_project_manifest("main", revision),
-        "persisted header inputs were not revalidated before manifest restoration")
+      test.assert(contains(changed:latest().dirty_modules, "main"),
+        "persisted header inputs were not revalidated on reopen")
     end)
   end)
 end
@@ -3492,8 +3005,7 @@ extra_ffi_cppflags = "-DVARIANT=2"
       local recovered = reopen()
       local pending = recovered:latest().dirty_modules
       test.assert(#pending == 2 and contains(pending, "clean") and
-        contains(pending, "failed") and snapshot_b ~= nil and
-        not recovered:accepts_project_manifest("clean", work_revision(recovered, "clean")),
+        contains(pending, "failed") and snapshot_b ~= nil,
         "restart trusted clean or failed graph work from configuration B")
       local after_reopen = recovered:workspace_store():acquire()
       defer after_reopen:release()

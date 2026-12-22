@@ -45,6 +45,21 @@ local function Service:stamp_for(path: string, previous: project_graph.FileStamp
   return stamp
 end
 
+-- A compiled provider is identified by its physical file. Hashing it would
+-- read tens of megabytes for every module it carries.
+local function provider_stamp(path: string): project_graph.FileStamp?
+  local observed? = content_identity.observe(path)
+  if observed == nil then return nil end
+  return project_graph.FileStamp {
+    path = path,
+    modified_seconds = observed.modified_seconds,
+    modified_nanoseconds = observed.modified_nanoseconds,
+    size = observed.size,
+    identity = content_identity.stat_identity(path),
+    physical_identity = observed.physical_identity,
+  }
+end
+
 local function find_stamp(stamps: const? {project_graph.FileStamp},
                           path: string): project_graph.FileStamp?
   for index = 1, #stamps do
@@ -134,17 +149,16 @@ end
 local function Service:restat_header_dependencies(
     module_name: string,
     dependencies: const? {compiler_bridge.CHeaderDependency},
-    validation: compiler_bridge.HeaderValidation?):
-    ({compiler_bridge.CHeaderDependency}, boolean)
-  if #dependencies == 0 then return {}, false end
+    validation: compiler_bridge.HeaderValidation?): {compiler_bridge.CHeaderDependency}
+  if #dependencies == 0 then return {} end
   if self.header_restater == nil then
     return fail<|{compiler_bridge.CHeaderDependency}|>(module_name,
-      "analyzer reported C header dependencies without a header restater"), false
+      "analyzer reported C header dependencies without a header restater")
   end
-  local current, changed = self.header_restater({...dependencies}, validation)
+  local current = self.header_restater({...dependencies}, validation)
   if #current ~= #dependencies then
     return fail<|{compiler_bridge.CHeaderDependency}|>(module_name,
-      "header restater returned the wrong number of dependencies"), false
+      "header restater returned the wrong number of dependencies")
   end
   for index = 1, #dependencies do
     local before = dependencies[index]
@@ -152,28 +166,20 @@ local function Service:restat_header_dependencies(
     if before.kind:name() ~= after.kind:name() or
        before.path ~= after.path then
       return fail<|{compiler_bridge.CHeaderDependency}|>(module_name,
-        "header restater changed dependency kind/path at index " .. index), false
+        "header restater changed dependency kind/path at index " .. index)
     elseif after.identity == "" then
       return fail<|{compiler_bridge.CHeaderDependency}|>(module_name,
-        "header restater returned an empty identity at index " .. index), false
+        "header restater returned an empty identity at index " .. index)
     end
   end
-  return {...current}, changed
+  return {...current}
 end
 
 local function Service:accept_revalidated_headers(
     module_name: string,
-    current: {compiler_bridge.CHeaderDependency}, changed: boolean?): boolean
+    current: {compiler_bridge.CHeaderDependency})
   local previous? = self.metadata:header(module_name)
-  if changed ~= true and previous ~= nil and
-     same_header_dependencies(previous.dependencies, current) then
-    if not same_header_observations(previous.dependencies, current) then
-      self:update_metadata(function ()
-        self.metadata:refresh_header_observations(module_name, current)
-      end)
-    end
-    return false
-  end
+  if previous ~= nil and same_header_dependencies(previous.dependencies, current) then return end
   self:update_metadata(function ()
     self:remember_header_fingerprint(module_name, current)
     if previous ~= nil then
@@ -181,12 +187,10 @@ local function Service:accept_revalidated_headers(
         self.graph:invalidate_project(module_name)
       elseif self.metadata:has_external(module_name) or
              #self.graph:reverse_imports(module_name) > 0 then
-        self:retire_external_browser_owner(module_name)
         self.graph:invalidate_external_change(module_name)
       end
     end
   end)
-  return true
 end
 
 -- Refresh the baseline before selecting compiler work. Store the current
@@ -199,11 +203,8 @@ local function Service:revalidate_known_headers()
     local name = names[index]
     local previous? = self.metadata:header(name)
     if previous ~= nil then
-      local current, changed = self:restat_header_dependencies(
-        name, previous.dependencies, validation)
-      if changed or not same_header_observations(previous.dependencies, current) then
-        self:accept_revalidated_headers(name, current, changed)
-      end
+      self:accept_revalidated_headers(name,
+        self:restat_header_dependencies(name, previous.dependencies, validation))
     end
   end
 end
@@ -224,182 +225,6 @@ local function Service:clear_external_cache()
   self.metadata:clear_externals()
 end
 
-local function Service:source_required_for_external(name: string): boolean
-  local remembered? = self.metadata:fingerprint(name)
-  if remembered ~= nil then return remembered.source_required end
-  local reverse = self.graph:reverse_imports(name)
-  for index = 1, #reverse do
-    case reverse[index].visibility
-    when source_required() then return true
-    else
-    end
-  end
-  return false
-end
-
-local function Service:fingerprint_from_resolution(
-    resolution: compiler_bridge.ExternalResolution,
-    source_required: boolean, previous: ExternalFingerprint?): ExternalFingerprint
-  local origin?: ExternalOrigin = nil
-  local paths: {string} = {}
-  if resolution.provenance ~= nil then
-    case resolution.provenance
-    when external_source{main_file; source_files} then
-      origin = ExternalOrigin.source(main_file, {...source_files})
-      paths = source_files
-    when dynamic_binary{provider_file} then
-      origin = ExternalOrigin.dynamic_binary(provider_file)
-      paths[1] = provider_file
-    when static_binary{provider_file} then
-      origin = ExternalOrigin.static_binary(provider_file)
-      paths[1] = provider_file
-    when project_source() then
-      return fail<|ExternalFingerprint|>(resolution.module_name,
-        "external resolver returned project-source provenance")
-    end
-  end
-
-  local stamps: {project_graph.FileStamp} = {}
-  local message? = resolution.error
-  for index = 1, #paths do
-    local old: project_graph.FileStamp?
-    if previous ~= nil then old = find_stamp(previous.stamps, paths[index]) end
-    local stamp? = self:stamp_for(paths[index], old)
-    if stamp == nil then
-      message = "resolved external file disappeared before analysis: " ..
-                paths[index]
-      stamps = {}
-      break
-    end
-    stamps[index] = stamp
-  end
-  return ExternalFingerprint {
-    module_name = resolution.module_name,
-    source_required = source_required,
-    topology_resolved = true,
-    origin = origin,
-    stamps = stamps,
-    error = message,
-  }
-end
-
-local function Service:restat_external_fingerprint(
-    previous: ExternalFingerprint): ExternalFingerprint
-  local origin? = previous.origin
-  local paths: {string} = {}
-  if origin ~= nil then
-    case origin
-    when source{source_files} then paths = source_files
-    when dynamic_binary{provider_file} then paths[1] = provider_file
-    when static_binary{provider_file} then paths[1] = provider_file
-    end
-  end
-  local stamps: {project_graph.FileStamp} = {}
-  local message? = previous.error
-  if origin ~= nil then message = nil end
-  for index = 1, #paths do
-    local stamp? = self:stamp_for(paths[index], find_stamp(previous.stamps, paths[index]))
-    if stamp == nil then
-      message = "resolved external file disappeared before analysis: " ..
-                paths[index]
-      stamps = {}
-      break
-    end
-    stamps[index] = stamp
-  end
-  return ExternalFingerprint {
-    module_name = previous.module_name,
-    source_required = previous.source_required,
-    topology_resolved = previous.topology_resolved,
-    origin = origin,
-    stamps = stamps,
-    error = message,
-  }
-end
-
-local function Service:accept_revalidated_fingerprint(
-    current: ExternalFingerprint)
-  local previous? = self.metadata:fingerprint(current.module_name)
-  local external? = self.metadata:external(current.module_name)
-  local matches_external = external ~= nil and external_matches_fingerprint(external, current)
-  local changed = false
-  if previous ~= nil then
-    changed = not same_external_fingerprint(previous, current)
-  else
-    changed = external ~= nil and not matches_external
-  end
-  local observation_changed = previous == nil or
-    not same_observed_stamps(previous.stamps, current.stamps)
-  local refresh_external = matches_external and
-    not same_observed_stamps(external.stamps, current.stamps)
-  if not changed and not observation_changed and not refresh_external then return end
-  self:update_metadata(function ()
-    if changed or previous == nil then
-      self.metadata:write_fingerprint(current)
-    elseif observation_changed then
-      self.metadata:refresh_fingerprint_observations(current.module_name, current.stamps)
-    end
-    if refresh_external then
-      self.metadata:refresh_external_observations(current.module_name, current.stamps)
-      self.graph:refresh_file_observations(current.module_name, current.stamps)
-    end
-    if changed then
-      -- A source-required preference can change even when the same external
-      -- source and its already accepted interface remain eligible.
-      if external ~= nil and not matches_external then
-        self:retire_external_browser_owner(current.module_name)
-      end
-      self.graph:invalidate_external_change(current.module_name)
-    end
-  end)
-end
-
--- Re-resolve only import names already present in committed or pending
--- external metadata. This sees provider precedence changes and complete folder
--- membership without walking or watching any external source tree. Contextual
--- owners carried by their exposer have fixed physical identity instead; those
--- metadata-only fingerprints are re-statted without inventing an ordinary
--- resolver/import choice.
-local function Service:revalidate_external_topology()
-  local fingerprint_names = self.metadata:fingerprint_names()
-  if #fingerprint_names == 0 then return end
-  local requests: {compiler_bridge.ExternalResolutionRequest} = {}
-  for index = 1, #fingerprint_names do
-    local name = fingerprint_names[index]
-    local previous? = self.metadata:fingerprint(name)
-    if previous ~= nil then
-      if previous.topology_resolved and self.external_resolver ~= nil then
-        requests[#requests + 1] =
-          compiler_bridge.ExternalResolutionRequest(
-            name, self:source_required_for_external(name))
-      else
-        self:accept_revalidated_fingerprint(
-          self:restat_external_fingerprint(previous))
-      end
-    end
-  end
-  if #requests == 0 then return end
-  local resolutions = self.external_resolver(
-    self.current_config:copy(), self.metadata:project_names(), requests)
-  if #resolutions ~= #requests then
-    raise Error(self.project_root,
-      "external resolver returned the wrong number of results")
-  end
-
-  for index = 1, #requests do
-    local request = requests[index]
-    local resolution = resolutions[index]
-    if resolution.module_name ~= request.module_name then
-      raise Error(self.project_root,
-        "external resolver returned '" .. resolution.module_name ..
-        "' while resolving '" .. request.module_name .. "'")
-    end
-    local current = self:fingerprint_from_resolution(
-      resolution, request.source_required, self.metadata:fingerprint(request.module_name))
-    self:accept_revalidated_fingerprint(current)
-  end
-end
-
 local function Service:revalidate_external_files()
   local names = self.metadata:external_names()
   for index = 1, #names do
@@ -410,7 +235,11 @@ local function Service:revalidate_external_files()
       local missing = false
       for file_index = 1, #external.stamps do
         local previous_stamp = external.stamps[file_index]
-        local stamp? = self:stamp_for(previous_stamp.path, previous_stamp)
+        local stamp?: project_graph.FileStamp
+        case external.origin
+        when source() then stamp = self:stamp_for(previous_stamp.path, previous_stamp)
+        else stamp = provider_stamp(previous_stamp.path)
+        end
         if stamp == nil then
           missing = true
           break
@@ -451,7 +280,6 @@ local function Service:revalidate_external_files()
           -- same interface. Cross external metadata nodes to every first project
           -- consumer; those projects' recomputed manifests govern propagation
           -- through the project graph.
-          self:retire_external_browser_owner(name)
           self.graph:invalidate_external_change(name)
         end)
       elseif not same_observed_stamps(current, external.stamps) then
@@ -462,6 +290,51 @@ local function Service:revalidate_external_files()
       end
     end
   end
+end
+
+-- An import can gain, lose or change its supplier without any recorded file
+-- changing. A changed set of candidate files always rechecks its importers; a
+-- candidate replaced in place does so only while the import is unresolved,
+-- because an accepted external's own files are already compared above.
+local function Service:revalidate_external_locations()
+  local locate? = self.external_locator
+  if locate == nil then return end
+  local names = self.metadata:imported_externals()
+  if #names == 0 then return end
+  local locations = locate(names)
+  for index = 1, #locations do
+    local current = locations[index]
+    local previous? = self.metadata:external_location(current.module_name)
+    if previous ~= nil and
+       (previous.paths ~= current.paths or previous.state ~= current.state) then
+      local moved = previous.paths ~= current.paths
+      self:update_metadata(function ()
+        self.metadata:write_external_location(current)
+        if moved or not self.metadata:has_external(current.module_name) then
+          self.graph:invalidate_external_change(current.module_name)
+        end
+      end)
+    end
+  end
+end
+
+-- An unresolved import starts out unlocated, so a supplier that
+-- appeared while its importer was being checked is still noticed.
+local function Service:remember_external_locations()
+  local locate? = self.external_locator
+  if locate == nil then return end
+  local names = self.metadata:imported_externals()
+  local resolved: {string} = {}
+  for index = 1, #names do
+    local name = names[index]
+    if self.metadata:external_location(name) == nil then
+      if self.metadata:has_external(name) then resolved[#resolved + 1] = name
+      else self.metadata:write_external_location(compiler_bridge.unlocated(name)) end
+    end
+  end
+  if #resolved == 0 then return end
+  local locations = locate(resolved)
+  for index = 1, #locations do self.metadata:write_external_location(locations[index]) end
 end
 
 local function Service:accept_discovery(loaded: project_config.ProjectConfig,
@@ -551,10 +424,8 @@ local function Service:accept_discovery(loaded: project_config.ProjectConfig,
   self.current_config = loaded
   self.configuration_identity = configuration
   self.catalog = found
-  if self.external_resolver == nil then
-    self:revalidate_external_files()
-  end
-  self:revalidate_external_topology()
+  self:revalidate_external_files()
+  self:revalidate_external_locations()
   self:revalidate_known_headers()
   local snapshot = self:latest_inner()
   logging.emit("debug", "project.scan.complete", {
@@ -583,8 +454,7 @@ end
 local function Service:prepare_scan_outside_store(): PreparedScan
   -- Phase 0: Load and validate config BEFORE any dts_sync or Store lease (VSC-D4).
   local loaded?, config_error? = project_config.load(
-    self.project_root, self.installed_binary_modules_root,
-    self.selected_inventory_directory)
+    self.project_root, self.installed_binary_modules_root)
   if loaded == nil then
     return fail<|PreparedScan|>(config_error.path, config_error.message)
   end

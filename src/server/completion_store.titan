@@ -5,10 +5,9 @@ local sqlite3 = import "sqlite3"
 local async = import "async"
 local strings = import "string"
 local sql = import "server.workspace_store"
-local caches = import "server.workspace_cache"
 local bridge = import "server.compiler_bridge"
-local headers = import "server.header_store"
 local facts = import "server.completion_types"
+local header_store = import "server.header_store"
 
 local const MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
 local const MAX_BUFFER_BYTES = 32 * 1024 * 1024
@@ -17,25 +16,17 @@ local const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 local const MAX_ANALYSIS_BYTES = 64 * 1024 * 1024
 local const MAX_SNAPSHOTS = 16
 local const MAX_CANDIDATES = 100000
-local const MAX_DESCRIPTOR_BYTES = 64 * 1024 * 1024
 
 local const CANDIDATE_COLUMNS = "label,lookup_domain,lookup_key,kind,detail,type_key,scope_id,scope_depth,declaration_order,available,visibility,owner_key,access_mode,call_snippet,documentation"
 
 local const SNAPSHOT_INVENTORY = "SELECT id,byte_count,serial,0 AS kind FROM temp.completion_snapshots " ..
   "UNION ALL SELECT id,byte_count,serial,1 AS kind FROM temp.retained_hover_snapshots"
 
--- Keep large descriptor payloads outside the primary-key index. Every child
--- foreign-key probe otherwise reads the payload's overflow pages when this
--- parent uses WITHOUT ROWID (SDK headers can produce multi-megabyte rows).
+-- Saved module inventory for routing an editor file to its project module.
 local const SAVED_SCHEMA_STATEMENTS: const {string} = {
-  "CREATE TABLE IF NOT EXISTS main.completion_configuration(singleton INTEGER PRIMARY KEY CHECK(singleton=1),source_roots_present INTEGER NOT NULL,binary_root BLOB,include_roots_present INTEGER NOT NULL,cppflags BLOB)",
+  "CREATE TABLE IF NOT EXISTS main.completion_configuration(singleton INTEGER PRIMARY KEY CHECK(singleton=1),source_roots_present INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS main.completion_roots(kind INTEGER NOT NULL,position INTEGER NOT NULL,path BLOB NOT NULL,PRIMARY KEY(kind,position)) WITHOUT ROWID",
-  "CREATE TABLE IF NOT EXISTS main.completion_descriptors(module_name BLOB PRIMARY KEY NOT NULL,revision INTEGER NOT NULL,state INTEGER NOT NULL,provenance TEXT NOT NULL,main_file BLOB NOT NULL,payload BLOB,public_interface BLOB NOT NULL,source_interface BLOB,documentation BLOB,provider_witness BLOB)",
-  "CREATE TABLE IF NOT EXISTS main.completion_source_files(module_name BLOB NOT NULL REFERENCES completion_descriptors(module_name) ON DELETE CASCADE,position INTEGER NOT NULL,filename BLOB NOT NULL,PRIMARY KEY(module_name,position)) WITHOUT ROWID",
-  "CREATE TABLE IF NOT EXISTS main.completion_imports(module_name BLOB NOT NULL REFERENCES completion_descriptors(module_name) ON DELETE CASCADE,position INTEGER NOT NULL,alias BLOB NOT NULL,dependency BLOB NOT NULL,source_required INTEGER NOT NULL,filename BLOB NOT NULL,line INTEGER NOT NULL,column INTEGER NOT NULL,PRIMARY KEY(module_name,position)) WITHOUT ROWID",
-  "CREATE TABLE IF NOT EXISTS main.completion_header_inputs(module_name BLOB NOT NULL REFERENCES completion_descriptors(module_name) ON DELETE CASCADE,position INTEGER NOT NULL,kind INTEGER NOT NULL,path BLOB NOT NULL,identity BLOB NOT NULL,modified_seconds INTEGER,modified_nanoseconds INTEGER,physical_identity BLOB,precision TEXT,size INTEGER,changed_seconds INTEGER,changed_nanoseconds INTEGER,PRIMARY KEY(module_name,position)) WITHOUT ROWID",
-  "CREATE TABLE IF NOT EXISTS main.completion_members(module_name BLOB NOT NULL REFERENCES completion_descriptors(module_name) ON DELETE CASCADE,ordinal INTEGER NOT NULL,label TEXT COLLATE BINARY NOT NULL,lookup_domain TEXT NOT NULL,lookup_key TEXT NOT NULL,kind INTEGER NOT NULL,detail BLOB NOT NULL,type_key BLOB NOT NULL,scope_id INTEGER NOT NULL,scope_depth INTEGER NOT NULL,declaration_order INTEGER NOT NULL,available INTEGER NOT NULL,visibility TEXT NOT NULL,owner_key TEXT NOT NULL,access_mode TEXT NOT NULL,call_snippet BLOB,documentation BLOB,PRIMARY KEY(module_name,ordinal)) WITHOUT ROWID",
-  "CREATE INDEX IF NOT EXISTS main.completion_members_owner ON completion_members(module_name,owner_key,access_mode,label COLLATE BINARY)",
+  "CREATE TABLE IF NOT EXISTS main.completion_descriptors(module_name BLOB PRIMARY KEY NOT NULL,provenance TEXT NOT NULL,documentation BLOB) WITHOUT ROWID",
 }
 
 local const TEMP_SCHEMA_STATEMENTS: const {string} = {
@@ -45,7 +36,6 @@ local const TEMP_SCHEMA_STATEMENTS: const {string} = {
   "CREATE TEMP TABLE IF NOT EXISTS completion_snapshots(id BLOB PRIMARY KEY,module_name BLOB NOT NULL,saved_generation INTEGER NOT NULL,buffer_epoch INTEGER NOT NULL,context_key BLOB NOT NULL,filename BLOB NOT NULL,document_session INTEGER NOT NULL,document_version INTEGER NOT NULL,caret_byte INTEGER NOT NULL,replace_start INTEGER NOT NULL,replace_finish INTEGER NOT NULL,prefix TEXT NOT NULL,quality TEXT NOT NULL,byte_count INTEGER NOT NULL,serial INTEGER NOT NULL) WITHOUT ROWID",
   "CREATE TEMP TABLE IF NOT EXISTS completion_inputs(snapshot_id BLOB NOT NULL REFERENCES completion_snapshots(id) ON DELETE CASCADE,position INTEGER NOT NULL,filename BLOB NOT NULL,session INTEGER NOT NULL,version INTEGER NOT NULL,contents BLOB NOT NULL,PRIMARY KEY(snapshot_id,position)) WITHOUT ROWID",
   "CREATE TEMP TABLE IF NOT EXISTS covered_modules(snapshot_id BLOB NOT NULL REFERENCES completion_snapshots(id) ON DELETE CASCADE,module_name BLOB NOT NULL,PRIMARY KEY(snapshot_id,module_name)) WITHOUT ROWID",
-  "CREATE TEMP TABLE IF NOT EXISTS completion_scopes(snapshot_id BLOB NOT NULL REFERENCES completion_snapshots(id) ON DELETE CASCADE,scope_id INTEGER NOT NULL,parent_id INTEGER,kind TEXT NOT NULL,filename BLOB NOT NULL,byte_start INTEGER NOT NULL,byte_finish INTEGER NOT NULL,PRIMARY KEY(snapshot_id,scope_id)) WITHOUT ROWID",
   "CREATE TEMP TABLE IF NOT EXISTS completion_candidates(snapshot_id BLOB NOT NULL REFERENCES completion_snapshots(id) ON DELETE CASCADE,ordinal INTEGER NOT NULL,label TEXT COLLATE BINARY NOT NULL,lookup_domain TEXT NOT NULL,lookup_key TEXT NOT NULL,kind INTEGER NOT NULL,detail BLOB NOT NULL,type_key BLOB NOT NULL,scope_id INTEGER NOT NULL,scope_depth INTEGER NOT NULL,declaration_order INTEGER NOT NULL,available INTEGER NOT NULL,visibility TEXT NOT NULL,owner_key TEXT NOT NULL,access_mode TEXT NOT NULL,call_snippet BLOB,documentation BLOB,PRIMARY KEY(snapshot_id,ordinal)) WITHOUT ROWID",
   "CREATE INDEX IF NOT EXISTS temp.completion_candidates_lookup ON completion_candidates(snapshot_id,scope_id,label COLLATE BINARY)",
   "CREATE INDEX IF NOT EXISTS temp.completion_candidates_owner ON completion_candidates(snapshot_id,owner_key,access_mode,label COLLATE BINARY)",
@@ -56,42 +46,20 @@ local const TEMP_SCHEMA_STATEMENTS: const {string} = {
   "CREATE TEMP TABLE IF NOT EXISTS retained_hovers(snapshot_id BLOB NOT NULL REFERENCES retained_hover_snapshots(id) ON DELETE CASCADE,filename BLOB NOT NULL,byte_start INTEGER NOT NULL,byte_finish INTEGER NOT NULL,markdown BLOB NOT NULL,PRIMARY KEY(snapshot_id,filename,byte_start)) WITHOUT ROWID",
 }
 
--- Main rows are written only by the existing saved publication owner. A nil
--- project payload selects the exact-revision payload published by Cache in the
--- same transaction. No compiler registry is needed to preserve unchanged rows.
-record SavedDescriptor
-  const module_name: string
-  const revision: integer
-  const state: integer
-  const provenance: string
-  const main_file: string
-  const payload: string?
-  const public_interface: string
-  const source_interface: string?
-  const source_files: {string}
-  const imports: {bridge.Import}
-  const header_inputs: {bridge.CHeaderDependency}
-  const candidates: {facts.Candidate}
-  const documentation: string?
-  const provider_witness: string?
-end
-
+-- Main rows are written only by the saved publication owner.
+--- One saved module of the published graph and where it came from:
+-- "project", "external" (source) or "binary". To publish one without
+-- documentation keeps the text published before.
 record SavedModule
   const module_name: string
-  const revision: integer
-  const state: integer
   const provenance: string
-  const main_file: string
-  const public_interface: string
-  const source_interface: string?
-  const source_files: {string}
-  const imports: {bridge.Import}
   const documentation: string?
 end
 
 record Baseline
   const generation: integer
-  const configuration: bridge.CompilerConfiguration
+  -- Nil selects the project root, as for the saved analysis.
+  const source_roots: {string}?
   const modules: {SavedModule}
   const projects: {bridge.ProjectModule}
   const include: {string}
@@ -100,57 +68,6 @@ record Baseline
   const target: string?
 end
 
-local function saved_headers(connection: sqlite3.Connection,
-                             module_name: string): {bridge.CHeaderDependency}
-  local rows = sql.rows(connection,
-    "SELECT kind,path,identity,modified_seconds,modified_nanoseconds,physical_identity,precision,size,changed_seconds,changed_nanoseconds " ..
-    "FROM main.completion_header_inputs WHERE module_name=? ORDER BY position", blob(module_name))
-  local result: {bridge.CHeaderDependency} = {}
-  for index = 1, #rows do
-    local row = rows[index]
-    local kind = bridge.header_dependency_kind_from_code(row:get(1)) or
-      bridge.CHeaderDependencyKind.file()
-    local observation?: bridge.HeaderObservation
-    if row:get(4) ~= nil then
-      observation = bridge.HeaderObservation {
-        modified_seconds = row:get(4),
-        modified_nanoseconds = row:get(5),
-        physical_identity = sql.bytes(row, 6),
-        precision = row:get(7),
-        size = row:get(8),
-        changed_seconds = row:get(9),
-        changed_nanoseconds = row:get(10),
-      }
-    end
-    result[index] = bridge.CHeaderDependency(
-      kind, sql.bytes(row, 2), sql.bytes(row, 3), observation)
-  end
-  return result
-end
-
-local function saved_files(connection: sqlite3.Connection,
-                           module_name: string): {string}
-  local rows = sql.rows(connection,
-    "SELECT filename FROM main.completion_source_files WHERE module_name=? ORDER BY position", blob(module_name))
-  local result: {string} = {}
-  for index = 1, #rows do result[index] = sql.bytes(rows[index], 1) end
-  return result
-end
-
-local function saved_imports(connection: sqlite3.Connection,
-                             module_name: string): {bridge.Import}
-  local rows = sql.rows(connection,
-    "SELECT alias,dependency,source_required,filename,line,column " ..
-    "FROM main.completion_imports WHERE module_name=? ORDER BY position", blob(module_name))
-  local result: {bridge.Import} = {}
-  for index = 1, #rows do
-    local row = rows[index]
-    local source_required: integer = row:get(3)
-    result[index] = bridge.Import(sql.bytes(row, 1), sql.bytes(row, 2),
-      source_required ~= 0, bridge.SourceLocation(sql.bytes(row, 4), row:get(5), row:get(6)))
-  end
-  return result
-end
 
 local function saved_roots(connection: sqlite3.Connection, kind: integer): {string}
   local rows = sql.rows(connection,
@@ -169,41 +86,6 @@ local function ownership_inventory_ready(connection: sqlite3.Connection): boolea
     "SELECT count(*) FROM main.completion_roots WHERE kind=4 AND position=0") == 1
 end
 
--- External graph revisions are always zero. Their reusable descriptor identity
--- is the full declared interface and exact ordered source/import/header plan.
-function descriptor_matches(connection: sqlite3.Connection,
-                              descriptor: SavedDescriptor): boolean
-  local rows = sql.rows(connection,
-    "SELECT revision,state,provenance,main_file,public_interface,source_interface " ..
-    "FROM main.completion_descriptors WHERE module_name=?", blob(descriptor.module_name))
-  if #rows ~= 1 then return false end
-  local row = rows[1]
-  if row:get(1) ~= descriptor.revision or row:get(2) ~= descriptor.state or
-      row:get(3) ~= descriptor.provenance or sql.bytes(row, 4) ~= descriptor.main_file or
-      sql.bytes(row, 5) ~= descriptor.public_interface or
-      sql.optional_bytes(row, 6) ~= descriptor.source_interface then return false end
-  local files = saved_files(connection, descriptor.module_name)
-  if #files ~= #descriptor.source_files then return false end
-  for index = 1, #files do
-    if files[index] ~= descriptor.source_files[index] then return false end
-  end
-  local imports = saved_imports(connection, descriptor.module_name)
-  if #imports ~= #descriptor.imports then return false end
-  for index = 1, #imports do
-    local old, new = imports[index], descriptor.imports[index]
-    if old.alias ~= new.alias or old.module_name ~= new.module_name or
-        old.source_required ~= new.source_required or old.location.filename ~= new.location.filename or
-        old.location.line ~= new.location.line or old.location.column ~= new.location.column then return false end
-  end
-  local inputs = saved_headers(connection, descriptor.module_name)
-  if #inputs ~= #descriptor.header_inputs then return false end
-  for index = 1, #inputs do
-    local old, new = inputs[index], descriptor.header_inputs[index]
-    if old.kind:code() ~= new.kind:code() or old.path ~= new.path or
-        old.identity ~= new.identity then return false end
-  end
-  return true
-end
 
 -- Capture one complete committed view. Payloads and header inventories remain
 -- lazy preparation-only reads fenced by this generation, so ordinary SELECTs
@@ -214,47 +96,18 @@ function Store:capture_baseline(): Baseline?
   local connection = access.connection
   if sql.scalar_integer(connection,
       "SELECT count(*) FROM main.sqlite_master WHERE type='table' AND name IN " ..
-      "('completion_configuration','completion_roots','completion_descriptors'," ..
-      "'completion_source_files','completion_imports','completion_header_inputs'," ..
-      "'completion_members','semantic_files')") ~= 8 or
+      "('completion_configuration','completion_roots','completion_descriptors','semantic_files')") ~= 4 or
      not ownership_inventory_ready(connection) then return nil end
   local settings = sql.rows(connection,
-    "SELECT source_roots_present,binary_root,include_roots_present,cppflags " ..
-    "FROM main.completion_configuration WHERE singleton=1")
+    "SELECT source_roots_present FROM main.completion_configuration WHERE singleton=1")
   if #settings ~= 1 then return nil end
-  local setting = settings[1]
-  if sql.scalar_integer(connection,
-      "SELECT COALESCE(SUM(length(public_interface)+COALESCE(length(source_interface),0)),0) " ..
-      "FROM main.completion_descriptors") > MAX_DESCRIPTOR_BYTES then return nil end
   local source_roots?: {string}
-  local include_roots?: {string}
-  if setting:get(1) == 1 then source_roots = saved_roots(connection, 0) end
-  if setting:get(3) == 1 then include_roots = saved_roots(connection, 1) end
-  local configuration = bridge.CompilerConfiguration {
-    source_roots = source_roots,
-    binary_root = sql.optional_bytes(setting, 2),
-    include_roots = include_roots,
-    cppflags = sql.optional_bytes(setting, 4),
-  }
-  local rows = sql.rows(connection,
-    "SELECT module_name,revision,state,provenance,main_file,public_interface,source_interface,documentation " ..
-    "FROM main.completion_descriptors ORDER BY module_name")
-  local modules: {SavedModule} = {}
+  if settings[1]:get(1) == 1 then source_roots = saved_roots(connection, 0) end
+  const rows = sql.rows(connection,
+    "SELECT module_name,provenance,documentation FROM main.completion_descriptors ORDER BY module_name")
+  const modules: {SavedModule} = {}
   for index = 1, #rows do
-    local row = rows[index]
-    local name = sql.bytes(row, 1)
-    modules[index] = SavedModule {
-      module_name = name,
-      revision = row:get(2),
-      state = row:get(3),
-      provenance = row:get(4),
-      main_file = sql.bytes(row, 5),
-      public_interface = sql.bytes(row, 6),
-      source_interface = sql.optional_bytes(row, 7),
-      source_files = saved_files(connection, name),
-      imports = saved_imports(connection, name),
-      documentation = sql.optional_bytes(row, 8),
-    }
+    modules[index] = SavedModule(sql.bytes(rows[index], 1), rows[index]:get(2), sql.optional_bytes(rows[index], 3))
   end
   if sql.scalar_integer(connection,
       "SELECT COALESCE(SUM(length(contents)),0) FROM main.semantic_files") > MAX_BUFFER_BYTES then
@@ -277,7 +130,7 @@ function Store:capture_baseline(): Baseline?
   end
   return Baseline {
     generation = generation(connection),
-    configuration = configuration,
+    source_roots = source_roots,
     modules = modules,
     projects = projects,
     include = saved_roots(connection, 2),
@@ -287,23 +140,28 @@ function Store:capture_baseline(): Baseline?
   }
 end
 
-function Store:read_descriptor(expected_generation: integer,
-                                module_name: string): bridge.ProjectPayload?
-  local access = self.store:acquire()
-  defer access:release()
-  local connection = access.connection
-  if not current_generation(connection, expected_generation) then return nil end
-  local rows = sql.rows(connection,
-    "SELECT payload FROM main.completion_descriptors " ..
-    "WHERE module_name=? AND (provenance<>'project' OR state=2) AND payload IS NOT NULL " ..
-    "AND length(payload)<=?", blob(module_name), MAX_DESCRIPTOR_BYTES)
-  if #rows ~= 1 then return nil end
-  return bridge.ProjectPayload(
-    module_name, sql.bytes(rows[1], 1), saved_headers(connection, module_name))
-end
 
 -- Routing captures only the committed identity. Preparation may materialize
 -- its immutable rows later, provided this exact generation is still current.
+-- The rest of `headers`, apart from those the saved analysis of the module read.
+-- The watcher follows only the saved ones.
+function Store:unwatched_headers(module_name: string, headers: {bridge.CHeaderDependency}): {bridge.CHeaderDependency}
+  if #headers == 0 then return {} end
+  local access = self.store:acquire()
+  defer access:release()
+  local watched: {string: boolean} = {}
+  if sql.scalar_integer(access.connection,
+      "SELECT count(*) FROM main.sqlite_master WHERE type='table' AND name='header_owners'") == 1 then
+    local saved = header_store.read(access.connection, 0, module_name) or {}
+    for index = 1, #saved do watched[saved[index].path] = true end
+  end
+  local result: {bridge.CHeaderDependency} = {}
+  for index = 1, #headers do
+    if not watched[headers[index].path] then result[#result + 1] = headers[index] end
+  end
+  return result
+end
+
 function Store:saved_generation(): integer
   local access = self.store:acquire()
   defer access:release()
@@ -312,32 +170,7 @@ function Store:saved_generation(): integer
     "SELECT published_generation FROM main.store_state WHERE singleton=1")
 end
 
-function Store:read_header_inputs(expected_generation: integer,
-                                  module_name: string): {bridge.CHeaderDependency}?
-  local access = self.store:acquire()
-  defer access:release()
-  if not current_generation(access.connection, expected_generation) then return nil end
-  return saved_headers(access.connection, module_name)
-end
 
--- This preparation-only accessor bypasses Cache.pending. Its persisted payload
--- and header provenance are committed by the watcher in the same publication,
--- and both resolve the artifact namespace through the workspace cache's map so
--- this path cannot disagree with `Cache:lookup`.
-function Store:read_saved_cache(expected_generation: integer,
-    kind: string, key: string): (string?, {bridge.CHeaderDependency}?)
-  local namespace? = caches.artifact_namespace(kind)
-  if namespace == nil then return nil, nil end
-  local access = self.store:acquire()
-  defer access:release()
-  if not current_generation(access.connection, expected_generation) then return nil, nil end
-  local rows = sql.rows(access.connection,
-    "SELECT payload FROM " .. namespace.table .. " WHERE key=? AND length(payload)<=?", blob(key), MAX_DESCRIPTOR_BYTES)
-  if #rows ~= 1 then return nil, nil end
-  local inputs? = headers.read(access.connection, namespace.scope, key)
-  if inputs == nil then return nil, nil end
-  return sql.bytes(rows[1], 1), inputs
-end
 
 record Store
   local const store: sql.Store
@@ -490,107 +323,28 @@ local function write_hovers(connection: sqlite3.Connection, snapshot_id: string,
   return true
 end
 
-local function publish_header_inputs(connection: sqlite3.Connection,
-                                     descriptor: SavedDescriptor)
-  local insert = connection:prepare(
-    "INSERT INTO main.completion_header_inputs VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
-  defer insert:close()
-  for index = 1, #descriptor.header_inputs do
-    local input = descriptor.header_inputs[index]
-    local seconds?: integer
-    local nanoseconds?: integer
-    local physical?: string
-    local precision?: string
-    local size?: integer
-    local changed_seconds?: integer
-    local changed_nanoseconds?: integer
-    local observation? = input.observation
-    if observation ~= nil then
-      seconds = observation.modified_seconds
-      nanoseconds = observation.modified_nanoseconds
-      physical = observation.physical_identity
-      precision = observation.precision
-      size = observation.size
-      changed_seconds = observation.changed_seconds
-      changed_nanoseconds = observation.changed_nanoseconds
-    end
-    insert:execute(blob(descriptor.module_name), index, input.kind:code(), blob(input.path),
-      blob(input.identity), seconds, nanoseconds, optional_blob(physical),
-      precision, size, changed_seconds, changed_nanoseconds)
-  end
-end
 
-function publish_saved(connection: sqlite3.Connection,
-                       descriptors: {SavedDescriptor}, retained_modules: {string},
-                       configuration: bridge.CompilerConfiguration,
-                       include: {string}?, exclude: {string}?,
+--- Replace the saved module inventory and routing roots in one publication.
+function publish_saved(connection: sqlite3.Connection, modules: {SavedModule},
+                       source_roots: {string}?, include: {string}?, exclude: {string}?,
                        inactive_files: {string}?)
   initialize_saved_schema(connection)
-  local retained: {string: boolean} = {}
-  for index = 1, #retained_modules do retained[retained_modules[index]] = true end
-  local previous = sql.rows(connection,
-    "SELECT module_name FROM main.completion_descriptors")
-  for index = 1, #previous do
-    local name = sql.bytes(previous[index], 1)
-    if retained[name] ~= true then
-      sql.execute(connection, "DELETE FROM main.completion_descriptors WHERE module_name=?", blob(name))
-    end
-  end
-  for index = 1, #descriptors do
-    local descriptor = descriptors[index]
-    if retained[descriptor.module_name] ~= true then
-      raise "completion descriptor is absent from its saved inventory"
-    end
-    sql.execute(connection, "DELETE FROM main.completion_descriptors WHERE module_name=?", blob(descriptor.module_name))
-    sql.execute(connection,
-      "INSERT INTO main.completion_descriptors VALUES(?,?,?,?,?,?,?,?,?,?)",
-      blob(descriptor.module_name), descriptor.revision, descriptor.state,
-      descriptor.provenance, blob(descriptor.main_file), optional_blob(descriptor.payload),
-      blob(descriptor.public_interface), optional_blob(descriptor.source_interface),
-      optional_blob(descriptor.documentation), optional_blob(descriptor.provider_witness))
-    if descriptor.payload == nil and descriptor.provenance == "project" then
-      sql.execute(connection,
-        "UPDATE main.completion_descriptors SET payload=(SELECT p.payload FROM main.project_snapshots AS p " ..
-        "WHERE p.module=? AND p.revision=?) WHERE module_name=?",
-        blob(descriptor.module_name), descriptor.revision, blob(descriptor.module_name))
-    end
-    do
-      local insert = connection:prepare("INSERT INTO main.completion_source_files VALUES(?,?,?)")
-      defer insert:close()
-      for file_index = 1, #descriptor.source_files do
-        insert:execute(blob(descriptor.module_name), file_index, blob(descriptor.source_files[file_index]))
-      end
-    end
-    do
-      local insert = connection:prepare("INSERT INTO main.completion_imports VALUES(?,?,?,?,?,?,?,?)")
-      defer insert:close()
-      for import_index = 1, #descriptor.imports do
-        local item = descriptor.imports[import_index]
-        insert:execute(blob(descriptor.module_name), import_index, blob(item.alias),
-          blob(item.module_name), item.source_required, blob(item.location.filename),
-          item.location.line, item.location.column)
-      end
-    end
-    publish_header_inputs(connection, descriptor)
-    write_candidates(connection, "main.completion_members", descriptor.module_name,
-      descriptor.candidates)
+  const rows = sql.rows(connection, "SELECT module_name,documentation FROM main.completion_descriptors")
+  const documented: {string: string} = {}
+  for index = 1, #rows do documented[sql.bytes(rows[index], 1)] = sql.optional_bytes(rows[index], 2) end
+  sql.execute(connection, "DELETE FROM main.completion_descriptors")
+  for index = 1, #modules do
+    const text? = modules[index].documentation or documented[modules[index].module_name]
+    sql.execute(connection, "INSERT INTO main.completion_descriptors VALUES(?,?,?)",
+      blob(modules[index].module_name), modules[index].provenance, text and blob(text))
   end
   sql.execute(connection, "DELETE FROM main.completion_configuration")
-  sql.execute(connection, "INSERT INTO main.completion_configuration VALUES(1,?,?,?,?)",
-    configuration.source_roots ~= nil, optional_blob(configuration.binary_root),
-    configuration.include_roots ~= nil, optional_blob(configuration.cppflags))
+  sql.execute(connection, "INSERT INTO main.completion_configuration VALUES(1,?)", source_roots ~= nil)
   sql.execute(connection, "DELETE FROM main.completion_roots")
   local insert = connection:prepare("INSERT INTO main.completion_roots VALUES(?,?,?)")
   defer insert:close()
-  if configuration.source_roots ~= nil then
-    for index = 1, #configuration.source_roots do
-      insert:execute(0, index, blob(configuration.source_roots[index]))
-    end
-  end
-  if configuration.include_roots ~= nil then
-    for index = 1, #configuration.include_roots do
-      insert:execute(1, index, blob(configuration.include_roots[index]))
-    end
+  if source_roots ~= nil then
+    for index = 1, #source_roots do insert:execute(0, index, blob(source_roots[index])) end
   end
   if include ~= nil then
     for index = 1, #include do insert:execute(2, index, blob(include[index])) end
@@ -797,10 +551,6 @@ local function snapshot_bytes(snapshot: facts.Snapshot, include_hovers: boolean)
     local input = snapshot.inputs[index]
     bytes = bytes + #input.filename + #input.contents + 64
   end
-  for index = 1, #snapshot.scopes do
-    local scope = snapshot.scopes[index]
-    bytes = bytes + #scope.kind + #scope.filename + 64
-  end
   for index = 1, #snapshot.candidates do
     local candidate = snapshot.candidates[index]
     bytes = bytes + #candidate.label + #candidate.lookup_domain + #candidate.lookup_key +
@@ -942,16 +692,6 @@ function Store:publish(snapshot: facts.Snapshot, current: Current): boolean
         if index % 128 == 0 and not current() then return false end
         local input = snapshot.inputs[index]
         insert:execute(blob(snapshot.id), index, blob(input.filename), input.session, input.version, blob(input.contents))
-      end
-    end
-    do
-      local insert = connection:prepare("INSERT INTO temp.completion_scopes VALUES(?,?,?,?,?,?,?)")
-      defer insert:close()
-      for index = 1, #snapshot.scopes do
-        if index % 128 == 0 and not current() then return false end
-        local scope = snapshot.scopes[index]
-        insert:execute(blob(snapshot.id), scope.id, scope.parent_id, scope.kind,
-          blob(scope.filename), scope.byte_start, scope.byte_finish)
       end
     end
     if not write_candidates(connection, "temp.completion_candidates", snapshot.id,

@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { copyFile, lstat, mkdir, open, readFile, realpath, rm } from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { childEnvironment, resolveTitanSdk, titanCompilerCommand } from "./titan-sdk.mjs";
+import { childEnvironment, resolveTitanSdk, titanCompilerCommand, titanLibrarySeries } from "./titan-sdk.mjs";
 
 export const coreRuntimeDlls = [
   "lua55.dll", "libuv-1.dll", "libllhttp-9.4.dll", "libsqlite3-0.dll"
@@ -31,7 +31,7 @@ export async function resolveWindowsRuntimeDlls(sdk, {
   assert(dlltool, "llvm-dlltool executable path is required to identify Windows OpenSSL DLLs");
   const identified = [];
   for (const family of ["libssl", "libcrypto"]) {
-    const archive = path.join(sdk, "lib", `${family}.dll.a`);
+    const archive = path.join(sdk, "lib", "titan", titanLibrarySeries, "lib", `${family}.dll.a`);
     const result = run(dlltool, ["--identify-strict", "-I", archive]);
     if (result.error) throw result.error;
     assert.equal(result.status, 0, `cannot identify ${archive}: ${result.stderr || result.status}`);
@@ -53,8 +53,8 @@ const forward = (value) => value.replaceAll("\\", "/");
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 
 // Run the installed native compiler program directly. titanc.exe resolves its
-// own installation root and frontend script, so native argv, relocation and
-// spaces in the SDK path all work without entering cmd.exe.
+// own installation root and driver, so native argv, relocation and spaces in
+// the SDK path all work without entering cmd.exe.
 export function windowsCompilerCommand(sdk, args = []) {
   return titanCompilerCommand(sdk, args, "win32");
 }
@@ -64,74 +64,44 @@ export function nativeBuildDirectory(buildRoot, target) {
     ["server-test-build", "server-test-run"].includes(target) ? "tests" : "server", "native");
 }
 
-// These strings are parsed by Titan's configured-command parser, not a shell.
-// Forward slashes avoid backslash escapes; double quotes retain spaces.
-export function compilerArgument(value) {
-  assert(!/[\0\r\n"]/.test(value), "native tool arguments cannot contain NUL/newline/quotes");
-  return `"${forward(value)}"`;
-}
-
-export function windowsApplicationArguments({ sourceRoot, directory, embeddedSource, sdk, test = false,
+// One titanc invocation owns the source graph, the C helper and the final
+// link. A Windows program or test is a single EXE; the titan and
+// titan-compiler DLL providers load from the selected SDK at run time.
+export function windowsApplicationArguments({ sourceRoot, directory, resource, test = false,
   entry = test ? "server.tests" : "titan_language_server",
   executable = test ? "server.tests.exe" : "titan-language-server.exe" }) {
   return ["--tree", forward(sourceRoot), "--output", forward(directory), "--source-first", "--incremental",
     "--exe", forward(path.join(directory, "bin", executable)),
     "-I", forward(path.join(repository, "src/server")),
     "--c-source", forward(path.join(repository, "src/server/compiler_io_clock.c")),
-    "--c-source", forward(embeddedSource), "-L", forward(path.join(sdk, "lib")), "-lcrypto",
+    `--ldflag=${forward(resource)}`,
     ...(test ? ["--test", "--no-uv-bootstrap", "--ldflag=-Wl,--stack,8388608"] : []),
     entry];
 }
 
-export function buildProfileEnvironment(target, inherited, requestedProfile) {
-  const selected = Object.fromEntries(Object.entries(inherited).map(([name, value]) => [name.toUpperCase(), value]));
-  const profile = requestedProfile ?? selected.VSCODE_TITAN_BUILD_PROFILE ?? selected.TITAN_BUILD_PROFILE ??
-    (["server-test-build", "server-test-run"].includes(target) ? "validation" : "production");
-  assert(["validation", "production"].includes(profile),
-    "build profile must be validation or production");
-  const overrides = { VSCODE_TITAN_BUILD_PROFILE: profile, TITAN_BUILD_PROFILE: profile };
-  for (const key of ["TITAN_EXTRA_CPPFLAGS", "TITAN_EXTRA_CFLAGS", "TITAN_EXTRA_LDFLAGS"]) {
-    if (selected[key] !== undefined) overrides[key] = selected[key];
-  }
-  return childEnvironment(inherited, overrides, [], "win32");
+// Only the selected SDK may supply compiler inputs or run-time providers.
+export const ambientTitanVariables = ["LUA_PATH", "LUA_CPATH", "LUA_PATH_5_5", "LUA_CPATH_5_5",
+  "TITAN_PREFIX", "TITAN_PATH", "TITAN_PATH_0_6", "TITAN_PATH_0_7", "TITAN_TARGET", "TITAN_TARGET_PACK"];
+
+export function compilerEnvironment(inherited, { sdk, clang, node = process.execPath }) {
+  const inheritedPath = Object.entries(inherited).find(([key]) => key.toUpperCase() === "PATH")?.[1] ?? "";
+  return childEnvironment(inherited, {
+    TITAN_ROOT: sdk, TITAN_CLANG: clang,
+    PATH: `${path.win32.dirname(node)};${path.win32.dirname(clang)};${path.win32.join(sdk, "bin")};${inheritedPath}`
+  }, ambientTitanVariables, "win32");
 }
 
-export function nativeBuildFlags(profile, { cppflags = [], cflags = [], ldflags = [] } = {}) {
-  assert(["validation", "production"].includes(profile),
-    "build profile must be validation or production");
-  const validation = profile === "validation";
-  return {
-    cppflags: [...cppflags],
-    cflags: ["-std=c99", validation ? "-O0" : "-O3", ...(validation ? ["-fno-lto"] : []),
-      "-Wall", "-Wextra", "-Werror", ...cflags],
-    ldflags: [...(validation ? ["-fno-lto"] : []), ...ldflags]
-  };
-}
-
-function nativeExtraFlags(lua, environment) {
-  // Reuse the compiler's configured-command grammar for quoted inherited
-  // flags. NUL-delimited words retain spaces and empty arguments without a shell.
-  const script = 'local driver = require("titan-compiler.driver"); ' +
-    'for _, name in ipairs({"TITAN_EXTRA_CPPFLAGS", "TITAN_EXTRA_CFLAGS", "TITAN_EXTRA_LDFLAGS"}) do ' +
-    'local words, err = driver.split_shell_words(os.getenv(name) or ""); ' +
-    'assert(words, name .. ": " .. tostring(err)); io.write(tostring(#words), "\\0"); ' +
-    'for _, word in ipairs(words) do io.write(word, "\\0") end end';
-  const result = spawnSync(lua, ["-E", "-e", script], {
-    env: environment, encoding: "utf8", windowsHide: true, shell: false
-  });
-  if (result.error) throw result.error;
-  assert.equal(result.status, 0, result.stderr || "compiler could not parse native flags");
-  const words = result.stdout.split("\0");
-  assert.equal(words.pop(), "", "invalid compiler flag response");
-  const flags = {};
-  for (const key of ["cppflags", "cflags", "ldflags"]) {
-    const count = Number(words.shift());
-    assert(Number.isInteger(count) && count >= 0 && count <= words.length,
-      "invalid compiler flag vector");
-    flags[key] = words.splice(0, count);
-  }
-  assert.equal(words.length, 0, "unexpected compiler flag words");
-  return flags;
+// The language server's run-time view of the SDK, as the Unix Makefile's
+// RUNTIME_ENV: providers, TypeScript-bindings Lua modules and test fixtures.
+export function runtimeEnvironment(environment, { sdk, routerFixture }) {
+  const sdkPath = forward(sdk);
+  return childEnvironment(environment, {
+    TITAN_ROOT: sdk,
+    TITAN_PATH_0_7: path.win32.join(sdk, "lib", "titan", titanLibrarySeries),
+    TITAN_LS_LUA_PATH: `${sdkPath}/share/lua/5.5/?.lua;${sdkPath}/share/lua/5.5/?/init.lua`,
+    TITAN_LS_LUA_CPATH: `${sdkPath}/lib/lua/5.5/?.dll`,
+    TITAN_ROUTER_WORKER_FIXTURE: routerFixture
+  }, [], "win32");
 }
 
 async function fileDigest(filename) {
@@ -190,60 +160,43 @@ export async function assertBuildRootOutsideSdk(sdk, buildRoot) {
 
 export async function buildWindows(target, {
   sdk, buildRoot = path.join(repository, ".build", "windows"), sourceRoot = path.join(repository, "src"),
-  clang, ar, ranlib, filter, buildProfile
+  clang, filter
 } = {}) {
   assert(process.platform === "win32" && process.arch === "x64", "Windows x64 native tools are required");
   sdk = resolveTitanSdk({ prefix: sdk });
-  assert(clang && ar && ranlib, "supply --clang, --ar and --ranlib absolute executable paths");
-  for (const value of [sdk, clang, ar, ranlib, buildRoot, sourceRoot]) {
+  assert(clang, "supply --clang with the absolute path of the LLVM 23 clang.exe");
+  for (const value of [sdk, clang, buildRoot, sourceRoot]) {
     assert(path.isAbsolute(value), `an absolute path is required: ${value}`);
   }
   sdk = path.resolve(sdk); buildRoot = path.resolve(buildRoot); sourceRoot = path.resolve(sourceRoot);
   await assertBuildRootOutsideSdk(sdk, buildRoot);
   const targets = ["server", "server-test-build", "server-test-run", "stage", "package"];
   assert(targets.includes(target), `expected one of ${targets.join(", ")}`);
-  const lua = path.join(sdk, "bin", "lua.exe");
-  const inheritedPath = Object.entries(process.env).find(([key]) => key.toUpperCase() === "PATH")?.[1] ?? "";
-  const env = childEnvironment(buildProfileEnvironment(target, process.env, buildProfile), {
-    CC: compilerArgument(clang), AR: compilerArgument(ar), RANLIB: compilerArgument(ranlib),
-    RC: compilerArgument(path.join(path.dirname(clang), "llvm-rc.exe")),
-    CCACHE_DISABLE: "1", TITAN_ROOT: sdk, TITAN_PREFIX: path.join(buildRoot, "compiler-cache"),
-    PATH: `${path.dirname(process.execPath)};${path.dirname(clang)};${path.join(sdk, "bin")};${inheritedPath}`,
-    TITAN_PATH_0_6: forward(path.join(sdk, "lib/titan/0.6")),
-    TITAN_PATH: forward(path.join(sdk, "lib/titan/0.6")),
-    LUA_PATH: `${forward(sdk)}/share/lua/5.5/?.lua;${forward(sdk)}/share/lua/5.5/?/init.lua`,
-    // The support module is the ordinary Lua native module; the standard
-    // provider directory holds Titan providers, not Lua C modules.
-    LUA_CPATH: `${forward(sdk)}/lib/lua/5.5/?.dll`
-  }, ["LUA_PATH_5_5", "LUA_CPATH_5_5", "TITAN_SOURCE_PATH"]);
+  const env = compilerEnvironment(process.env, { sdk, clang });
   function run(command, args, cwd = repository, overrides = {}) {
     console.log(JSON.stringify({ command, args, cwd }));
     const result = spawnSync(command, args, {
-      cwd, env: childEnvironment(env, overrides), stdio: "inherit", windowsHide: true, shell: false
+      cwd, env: childEnvironment(env, overrides, [], "win32"), stdio: "inherit", windowsHide: true, shell: false
     });
     if (result.error) throw result.error;
     assert.equal(result.status, 0, `${path.basename(command)} failed (${result.signal ?? result.status})`);
   }
-  function compile(args, cwd, overrides) {
+  function compile(args, cwd) {
     const invocation = windowsCompilerCommand(sdk, args);
-    run(invocation.command, invocation.args, cwd, overrides);
+    run(invocation.command, invocation.args, cwd);
   }
   await mkdir(buildRoot, { recursive: true });
   const lockPath = path.join(buildRoot, "build.lock");
   const lock = await open(lockPath, "wx");
   try {
     await lock.writeFile(`${process.pid}\n`);
-    const fixture = path.join(nativeBuildDirectory(buildRoot, target), "compiler_io_process_fixture.exe");
     const routerFixtureDirectory = path.join(nativeBuildDirectory(buildRoot, target), "router-worker");
     const routerFixture = path.join(routerFixtureDirectory, "bin", "router_worker_fixture.exe");
     const testExe = path.join(buildRoot, "tests", "bin", "server.tests.exe");
     if (target === "server-test-run") {
-      const testEnv = { ...env, TITAN_PROBE_CACHE_DISABLE: "1", TITAN_COMPILER_IO_PROCESS_FIXTURE: fixture,
-        TITAN_ROUTER_WORKER_FIXTURE: routerFixture,
-        LUA_PATH_5_5: env.LUA_PATH, LUA_CPATH_5_5: env.LUA_CPATH };
-      delete testEnv.TITAN_PATH; delete testEnv.TITAN_PATH_0_6;
       const result = spawnSync(testExe, filter ? [`--filter=${filter}`] : [], {
-        cwd: path.dirname(testExe), env: testEnv, stdio: "inherit", windowsHide: true
+        cwd: path.dirname(testExe), env: runtimeEnvironment(env, { sdk, routerFixture }),
+        stdio: "inherit", windowsHide: true
       });
       if (result.error) throw result.error;
       assert.equal(result.status, 0, `native tests failed (${result.signal ?? result.status})`);
@@ -251,48 +204,45 @@ export async function buildWindows(target, {
     }
     const test = target === "server-test-build";
     const directory = path.join(buildRoot, test ? "tests" : "server");
-    const native = nativeBuildDirectory(buildRoot, target);
     await mkdir(directory, { recursive: true });
+    // Titan 0.7 links no manifest of its own. Without the UTF-8 code page a
+    // worker cannot read a non-ASCII root or SDK path from its command line.
+    const native = nativeBuildDirectory(buildRoot, target);
     await mkdir(native, { recursive: true });
-    const embeddedSource = path.join(native, "embedded_interfaces_profile_windows.c");
-    run(lua, ["scripts/generate-embedded-interfaces.lua", "--windows-profile", sdk, embeddedSource]);
+    const resource = path.join(native, "titan-language-server.res");
+    run(path.join(path.dirname(clang), "llvm-rc.exe"), ["/FO", resource, "titan-language-server.rc"],
+      path.join(repository, "src/server"));
     if (test) {
-      const flags = nativeBuildFlags(env.TITAN_BUILD_PROFILE, nativeExtraFlags(lua, env));
-      run(clang, [...flags.cppflags, ...flags.cflags, "-municode",
-        "test/fixtures/compiler-io-process.c", ...flags.ldflags, "-o", fixture]);
       compile(windowsApplicationArguments({
         sourceRoot: `${path.join(repository, "src")};${path.join(repository, "test/fixtures")}`,
-        directory: routerFixtureDirectory, embeddedSource, sdk,
-        entry: "router_worker_fixture", executable: "router_worker_fixture.exe"
+        directory: routerFixtureDirectory, resource, entry: "router_worker_fixture", executable: "router_worker_fixture.exe"
       }), repository);
     }
     const selectedRuntimeDlls = await resolveWindowsRuntimeDlls(sdk, {
       dlltool: path.join(path.dirname(clang), "llvm-dlltool.exe")
     });
     const staleOpenSslDlls = windowsOpenSslDllPairs.flat().filter((name) => !selectedRuntimeDlls.includes(name));
-    compile(windowsApplicationArguments({ sourceRoot, directory, embeddedSource, sdk, test }), repository);
+    compile(windowsApplicationArguments({ sourceRoot, directory, resource, test }), repository);
+    // Each EXE loads the SDK's DLL providers, whose imports resolve from the
+    // EXE's own directory: keep the selected runtime DLLs beside it.
     for (const destination of test ? [directory, routerFixtureDirectory] : [directory]) {
       for (const stale of staleOpenSslDlls) await rm(path.join(destination, "bin", stale), { force: true });
       for (const name of selectedRuntimeDlls) await copyChanged(path.join(sdk, "bin", name), path.join(destination, "bin", name));
-      await copyChanged(path.join(sdk, "lib/titan/0.6/titan.dll"), path.join(destination, "lib/titan/0.6/titan.dll"));
     }
     if (test) return;
-    // The extension's bin is the launcher's installation bin; DLL providers are
-    // siblings under lib/titan/0.6, preserving Titan's normal runtime lookup.
+    // The extension's bin holds the launcher and its runtime DLLs; the titan
+    // and titan-compiler providers ship in dist/titan through stage-sdk.mjs.
     for (const stale of staleOpenSslDlls) await rm(path.join(repository, "bin", stale), { force: true });
     for (const name of [...selectedRuntimeDlls, "titan-language-server.exe"]) {
       await copyChanged(path.join(directory, "bin", name), path.join(repository, "bin", name));
     }
-    for (const name of ["titan.dll", "titan_language_server.dll"]) {
-      await copyChanged(path.join(directory, "lib/titan/0.6", name), path.join(repository, "lib/titan/0.6", name));
-    }
     if (["stage", "package"].includes(target)) {
       if (target === "stage") {
-        run(process.execPath, ["scripts/browser-semantic-pack.mjs", "--check-prefix", sdk]);
+        run(process.execPath, ["scripts/browser-pack.mjs", "--check-prefix", sdk]);
       }
       run(process.execPath, ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json", "--noEmit"]);
       run(process.execPath, ["scripts/esbuild.mjs"]);
-      run(process.execPath, ["scripts/stage-lua-modules.mjs"], repository, { TITAN_PREFIX: sdk });
+      run(process.execPath, ["scripts/stage-sdk.mjs"], repository, { TITAN_PREFIX: sdk });
       run(process.execPath, ["scripts/stage-notices.mjs"], repository, { TITAN_PREFIX: sdk });
     }
     if (target === "package") {
@@ -311,8 +261,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const [target, ...rest] = process.argv.slice(2), options = {};
     for (let index = 0; index < rest.length; index += 2) {
       const key = { "--sdk": "sdk", "--build-root": "buildRoot", "--source-root": "sourceRoot",
-        "--clang": "clang", "--ar": "ar", "--ranlib": "ranlib", "--filter": "filter",
-        "--build-profile": "buildProfile" }[rest[index]];
+        "--clang": "clang", "--filter": "filter" }[rest[index]];
       assert(key && rest[index + 1] !== undefined, `invalid option ${rest[index]}`);
       options[key] = rest[index + 1];
     }

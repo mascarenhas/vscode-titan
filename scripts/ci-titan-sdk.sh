@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Provision a Titan native + browser SDK from LuaRocks (titan + titan-browser)
-# together with pinned wasi-sdk 34.0, Binaryen version_133, and Node 26.
+# Provision a Titan 0.7 native + browser SDK from LuaRocks (titan + titan-browser)
+# together with pinned wasi-sdk 34.0, Binaryen version_133, and Node 26. The
+# source rocks build with the host's LLVM/Clang 23 and LLD. Set
+# TITAN_ROCK_SOURCE and TITAN_BROWSER_ROCK_SOURCE to local .src.rock files to
+# install a release candidate instead of the published pair.
 TITAN_WASI_SDK_VERSION="34.0"
 TITAN_BINARYEN_VERSION="133"
 LUA_RELEASE=${LUA_RELEASE:-v5.5.1-1}
@@ -40,8 +43,8 @@ verify_checksum() {
 
 clean_luarocks_env() {
   env -u LUA_PATH -u LUA_CPATH -u LUA_PATH_5_5 -u LUA_CPATH_5_5 \
-    -u LUA_INIT -u LUA_INIT_5_5 -u TITAN_PATH -u TITAN_PATH_0_6 \
-    -u TITAN_ROOT -u TITAN_TARGET "$@"
+    -u LUA_INIT -u LUA_INIT_5_5 -u TITAN_PATH -u TITAN_PATH_0_6 -u TITAN_PATH_0_7 \
+    -u TITAN_ROOT -u TITAN_TARGET -u TITAN_TARGET_PACK "$@"
 }
 
 resolve_browser_tools_spec() {
@@ -85,8 +88,17 @@ resolve_browser_tools_spec() {
   esac
 }
 
+# Print "<release>\t<titan rock version>\t<titan-browser rock version>".
 resolve_luarocks_versions() {
   local manifest_file manifest_node resolved
+  if [[ -n "${TITAN_ROCK_SOURCE:-}" || -n "${TITAN_BROWSER_ROCK_SOURCE:-}" ]]; then
+    if [[ -z "${TITAN_ROCK_SOURCE:-}" || -z "${TITAN_BROWSER_ROCK_SOURCE:-}" ]]; then
+      echo "set both TITAN_ROCK_SOURCE and TITAN_BROWSER_ROCK_SOURCE or neither" >&2
+      exit 1
+    fi
+    TITAN_ROCK_VERSION=$(basename "$TITAN_ROCK_SOURCE" | sed -n 's/^titan-\(.*\)[.]src[.]rock$/\1/p')
+    TITAN_BROWSER_ROCK_VERSION=$(basename "$TITAN_BROWSER_ROCK_SOURCE" | sed -n 's/^titan-browser-\(.*\)[.]src[.]rock$/\1/p')
+  fi
   if [[ -n "${TITAN_ROCK_VERSION:-}" || -n "${TITAN_BROWSER_ROCK_VERSION:-}" ]]; then
     if [[ -z "${TITAN_ROCK_VERSION:-}" || -z "${TITAN_BROWSER_ROCK_VERSION:-}" ]]; then
       echo "set both TITAN_ROCK_VERSION and TITAN_BROWSER_ROCK_VERSION or neither" >&2
@@ -94,11 +106,11 @@ resolve_luarocks_versions() {
     fi
     resolved=$(node --input-type=module - "$TITAN_ROCK_VERSION" "$TITAN_BROWSER_ROCK_VERSION" <<'NODE'
 const [titanVer, browserVer] = process.argv.slice(2);
-const pattern = /^(0\.6\.(?:0|[1-9][0-9]*))-(?:0|[1-9][0-9]*)$/;
+const pattern = /^(0\.7\.(?:0|[1-9][0-9]*))-(?:0|[1-9][0-9]*)$/;
 const titanMatch = pattern.exec(titanVer);
 const browserMatch = pattern.exec(browserVer);
 if (!titanMatch || !browserMatch) {
-  throw new Error(`invalid 0.6.x rock versions: titan=${titanVer} titan-browser=${browserVer}`);
+  throw new Error(`invalid 0.7.x rock versions: titan=${titanVer} titan-browser=${browserVer}`);
 }
 if (titanMatch[1] !== browserMatch[1]) {
   throw new Error(`titan (${titanVer}) and titan-browser (${browserVer}) releases must match`);
@@ -122,7 +134,7 @@ const repo = manifest?.repository;
 if (!repo || typeof repo !== "object") {
   throw new Error("LuaRocks manifest-5.5.json is missing repository table");
 }
-const pattern = /^0\.6\.(0|[1-9][0-9]*)-(0|[1-9][0-9]*)$/;
+const pattern = /^0\.7\.(0|[1-9][0-9]*)-(0|[1-9][0-9]*)$/;
 function latestByPatch(packageName) {
   const entries = repo[packageName];
   const patches = new Map();
@@ -143,19 +155,19 @@ const browser = latestByPatch("titan-browser");
 const shared = [...titan.keys()].filter((patch) => browser.has(patch)).sort((a, b) => b - a);
 if (shared.length === 0) {
   throw new Error(
-    `no matching 0.6.x pair for titan (${[...titan.values()].map((v) => v.version).join(", ") || "none"}) ` +
+    `no matching 0.7.x pair for titan (${[...titan.values()].map((v) => v.version).join(", ") || "none"}) ` +
     `and titan-browser (${[...browser.values()].map((v) => v.version).join(", ") || "none"}) in LuaRocks manifest-5.5`
   );
 }
 const patch = shared[0];
-console.log(`0.6.${patch}\t${titan.get(patch).version}\t${browser.get(patch).version}`);
+console.log(`0.7.${patch}\t${titan.get(patch).version}\t${browser.get(patch).version}`);
 NODE
   )
 }
 
 identify() {
   local profile prefix source_dir wasi_root binaryen_root identity temp_dir
-  local resolved titan_version titan_rock_version titan_browser_rock_version workspace_root
+  local resolved titan_version titan_rock_version titan_browser_rock_version workspace_root exe=""
 
   profile=${TITAN_BUILD_PROFILE:-validation}
   if [[ "$profile" != validation && "$profile" != production ]]; then
@@ -173,6 +185,7 @@ identify() {
     source_dir="C:/titan-src"
     wasi_root="C:/titan-wasi-sdk"
     binaryen_root="C:/titan-binaryen"
+    exe=.exe
     GITHUB_ENV=$(cygpath -u "$GITHUB_ENV")
     GITHUB_OUTPUT=$(cygpath -u "$GITHUB_OUTPUT")
   else
@@ -194,7 +207,8 @@ identify() {
     "TITAN_PREFIX=$prefix" \
     "TITAN_SDK_SOURCES=$source_dir" \
     "WASI_SDK_PATH=$wasi_root" \
-    "BINARYEN_ROOT=$binaryen_root" >> "$GITHUB_ENV"
+    "BINARYEN_ROOT=$binaryen_root" \
+    "WASM_OPT=$binaryen_root/bin/wasm-opt$exe" >> "$GITHUB_ENV"
 
   printf '%s\n' \
     "titan_version=$titan_version" \
@@ -220,24 +234,28 @@ identify() {
 toolchain_inputs() {
   local arch
   arch=$(uname -m)
-  printf '%s\n' "$1" "$2" "$3" "$4" "$OPENSSL_MODE" "$TITAN_BUILD_PROFILE" \
+  printf '%s\n' "$1" "$2" "$3" "$4" "$TITAN_BUILD_PROFILE" \
     "$RUNNER_OS" "$arch" "$LUA_RELEASE" "$LUAROCKS_VERSION" \
     "$WASI_SDK_ASSET" "$WASI_SDK_SHA256" "$BINARYEN_ASSET" "$BINARYEN_SHA256"
+  for source in "${TITAN_ROCK_SOURCE:-}" "${TITAN_BROWSER_ROCK_SOURCE:-}"; do
+    if [[ -n "$source" ]]; then checksum "$(to_shell_path "$source")"; fi
+  done
   make --version
   cmake --version
   case "$RUNNER_OS" in
     Linux)
       case "$arch" in x86_64|aarch64|arm64) ;; *) echo "unsupported Linux arch: $arch" >&2; exit 1 ;; esac
-      cc --version
-      dpkg-query -W gcc libc6-dev libreadline-dev libssl-dev
+      clang --version
+      ld.lld --version
+      dpkg-query -W libc6-dev libreadline-dev libssl-dev clang-23 lld-23 llvm-23-dev libclang-cpp23-dev
       ;;
     macOS)
       case "$arch" in arm64|x86_64) ;; *) echo "unsupported macOS arch: $arch" >&2; exit 1 ;; esac
       sw_vers
-      cc --version
+      clang --version
       xcrun --show-sdk-path
       brew --prefix
-      brew list --versions readline
+      brew list --versions readline llvm lld openssl@3
       ;;
     Windows)
       test "$MSYSTEM" = CLANG64
@@ -339,10 +357,10 @@ install_unix_bootstrap() (
   if [[ "$RUNNER_OS" == macOS ]]; then
     platform=macosx
     readline_prefix=$(brew --prefix readline)
-    make -C lua -j"$TITAN_JOBS" "$platform" PREFIX="$TITAN_PREFIX" CC=cc \
+    make -C lua -j"$TITAN_JOBS" "$platform" PREFIX="$TITAN_PREFIX" CC=clang \
       MYCFLAGS="$flags -I$readline_prefix/include" MYLDFLAGS="$flags -L$readline_prefix/lib"
   else
-    make -C lua -j"$TITAN_JOBS" "$platform" PREFIX="$TITAN_PREFIX" CC=cc \
+    make -C lua -j"$TITAN_JOBS" "$platform" PREFIX="$TITAN_PREFIX" CC=clang \
       MYCFLAGS="$flags" MYLDFLAGS="$flags"
   fi
   make -C lua install PREFIX="$TITAN_PREFIX"
@@ -462,16 +480,28 @@ LUA
 
 install_components() {
   local luarocks=$1 components name version
-  # Install the VSIX's exact bundled dependency versions before resolving the
-  # compiler rock's dependency ranges.
+  # Install the VSIX's exact bundled Lua rock versions before resolving the
+  # titan-browser rock's dependency ranges.
   components=$(node --input-type=module -e '
-    import { compilerRocks } from "./scripts/compiler-rocks.mjs";
-    for (const rock of compilerRocks()) console.log(`${rock.directory ?? rock.rockName} ${rock.version}`);
+    import { bundledLuaRocks } from "./scripts/bundled-rocks.mjs";
+    for (const rock of bundledLuaRocks()) console.log(`${rock.directory ?? rock.rockName} ${rock.version}`);
   ' | tr -d '\r')
   test -n "$components"
   while read -r name version; do
     clean_luarocks_env "$luarocks" --lua-version=5.5 --tree="$TITAN_PREFIX" install "$name" "$version"
   done <<< "$components"
+}
+
+# Install the titan and titan-browser rocks, from LuaRocks or local sources.
+install_titan_rocks() {
+  local luarocks=$1
+  if [[ -n "${TITAN_ROCK_SOURCE:-}" ]]; then
+    clean_luarocks_env "$luarocks" --lua-version=5.5 --tree="$TITAN_PREFIX" install "$TITAN_ROCK_SOURCE"
+    clean_luarocks_env "$luarocks" --lua-version=5.5 --tree="$TITAN_PREFIX" install "$TITAN_BROWSER_ROCK_SOURCE"
+  else
+    clean_luarocks_env "$luarocks" --lua-version=5.5 --tree="$TITAN_PREFIX" install titan "$TITAN_ROCK_VERSION"
+    clean_luarocks_env "$luarocks" --lua-version=5.5 --tree="$TITAN_PREFIX" install titan-browser "$TITAN_BROWSER_ROCK_VERSION"
+  fi
 }
 
 install_compiler() {
@@ -484,68 +514,59 @@ install_compiler() {
     export PATH="$prefix_shell/bin:$PATH"
     export LUAROCKS_CONFIG="$TITAN_PREFIX/etc/luarocks/config-5.5.lua"
     install_components "$prefix_shell/bin/luarocks.exe"
-    clean_luarocks_env "$prefix_shell/bin/luarocks.exe" --lua-version=5.5 --tree="$TITAN_PREFIX" \
-      install titan "$TITAN_ROCK_VERSION"
-    clean_luarocks_env "$prefix_shell/bin/luarocks.exe" --lua-version=5.5 --tree="$TITAN_PREFIX" \
-      install titan-browser "$TITAN_BROWSER_ROCK_VERSION"
+    install_titan_rocks "$prefix_shell/bin/luarocks.exe"
   else
     install_unix_bootstrap
     export PATH="$TITAN_PREFIX/bin:$PATH"
     install_components "$TITAN_PREFIX/bin/luarocks"
-    clean_luarocks_env "$TITAN_PREFIX/bin/luarocks" --lua-version=5.5 --tree="$TITAN_PREFIX" \
-      install titan "$TITAN_ROCK_VERSION"
-    clean_luarocks_env "$TITAN_PREFIX/bin/luarocks" --lua-version=5.5 --tree="$TITAN_PREFIX" \
-      install titan-browser "$TITAN_BROWSER_ROCK_VERSION"
+    install_titan_rocks "$TITAN_PREFIX/bin/luarocks"
   fi
 }
 
 verify_sdk() {
-  local prefix_shell compiler lua_bin suffix=so observed_profile actual
+  local prefix_shell compiler suffix=so exe="" actual library
   prefix_shell=$(to_shell_path "$TITAN_PREFIX")
-  compiler="$prefix_shell/bin/titanc"
-  lua_bin="$prefix_shell/bin/lua"
+  library="$prefix_shell/lib/titan/0.7"
   if [[ "$RUNNER_OS" == Windows ]]; then
-    compiler+=.exe
-    lua_bin+=.exe
+    exe=.exe
     suffix=dll
-    test -s "$prefix_shell/lib/titan/0.6/titan.dll"
     local ssl_dll crypto_dll
-    ssl_dll=$(llvm-dlltool --identify-strict -I "$prefix_shell/lib/libssl.dll.a" | tr -d '\r')
-    crypto_dll=$(llvm-dlltool --identify-strict -I "$prefix_shell/lib/libcrypto.dll.a" | tr -d '\r')
+    ssl_dll=$(llvm-dlltool --identify-strict -I "$library/lib/libssl.dll.a" | tr -d '\r')
+    crypto_dll=$(llvm-dlltool --identify-strict -I "$library/lib/libcrypto.dll.a" | tr -d '\r')
     case "$ssl_dll:$crypto_dll" in
       libssl-4-x64.dll:libcrypto-4-x64.dll|libssl-3-x64.dll:libcrypto-3-x64.dll) ;;
       *) echo "unexpected Windows OpenSSL DLL pair: $ssl_dll / $crypto_dll" >&2; exit 1 ;;
     esac
-    test -s "$prefix_shell/bin/$ssl_dll"
-    test -s "$prefix_shell/bin/$crypto_dll"
-  else
-    test -s "$prefix_shell/lib/titan/0.6/titan.a"
+    for dll in lua55.dll libuv-1.dll libllhttp-9.4.dll libsqlite3-0.dll "$ssl_dll" "$crypto_dll"; do
+      test -s "$prefix_shell/bin/$dll"
+    done
   fi
+  compiler="$prefix_shell/bin/titanc$exe"
   test -x "$compiler"
-  test -s "$prefix_shell/lib/titan/0.6/libtitan.a"
+  test -x "$prefix_shell/bin/titanc-driver$exe"
+  test -x "$prefix_shell/libexec/titan/0.7/query$exe"
+  test -x "$prefix_shell/libexec/titan/0.7/llvm-worker$exe"
+  for file in target.tpk build-profile "titan.$suffix" "titan-compiler.$suffix"; do
+    test -s "$library/$file"
+  done
+  test -d "$library/include"
   test -s "$prefix_shell/lib/lua/5.5/titan.$suffix"
-  test -s "$prefix_shell/include/titan/ffi.h"
-  test -s "$prefix_shell/include/titan/browser.h"
-  test -s "$prefix_shell/src/lua-5.5.1/lua.h"
-  test -s "$prefix_shell/share/titan/LICENSE"
-  test "$(tr -d '\r' < "$prefix_shell/etc/titan/build-profile")" = "$TITAN_BUILD_PROFILE"
+  test -s "$prefix_shell/lib/lua/5.5/lpeglabel.$suffix"
+  test -s "$prefix_shell/share/lua/5.5/titan-compiler/dts.lua"
+  test "$(tr -d '\r' < "$library/build-profile")" = "$TITAN_BUILD_PROFILE"
 
   actual=$("$compiler" --print-root | tr -d '\r')
   if [[ "$RUNNER_OS" == Windows ]]; then actual=$(cygpath -m "$actual"); fi
   test "$actual" = "$TITAN_PREFIX"
-  "$compiler" --help
 
-  # Verify the complete browser semantic SDK installed by titan-browser.
-  test -s "$prefix_shell/lib/titan-browser/0.6/absent-modules"
-  test -s "$prefix_shell/lib/titan-browser/0.6/analysis-target"
-  test -s "$prefix_shell/lib/titan-browser/0.6/titan.a"
-  test "$(tr -d '\r' < "$prefix_shell/lib/titan-browser/0.6/build-profile")" = "$TITAN_BUILD_PROFILE"
-
-  observed_profile=$(TITAN_ROOT="$TITAN_PREFIX" "$lua_bin" -E scripts/verify-browser-semantics.lua \
-    "$TITAN_PREFIX" "$TITAN_PREFIX" "$TITAN_VERSION" | tr -d '\r')
-  test "$observed_profile" = "$TITAN_BUILD_PROFILE"
-  node scripts/browser-semantic-pack.mjs --check-prefix "$TITAN_PREFIX"
-  TITAN_ROOT="$TITAN_PREFIX" node --test scripts/browser-semantic-pack.test.mjs
+  # The browser target pack installed by titan-browser, its profile, and a
+  # browser analysis through it.
+  for file in target.tpk build-profile titan.a; do
+    test -s "$prefix_shell/lib/titan-browser/0.7/$file"
+  done
+  test "$(tr -d '\r' < "$prefix_shell/lib/titan-browser/0.7/build-profile")" = "$TITAN_BUILD_PROFILE"
+  node scripts/browser-pack.mjs --check-prefix "$TITAN_PREFIX"
+  TITAN_ROOT="$TITAN_PREFIX" node --test scripts/browser-pack.test.mjs
 }
 
 resolve_cmd() {

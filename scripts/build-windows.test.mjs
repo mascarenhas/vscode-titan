@@ -3,10 +3,11 @@ import test from "node:test";
 import path from "node:path";
 import { lstat, mkdir, mkdtemp, readdir, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { childEnvironment } from "./titan-sdk.mjs";
-import { compilerArgument, runtimeDlls, runtimeDllsForOpenSsl, resolveWindowsRuntimeDlls,
-  windowsPathContains, assertBuildRootOutsideSdk, buildProfileEnvironment, nativeBuildFlags,
-  nativeBuildDirectory, windowsCompilerCommand, windowsApplicationArguments } from "./build-windows.mjs";
+import { runtimeDlls, runtimeDllsForOpenSsl, resolveWindowsRuntimeDlls, windowsPathContains, assertBuildRootOutsideSdk,
+  compilerEnvironment, runtimeEnvironment, nativeBuildDirectory, windowsCompilerCommand,
+  windowsApplicationArguments } from "./build-windows.mjs";
 test("SDK ownership recognizes Windows case variants without confusing sibling prefixes", () => {
   for (const candidate of ["c:\\sdk", "C:\\SDK\\build", "c:/Sdk/missing/child"]) {
     assert(windowsPathContains("C:\\sdk", candidate), candidate);
@@ -79,28 +80,26 @@ test("Windows applications delegate source and native graphs to one compiler inv
   for (const testBuild of [false, true]) {
     const directory = path.resolve("build space", testBuild ? "tests" : "server");
     const sourceRoot = path.resolve("source space");
-    const embeddedSource = path.resolve("generated", "embedded.c"), sdk = path.resolve("sdk");
-    const args = windowsApplicationArguments({ sourceRoot, directory, embeddedSource, sdk, test: testBuild });
+    const args = windowsApplicationArguments({ sourceRoot, directory, resource: "C:\\build é\\server.res", test: testBuild });
+    assert(args.includes("--ldflag=C:/build é/server.res"));
     assert.equal(args[args.indexOf("--tree") + 1], sourceRoot.replaceAll("\\", "/"));
     assert.equal(args[args.indexOf("--output") + 1], directory.replaceAll("\\", "/"));
     assert.equal(args[args.indexOf("--exe") + 1],
       path.join(directory, "bin", testBuild ? "server.tests.exe" : "titan-language-server.exe").replaceAll("\\", "/"));
     assert(args.includes("--source-first") && args.includes("--incremental"));
     assert(!args.includes("--static") && !args.includes("-c"));
-    assert.equal(args.filter((arg) => arg === "--c-source").length, 2);
-    assert(args.includes(embeddedSource.replaceAll("\\", "/")));
+    assert.deepEqual(args.flatMap((arg, index) => arg === "--c-source" ? [args[index + 1]] : []),
+      [fileURLToPath(new URL("../src/server/compiler_io_clock.c", import.meta.url)).replaceAll("\\", "/")]);
     assert.equal(args.at(-1), testBuild ? "server.tests" : "titan_language_server");
     assert.equal(args.includes("--test"), testBuild);
     assert.equal(args.includes("--no-uv-bootstrap"), testBuild);
     assert.equal(args.includes("--ldflag=-Wl,--stack,8388608"), testBuild);
-    assert(args.includes("-lcrypto"));
+    // The server links no OpenSSL or other native library of its own.
+    assert(!args.some((arg) => arg.startsWith("-l") || arg === "-L" || arg.startsWith("--cflag")));
   }
 });
 
-test("configured compiler arguments retain spaces and Unicode without a command shell", () => {
-  assert.equal(compilerArgument("C:\\Program Files\\路径\\clang.exe"), '"C:/Program Files/路径/clang.exe"');
-  assert.throws(() => compilerArgument('C:/bad"argument'), /cannot contain/);
-  assert.throws(() => compilerArgument("bad\nargument"), /cannot contain/);
+test("runtime DLL inventory names the controlled Lua and native dependencies", () => {
   assert.deepEqual(runtimeDlls, ["lua55.dll", "libuv-1.dll", "libllhttp-9.4.dll", "libsqlite3-0.dll", "libssl-4-x64.dll", "libcrypto-4-x64.dll"]);
   assert.deepEqual(runtimeDllsForOpenSsl(["libssl-3-x64.dll", "libcrypto-3-x64.dll"]),
     ["lua55.dll", "libuv-1.dll", "libllhttp-9.4.dll", "libsqlite3-0.dll", "libssl-3-x64.dll", "libcrypto-3-x64.dll"]);
@@ -113,11 +112,13 @@ test("Windows OpenSSL runtime DLL resolution accepts exact OpenSSL 3/4 pairs and
   for (const name of ["libssl-4-x64.dll", "libcrypto-4-x64.dll", "libssl-3-x64.dll", "libcrypto-3-x64.dll"]) {
     await writeFile(path.join(root, "bin", name), "");
   }
-  const fakeRun = (ssl, crypto) => (_cmd, args) => ({
-    status: 0,
-    stdout: `${args[2].endsWith("libssl.dll.a") ? ssl : crypto}\r\n`,
-    stderr: ""
-  });
+  const libraries = path.join(root, "lib", "titan", "0.7", "lib");
+  const fakeRun = (ssl, crypto) => (_cmd, args) => {
+    const target = { [path.join(libraries, "libssl.dll.a")]: ssl, [path.join(libraries, "libcrypto.dll.a")]: crypto }[args[2]];
+    return target === undefined
+      ? { status: 1, stdout: "", stderr: `no such file: ${args[2]}` }
+      : { status: 0, stdout: `${target}\r\n`, stderr: "" };
+  };
   assert.deepEqual(
     await resolveWindowsRuntimeDlls(root, { dlltool: "llvm-dlltool.exe", run: fakeRun("libssl-4-x64.dll", "libcrypto-4-x64.dll") }),
     ["lua55.dll", "libuv-1.dll", "libllhttp-9.4.dll", "libsqlite3-0.dll", "libssl-4-x64.dll", "libcrypto-4-x64.dll"]
@@ -145,57 +146,28 @@ test("child build environment overrides all Windows spellings and leaves its par
   assert.deepEqual(parent, snapshot);
 });
 
-test("Windows test targets select validation while deliverables select production", () => {
-  for (const target of ["server-test-build", "server-test-run"]) {
-    const environment = buildProfileEnvironment(target, {});
-    assert.equal(environment.VSCODE_TITAN_BUILD_PROFILE, "validation");
-    assert.equal(environment.TITAN_BUILD_PROFILE, "validation");
-  }
-  for (const target of ["server", "stage", "package"]) {
-    assert.equal(buildProfileEnvironment(target, {}).TITAN_BUILD_PROFILE, "production");
-  }
-});
-
-test("explicit Windows profile selection overrides environment and rejects unknown profiles", () => {
-  assert.equal(buildProfileEnvironment("server", { vscode_titan_build_profile: "validation" })
-    .TITAN_BUILD_PROFILE, "validation");
-  assert.equal(buildProfileEnvironment("server-test-build", { TITAN_BUILD_PROFILE: "production" })
-    .TITAN_BUILD_PROFILE, "production");
-  assert.equal(buildProfileEnvironment("server", { VSCODE_TITAN_BUILD_PROFILE: "validation" }, "production")
-    .TITAN_BUILD_PROFILE, "production");
-  assert.throws(() => buildProfileEnvironment("server", {}, "optimized"), /validation or production/);
-  assert.throws(() => buildProfileEnvironment("server", { TITAN_BUILD_PROFILE: "unknown" }),
-    /validation or production/);
-});
-
-test("profile selection retains explicit sanitizer overrides with canonical Windows spellings", () => {
-  const inherited = { Titan_Extra_Cflags: "-O1 -fsanitize=address", titan_extra_ldflags: "-fsanitize=address",
-    TITAN_EXTRA_CPPFLAGS: '-DNAME="two words"', Unrelated: "keep" };
+test("compiler environment selects the SDK and Clang and drops ambient Titan and Lua paths", () => {
+  const inherited = { Path: "C:\\Windows", Titan_Path_0_7: "C:\\ambient", titan_root: "C:\\other",
+    Lua_Path_5_5: "ambient", TITAN_PREFIX: "C:\\cache", Titan_Target: "browser", Unrelated: "keep" };
   const snapshot = { ...inherited };
-  const environment = buildProfileEnvironment("server-test-build", inherited);
-  assert.equal(environment.TITAN_EXTRA_CFLAGS, "-O1 -fsanitize=address");
-  assert.equal(environment.TITAN_EXTRA_LDFLAGS, "-fsanitize=address");
-  assert.equal(environment.TITAN_EXTRA_CPPFLAGS, '-DNAME="two words"');
-  assert(!Object.hasOwn(environment, "Titan_Extra_Cflags"));
-  assert(!Object.hasOwn(environment, "titan_extra_ldflags"));
-  assert.equal(environment.Unrelated, "keep");
+  const env = compilerEnvironment(inherited, { sdk: "C:\\SDK space", clang: "C:\\msys64\\clang64\\bin\\clang.exe",
+    node: "C:\\node\\node.exe" });
+  assert.deepEqual(env, {
+    Unrelated: "keep", TITAN_ROOT: "C:\\SDK space", TITAN_CLANG: "C:\\msys64\\clang64\\bin\\clang.exe",
+    PATH: "C:\\node;C:\\msys64\\clang64\\bin;C:\\SDK space\\bin;C:\\Windows"
+  });
   assert.deepEqual(inherited, snapshot);
 });
 
-test("native helpers share validation defaults and apply explicit compiler/link controls last", () => {
-  const flags = nativeBuildFlags("validation", {
-    cppflags: ["-DNAME=two words"], cflags: ["-O1", "-fsanitize=address"],
-    ldflags: ["-fsanitize=address", "-flto"]
+test("native tests run against the SDK providers and TypeScript-bindings modules", () => {
+  const env = runtimeEnvironment({ PATH: "C:\\bin", titan_path_0_7: "C:\\ambient" },
+    { sdk: "C:\\SDK", routerFixture: "C:\\build\\router.exe" });
+  assert.deepEqual(env, {
+    PATH: "C:\\bin", TITAN_ROOT: "C:\\SDK", TITAN_PATH_0_7: "C:\\SDK\\lib\\titan\\0.7",
+    TITAN_LS_LUA_PATH: "C:/SDK/share/lua/5.5/?.lua;C:/SDK/share/lua/5.5/?/init.lua",
+    TITAN_LS_LUA_CPATH: "C:/SDK/lib/lua/5.5/?.dll",
+    TITAN_ROUTER_WORKER_FIXTURE: "C:\\build\\router.exe"
   });
-  assert.deepEqual(flags.cppflags, ["-DNAME=two words"]);
-  assert.deepEqual(flags.cflags, ["-std=c99", "-O0", "-fno-lto", "-Wall", "-Wextra", "-Werror",
-    "-O1", "-fsanitize=address"]);
-  assert.deepEqual(flags.ldflags, ["-fno-lto", "-fsanitize=address", "-flto"]);
-  const production = nativeBuildFlags("production");
-  assert(production.cflags.includes("-O3"));
-  assert(!production.cflags.includes("-O0"));
-  assert(!production.cflags.includes("-fno-lto"));
-  assert.deepEqual(production.ldflags, []);
 });
 
 test("production and test native helpers have separate graph ownership", () => {

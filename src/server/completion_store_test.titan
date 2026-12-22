@@ -21,8 +21,7 @@ end
 local function snapshot(id: string, prefix: string,
                          candidates: {facts.Candidate}): facts.Snapshot
   return facts.Snapshot.new(id, "app", 7, 1, "context", PATH, 1, 1,
-    3, 0, 3, prefix, "complete", {facts.Input.new(PATH, 1, 1, "abc")},
-    {facts.Scope.new(0, nil, "module", PATH, 0, 3)}, candidates)
+    3, 0, 3, prefix, "complete", {facts.Input.new(PATH, 1, 1, "abc")}, candidates)
 end
 
 local function yes(): boolean
@@ -85,39 +84,22 @@ function test_completion_store_publishes_complete_and_partial_candidate_batches(
         3, candidates[index].detail, "integer", 0, 0, index, candidates[index].available,
         "public", "", "lexical", snippet, "Documentation\0" .. index)
     end
-    do
-      local access = store:acquire()
-      defer access:release()
-      completion.publish_saved(access.connection, {
-        completion.SavedDescriptor.new("app", 1, 2, "project", PATH, strings.rep("p", 2 * 1024 * 1024),
-          "public", nil, {PATH}, {}, {}, candidates),
-      }, {"app"}, bridge.CompilerConfiguration.new())
-    end
     test.assert(overlay:publish(snapshot("batched", "", candidates), yes))
     do
       local access = store:acquire()
       defer access:release()
-      test.assert(sql.scalar_integer(access.connection,
-        "SELECT wr FROM pragma_table_list('completion_descriptors') WHERE schema='main'") == 0,
-        "child foreign keys would reread the large descriptor payload through its primary-key tree")
-      test.assert(sql.scalar_integer(access.connection,
-        "SELECT [notnull] FROM pragma_table_info('completion_descriptors') WHERE name='module_name'") == 1,
-        "descriptor primary key must reject NULL even in a rowid table")
-      local tables = {"main.completion_members", "temp.completion_candidates"}
-      for table_index = 1, #tables do
-        local table = tables[table_index]
-        local rows = sql.rows(access.connection,
-          "SELECT ordinal,label,detail,declaration_order,available,call_snippet,documentation FROM " .. table .. " ORDER BY ordinal")
-        test.assert(#rows == #candidates, "candidate batch omitted its final partial rows")
-        for index = 1, #rows do
-          local row = rows[index]
-          test.assert(row:get(1) == index and row:get(2) == candidates[index].label and
-            sql.bytes(row, 3) == candidates[index].detail and row:get(4) == index and
-            ((row:get(5) as integer) ~= 0) == candidates[index].available and
-            sql.optional_bytes(row, 6) == candidates[index].call_snippet and
-            sql.optional_bytes(row, 7) == candidates[index].documentation,
-            "candidate bindings changed across batch boundaries")
-        end
+      local rows = sql.rows(access.connection,
+        "SELECT ordinal,label,detail,declaration_order,available,call_snippet,documentation " ..
+        "FROM temp.completion_candidates ORDER BY ordinal")
+      test.assert(#rows == #candidates, "candidate batch omitted its final partial rows")
+      for index = 1, #rows do
+        local row = rows[index]
+        test.assert(row:get(1) == index and row:get(2) == candidates[index].label and
+          sql.bytes(row, 3) == candidates[index].detail and row:get(4) == index and
+          ((row:get(5) as integer) ~= 0) == candidates[index].available and
+          sql.optional_bytes(row, 6) == candidates[index].call_snippet and
+          sql.optional_bytes(row, 7) == candidates[index].documentation,
+          "candidate bindings changed across batch boundaries")
       end
     end
     local selected? = overlay:select("batched", "context", "", 100, yes)
@@ -153,13 +135,13 @@ function test_completion_store_optional_hover_bounds_preserve_candidates_and_rol
     local hovers: {facts.Hover} = {}
     for index = 1, 65 do hovers[index] = facts.Hover.new(PATH, index - 1, index, "hover" .. index) end
     local accepted = facts.Snapshot.new("hover-batched", "app", 7, 2, "context", PATH, 1, 2,
-      3, 0, 3, "", "complete", {input}, {}, {candidate("kept", "ready", 0, 0, true)}, hovers)
+      3, 0, 3, "", "complete", {input}, {candidate("kept", "ready", 0, 0, true)}, hovers)
     test.assert(overlay:publish(accepted, yes))
     test.assert(overlay:hover(accepted.id, PATH, 1, 2, 64, yes).markdown == "hover65",
       "hover publication omitted its final partial batch")
     local checks = 0
     local cancelled = facts.Snapshot.new("hover-cancelled", "app", 7, 2, "context", PATH, 1, 2,
-      3, 0, 3, "", "complete", {input}, {}, {}, hovers)
+      3, 0, 3, "", "complete", {input}, {}, hovers)
     test.assert(not overlay:publish(cancelled, function (): boolean
       checks = checks + 1
       return checks <= 3
@@ -168,48 +150,13 @@ function test_completion_store_optional_hover_bounds_preserve_candidates_and_rol
       overlay:hover(cancelled.id, PATH, 1, 2, 0, yes) == nil,
       "superseded hover batches displaced the accepted snapshot")
     local oversized = facts.Snapshot.new("hover-overflow", "app", 7, 2, "context", PATH, 1, 2,
-      3, 0, 3, "", "complete", {input}, {}, {candidate("kept", "ready", 0, 0, true)},
+      3, 0, 3, "", "complete", {input}, {candidate("kept", "ready", 0, 0, true)},
       {facts.Hover.new(PATH, 0, 1, strings.rep("x", facts.MAX_HOVER_BYTES + 1))})
     test.assert(overlay:publish(oversized, yes), "optional hover overflow rejected completion")
     local selected? = overlay:select(oversized.id, "context", "", 10, yes)
     test.assert(selected ~= nil and #selected.candidates == 1 and selected.candidates[1].label == "kept" and
       overlay:hover(oversized.id, PATH, 1, 2, 0, yes) == nil,
       "optional hover bounds lost candidates or retained the oversized payload")
-  end)
-end
-
-function test_completion_store_empty_overlay_masks_saved_module(_context: test.Context)
-  runtime.run(function ()
-    local store = sql.open(":memory:")
-    defer store:close()
-    local overlay = fixture(store)
-    defer overlay:close()
-    do
-      local access = store:acquire()
-      defer access:release()
-      completion.publish_saved(access.connection, {
-        completion.SavedDescriptor.new("app", 1, 2, "project", PATH, "body-free",
-          "public", "source", {PATH}, {}, {}, {candidate("alpha", "saved", 0, 0, true)}),
-      }, {"app"}, bridge.CompilerConfiguration.new(nil, nil, nil, nil))
-    end
-    test.assert(overlay:publish(snapshot("renamed", "al", {
-      candidate("bravo", "unsaved", 0, 0, true),
-    }), yes))
-    local selected? = overlay:select("renamed", "context", "al", 100, yes)
-    test.assert(selected ~= nil and #selected.candidates == 0,
-      "saved spelling reappeared below the module replacement mask")
-    test.assert(overlay:publish(snapshot("empty", "", {}), yes))
-    local empty? = overlay:select("empty", "context", "", 100, yes)
-    test.assert(empty ~= nil and #empty.candidates == 0,
-      "zero-symbol current text revived saved declarations")
-    local access = store:acquire()
-    defer access:release()
-    test.assert(sql.scalar_integer(access.connection,
-      "SELECT count(*) FROM temp.covered_modules") == 1,
-      "empty overlay lost explicit logical-module coverage")
-    test.assert(sql.scalar_integer(access.connection,
-      "SELECT count(*) FROM main.completion_members") == 1,
-      "overlay publication changed the saved member inventory")
   end)
 end
 
@@ -252,7 +199,7 @@ function test_completion_store_hover_fences_contributors_generation_and_session(
     local prepared = facts.Snapshot.new("hover", "app", 7, 1, "context", PATH, 1, 1,
       3, 0, 3, "", "complete", {
         facts.Input.new(PATH, 1, 1, "abc"), facts.Input.new(part, 2, 1, "x"),
-      }, {}, {}, {
+      }, {}, {
         facts.Hover.new(PATH, 0, 3, "active hover"), facts.Hover.new(part, 0, 1, "contributor hover"),
       })
     test.assert(overlay:publish(prepared, yes))
@@ -298,7 +245,7 @@ function test_completion_store_retained_hover_survives_candidate_and_saved_repla
     local overlay = fixture(store)
     defer overlay:close()
     local original = facts.Snapshot.new("accepted-hover", "app", 7, 1, "context", PATH, 1, 1,
-      0, 0, 0, "", "complete", {facts.Input.new(PATH, 1, 1, "abc")}, {}, {},
+      0, 0, 0, "", "complete", {facts.Input.new(PATH, 1, 1, "abc")}, {},
       {facts.Hover.new(PATH, 0, 3, "original semantic context")})
     test.assert(overlay:publish_hover(original, yes))
     do
@@ -309,7 +256,7 @@ function test_completion_store_retained_hover_survives_candidate_and_saved_repla
     test.assert(overlay:put_document(facts.OpenDocument.new(
       "file://" .. PATH, PATH, "app", 1, 2, "abc!")))
     local replacement = facts.Snapshot.new("empty-candidates", "app", 8, 2, "new", PATH, 1, 2,
-      0, 0, 0, "", "unresolved", {facts.Input.new(PATH, 1, 2, "abc!")}, {}, {})
+      0, 0, 0, "", "unresolved", {facts.Input.new(PATH, 1, 2, "abc!")}, {})
     test.assert(overlay:publish(replacement, yes))
     test.assert(overlay:discard_obsolete(2))
     test.assert(not overlay:publish_hover(replacement, yes),
@@ -330,7 +277,7 @@ function test_completion_store_retained_hover_survives_candidate_and_saved_repla
         "provisional hover was relabeled as a new saved generation")
     end
     local empty = facts.Snapshot.new("valid-empty", "app", 8, 2, "source", PATH, 1, 2,
-      0, 0, 0, "", "complete", {facts.Input.new(PATH, 1, 2, "abc!")}, {}, {}, {})
+      0, 0, 0, "", "complete", {facts.Input.new(PATH, 1, 2, "abc!")}, {}, {})
     test.assert(overlay:publish_hover(empty, yes))
     test.assert(overlay:hover_retained("accepted-hover", PATH, 1, 1, yes) == nil,
       "usable empty replacement retained old hover rows")
@@ -345,7 +292,7 @@ function test_completion_store_retained_hover_finishes_queued_lookup_across_repl
     defer overlay:close()
     local make = function (id: string, markdown: string): facts.Snapshot
       return facts.Snapshot.new(id, "app", 7, 1, "context", PATH, 1, 1,
-        0, 0, 0, "", "complete", {facts.Input.new(PATH, 1, 1, "abc")}, {}, {},
+        0, 0, 0, "", "complete", {facts.Input.new(PATH, 1, 1, "abc")}, {},
         {facts.Hover.new(PATH, 0, 3, markdown)})
     end
     local first = make("handoff-a", "first accepted context")
@@ -421,10 +368,10 @@ function test_completion_store_retained_hover_bounds_rollback_and_contributor_se
     test.assert(overlay:put_document(facts.OpenDocument.new("file://" .. part, part, "app", 2, 1, "x")))
     local inputs = {facts.Input.new(PATH, 1, 1, "abc"), facts.Input.new(part, 2, 1, "x")}
     local original = facts.Snapshot.new("retained", "app", 7, 1, "context", PATH, 1, 1,
-      0, 0, 0, "", "complete", inputs, {}, {}, {facts.Hover.new(PATH, 0, 3, "accepted")})
+      0, 0, 0, "", "complete", inputs, {}, {facts.Hover.new(PATH, 0, 3, "accepted")})
     test.assert(overlay:publish_hover(original, yes))
     local large = facts.Snapshot.new("too-large", "app", 7, 1, "context", PATH, 1, 1,
-      0, 0, 0, "", "complete", inputs, {}, {},
+      0, 0, 0, "", "complete", inputs, {},
       {facts.Hover.new(PATH, 0, 3, strings.rep("x", facts.MAX_HOVER_BYTES))})
     test.assert(not overlay:publish_hover(large, yes))
     test.assert(overlay:hover_retained("retained", PATH, 1, 1, yes) ~= nil,
@@ -432,7 +379,7 @@ function test_completion_store_retained_hover_bounds_rollback_and_contributor_se
     local rows: {facts.Hover} = {}
     for index = 1, 65 do rows[index] = facts.Hover.new(PATH, index, index + 1, "row") end
     local superseded = facts.Snapshot.new("cancelled", "app", 7, 1, "context", PATH, 1, 1,
-      0, 0, 0, "", "complete", inputs, {}, {}, rows)
+      0, 0, 0, "", "complete", inputs, {}, rows)
     local checks = 0
     test.assert(not overlay:publish_hover(superseded, function (): boolean
       checks = checks + 1
@@ -455,50 +402,6 @@ function test_completion_store_retained_hover_bounds_rollback_and_contributor_se
   end)
 end
 
-function test_completion_store_external_revision_requires_exact_provenance(_context: test.Context)
-  runtime.run(function ()
-    local store = sql.open(":memory:")
-    defer store:close()
-    local access = store:acquire()
-    defer access:release()
-    local old = completion.SavedDescriptor.new("library", 0, 2, "external", "/old/library.titan",
-      "body-free", "public", "source", {"/old/library.titan"}, {},
-      {bridge.CHeaderDependency.new(bridge.CHeaderDependencyKind.file(), "/sdk/header.h", "first",
-         bridge.HeaderObservation.new(1, 2, "physical", "ns", 12, 3, 4)),
-       bridge.CHeaderDependency.new(bridge.CHeaderDependencyKind.origin(), "/sdk/header.h", "first")}, {})
-    completion.publish_saved(access.connection, {old}, {"library"}, bridge.CompilerConfiguration.new())
-    test.assert(completion.descriptor_matches(access.connection, old),
-      "unchanged external descriptor could not retain its detached payload")
-    local headers = completion.saved_headers(access.connection, "library")
-    case headers[2].kind
-    when origin() then
-    else test.assert(false, "detached completion lost the declaring-header origin")
-    end
-    test.assert(headers[1].observation.precision == "ns" and
-      headers[1].observation.size == 12 and headers[1].observation.changed_seconds == 3 and
-      headers[1].observation.changed_nanoseconds == 4,
-      "saved completion did not round-trip compiler validation observations")
-    local changed_kind = completion.SavedDescriptor.new("library", 0, 2, "external", "/old/library.titan",
-      nil, "public", "source", old.source_files, {},
-      {old.header_inputs[1], bridge.CHeaderDependency.new(bridge.CHeaderDependencyKind.file(), "/sdk/header.h", "first")}, {})
-    test.assert(not completion.descriptor_matches(access.connection, changed_kind),
-      "detached completion collapsed an origin input into an equal file input")
-    local changed_header = completion.SavedDescriptor.new("library", 0, 2, "external", "/old/library.titan",
-      nil, "public", "source", {"/old/library.titan"}, {},
-      {bridge.CHeaderDependency.new(bridge.CHeaderDependencyKind.file(), "/sdk/header.h", "second"), old.header_inputs[2]}, {})
-    test.assert(not completion.descriptor_matches(access.connection, changed_header),
-      "equal external graph revision reused stale C header identities")
-    local changed_root = completion.SavedDescriptor.new("library", 0, 2, "external", "/new/library.titan",
-      nil, "public", "source", {"/new/library.titan"}, {}, old.header_inputs, {})
-    test.assert(not completion.descriptor_matches(access.connection, changed_root),
-      "equal manifest strings reused an external descriptor from another source root")
-    local changed_private = completion.SavedDescriptor.new("library", 0, 2, "external", "/old/library.titan",
-      nil, "public", "new-private-source", old.source_files, {}, old.header_inputs, {})
-    test.assert(not completion.descriptor_matches(access.connection, changed_private),
-      "equal public surface reused changed private source-collaboration facts")
-  end)
-end
-
 function test_completion_store_reopen_sessions_and_close_cascade(_context: test.Context)
   runtime.run(function ()
     local store = sql.open(":memory:")
@@ -513,7 +416,7 @@ function test_completion_store_reopen_sessions_and_close_cascade(_context: test.
     test.assert(not overlay:remove_document(PATH, 1), "late close removed the reopened buffer")
     local access = store:acquire()
     defer access:release()
-    local tables = {"completion_snapshots", "completion_inputs", "covered_modules", "completion_scopes", "completion_candidates"}
+    local tables = {"completion_snapshots", "completion_inputs", "covered_modules", "completion_candidates"}
     for index = 1, #tables do
       local table = tables[index]
       test.assert(sql.scalar_integer(access.connection, "SELECT count(*) FROM temp." .. table) == 0,
@@ -624,7 +527,6 @@ function test_completion_store_evicts_oldest_snapshots_and_rejects_oversized_rep
       local prepared = facts.Snapshot.new(name, name, 7, 1, "context", path,
         index + 1, 1, 3, 0, 3, "", "complete",
         {facts.Input.new(path, index + 1, 1, "abc")},
-        {facts.Scope.new(0, nil, "module", path, 0, 3)},
         {candidate(name, "retained", 0, 0, true)})
       snapshots[index] = prepared
       test.assert(overlay:publish(prepared, yes))
@@ -642,7 +544,7 @@ function test_completion_store_evicts_oldest_snapshots_and_rejects_oversized_rep
       defer access:release()
       test.assert(sql.scalar_integer(access.connection,
         "SELECT count(*) FROM temp.completion_snapshots") == completion.MAX_SNAPSHOTS)
-      local tables = {"completion_inputs", "covered_modules", "completion_scopes", "completion_candidates"}
+      local tables = {"completion_inputs", "covered_modules", "completion_candidates"}
       for index = 1, #tables do
         local table = tables[index]
         test.assert(sql.scalar_integer(access.connection,
@@ -658,7 +560,7 @@ function test_completion_store_evicts_oldest_snapshots_and_rejects_oversized_rep
       newest.saved_generation, newest.buffer_epoch, newest.context_key,
       newest.filename, newest.document_session, newest.document_version,
       newest.caret_byte, newest.replace_start, newest.replace_finish, "", "complete",
-      newest.inputs, newest.scopes,
+      newest.inputs,
       {candidate("oversized", strings.rep("x", completion.MAX_SNAPSHOT_BYTES + 1), 0, 0, true)})
     test.assert(not overlay:publish(oversized, yes),
       "oversized scalar detail exceeded the derived snapshot budget")
@@ -702,7 +604,7 @@ function test_completion_store_file_main_immutability_and_connection_lifetime(_c
   end)
 end
 
-function test_completion_store_saved_descriptor_matches_published_sources(_context: test.Context)
+function test_completion_store_baseline_reads_the_committed_view(_context: test.Context)
   runtime.run(function ()
     local store = sql.open(":memory:")
     defer store:close()
@@ -717,9 +619,8 @@ function test_completion_store_saved_descriptor_matches_published_sources(_conte
       sql.execute(connection, "INSERT INTO main.semantic_files VALUES(?,?,?,1,1,0)",
         sqlite3.Blob.new(PATH), sqlite3.Blob.new("app"), sqlite3.Blob.new("saved bytes"))
       completion.publish_saved(connection, {
-        completion.SavedDescriptor.new("app", 9, 2, "project", PATH, "descriptor-v1", "public", "private",
-          {PATH}, {}, {bridge.CHeaderDependency.new(bridge.CHeaderDependencyKind.file(), "/sdk/header.h", "old-hash")}, {}),
-      }, {"app"}, bridge.CompilerConfiguration.new({"/workspace"}, "/sdk/lib", {"/sdk/include"}, "-DMODE=1"), {"**/*.titan"}, {"ignored/**"})
+        completion.SavedModule.new("app", "project"), completion.SavedModule.new("vendor", "binary"),
+      }, {"/workspace/src"}, {"**/*.titan"}, {"ignored/**"}, nil)
       -- Work tables can advance before the saved view. They are deliberately
       -- absent from the capture query and cannot contaminate its source bytes.
       sql.execute(connection, "CREATE TABLE main.project_sources(contents BLOB)")
@@ -729,11 +630,9 @@ function test_completion_store_saved_descriptor_matches_published_sources(_conte
     test.assert(baseline ~= nil and baseline.generation == 7 and #baseline.projects == 1)
     test.assert(baseline.projects[1].files[1].contents == "saved bytes",
       "baseline joined newer working source to the committed semantic view")
-    test.assert(baseline.configuration.cppflags == "-DMODE=1" and baseline.exclude[1] == "ignored/**")
-    local payload? = overlay:read_descriptor(7, "app")
-    test.assert(payload ~= nil and payload.payload == "descriptor-v1" and payload.header_inputs[1].identity == "old-hash",
-      "detached descriptor lost its exact saved header provenance")
-    test.assert(overlay:read_descriptor(8, "app") == nil,
-      "preparation read a payload from a different saved generation")
+    test.assert(baseline.source_roots ~= nil and baseline.source_roots[1] == "/workspace/src" and
+      baseline.exclude[1] == "ignored/**", "baseline lost the saved routing roots")
+    test.assert(#baseline.modules == 2 and baseline.modules[1].module_name == "app" and
+      baseline.modules[2].provenance == "binary", "baseline lost a saved module's provenance")
   end)
 end

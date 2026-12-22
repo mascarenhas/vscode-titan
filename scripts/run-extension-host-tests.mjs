@@ -69,7 +69,7 @@ async function awaitProcessExit(pid) {
 
 // The Extension Host cannot access LanguageClient's owned ChildProcess. Keep a
 // small stdio-transparent parent so its test can await the native child's close,
-// including libgcov's exit-time flush, before VS Code closes its process tree.
+// including any exit-time coverage report, before VS Code closes its process tree.
 const invokedDirectly = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (invokedDirectly && process.argv[2] === "--native-server") {
   const [server, receipt, ...args] = process.argv.slice(3);

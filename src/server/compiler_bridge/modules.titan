@@ -1,0 +1,372 @@
+-- The modules this process has checked. An edit rechecks its own module
+-- against its dependencies' interfaces; the resolver runs only for modules
+-- that are not here yet.
+
+--- One checked source module or elected compiled provider. A project source
+-- that did not parse or failed resolution has neither.
+local record ModuleEntry
+  const module: analysis.Module?
+  const provider: resolver.Provider?
+  const manifest: Manifest?
+  const headers: {CHeaderDependency}
+  -- Set for modules outside the project.
+  const location: ExternalLocation?
+end
+
+--- One written import of a module being checked.
+local record Edge
+  const name: string
+  const source_required: boolean
+  const span: source.Span
+end
+
+local function edges_of(tree: syntax.ModuleSyntax): const {Edge}
+  const edges: {Edge} = {}
+  for index = 1, #tree.declarations do
+    case tree.declarations[index].kind
+    when import_module(_, path, literal) then
+      const name, required = syntax.normalize_import(path)
+      edges[#edges + 1] = Edge(name, required, literal)
+    else
+    end
+  end
+  return edges as const {Edge}
+end
+
+local function ModuleEntry:checked(): checker.CheckedModule?
+  if self.module then return self.module.result.checked end
+  return nil
+end
+
+--- The modules this one names in its imports.
+local function ModuleEntry:imported(): {string}
+  const names: {string} = {}
+  if self.module then
+    const edges = edges_of(self.module.syntax)
+    for index = 1, #edges do names[index] = edges[index].name end
+  elseif self.provider then
+    const imports = self.provider.view.imports
+    for index = 1, #imports do names[index] = imports[index].name end
+  end
+  return names
+end
+
+local function ModuleEntry:public_view(): types.InterfaceSnapshot?
+  if self.provider then return self.provider.view end
+  const checked? = self:checked()
+  if checked then return checked:declared_interface() end
+  return nil
+end
+
+--- Interfaces reachable from one module's imports, for the checker's owner
+-- recovery and its explanations of hidden members.
+local record Owners
+  const entries: {string: ModuleEntry}
+  const roots: const {Edge}
+  local index: {string: types.InterfaceSnapshot}?
+end
+
+local function Owners:reachable(): {string: types.InterfaceSnapshot}
+  if self.index then return self.index end
+  const index: {string: types.InterfaceSnapshot} = {}
+  const queue: {string} = {}
+  for root = 1, #self.roots do queue[root] = self.roots[root].name end
+  local at = 1
+  while at <= #queue do
+    const name = queue[at]
+    const entry? = self.entries[name]
+    if entry and not index[name] then
+      const view? = entry:public_view()
+      if view then
+        index[name] = view
+        for edge = 1, #view.imports do queue[#queue + 1] = view.imports[edge].name end
+      end
+    end
+    at = at + 1
+  end
+  self.index = index
+  return index
+end
+
+local function Owners:public_view(name: string): types.InterfaceSnapshot?
+  return self:reachable()[name]
+end
+
+local function Owners:private_label(module: string, owner: string?, name: string): string?
+  if self:reachable()[module] == nil then return nil end
+  const checked? = self.entries[module]:checked()
+  if checked then return checked:private_label(owner, name) end
+  return nil
+end
+
+local function resolution_issue(edge: Edge, label: string, message: string): diagnostic.Issue
+  return diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+    diagnostic.Reason.located(diagnostic.Diagnostic(edge.span, label, message)))
+end
+
+--- Forget every checked module, as after a configuration change.
+local function Compiler:forget()
+  self.modules = {}
+end
+
+local function Compiler:entry(module: analysis.Module, name: string, project: boolean): ModuleEntry
+  local manifest: Manifest? = nil
+  if module.result.checked then
+    manifest = self:encode(module.result.checked:declared_interface(), name, module.syntax)
+  end
+  local location: ExternalLocation? = nil
+  if not project then location = self:locate_externals({name})[1] end
+  return ModuleEntry(module, nil, manifest, self.queries:watched(name), location)
+end
+
+-- An external module's supplier, or a C header it reads, can change without any
+-- project edit. Every interface derived from it is then in doubt.
+local function Compiler:externals_moved(): boolean
+  const names: {string} = {}
+  for name, entry in iteration.pairs(self.modules) do
+    if entry.location then
+      if not unchanged(entry.headers, self.queries.validation) then return true end
+      names[#names + 1] = name
+    end
+  end
+  if #names == 0 then return false end
+  const current = self:locate_externals(names)
+  for index = 1, #names do
+    const recorded? = self.modules[names[index]].location
+    if recorded == nil or recorded.paths ~= current[index].paths or recorded.state ~= current[index].state then
+      return true
+    end
+  end
+  return false
+end
+
+--- A problem found outside every checked module, and the project module it stops.
+local record Problem
+  const issue: diagnostic.Issue
+  const owner: string
+end
+
+--- One analysis over the complete project at its given bytes.
+local record Checking
+  const compiler: Compiler
+  const projects: {string: ProjectModule}
+  const overlays: const {analysis.Overlay}
+  const observer: Progress
+  const open: {string: boolean}
+  const problems: {Problem}
+  -- Why an external module without an entry has none.
+  const causes: {string: const {diagnostic.Issue}}
+end
+
+local function Checking:report(issues: const {diagnostic.Issue}, owner: string)
+  for index = 1, #issues do self.problems[#self.problems + 1] = Problem(issues[index], owner) end
+end
+
+local function Checking:resolve(names: {string}): diagnostic.Result<|resolver.Graph|>
+  const compiler = self.compiler
+  const disk = resolver.filesystem()
+  return resolver.resolve(disk, compiler.source_roots as const {string}, compiler.pack.spec,
+    analysis.Request(names as const {string}, self.overlays), compiler.queries, Running(),
+    compiler:open_providers(disk), compiler.options, self.observer)
+end
+
+-- A graph lists the problems that belong to none of its modules first.
+local function unattributed(graph: resolver.Graph): const {diagnostic.Issue}
+  local attributed = 0
+  for index = 1, #graph.modules do attributed = attributed + #graph.modules[index].result.issues end
+  const all = graph:diagnostics()
+  const issues: {diagnostic.Issue} = {}
+  for index = 1, #all - attributed do issues[index] = all[index] end
+  return issues as const {diagnostic.Issue}
+end
+
+-- Resolve modules with everything they import, keeping what is already here.
+-- With several modules, a problem of none of them has no owner here: `project`
+-- resolves the importers left without an entry again, and `external_issues`
+-- asks about each broken external.
+local function Checking:load(names: {string})
+  const compiler = self.compiler
+  case self:resolve(names)
+  when ok(graph) then
+    for index = 1, #graph.modules do
+      const module = graph.modules[index]
+      const name = module.syntax.name
+      const project = self.projects[name] ~= nil
+      if not compiler.modules[name] then compiler.modules[name] = compiler:entry(module, name, project) end
+    end
+    for index = 1, #graph.bindings do
+      const binding = graph.bindings[index]
+      if binding.provider and not compiler.modules[binding.name] then
+        compiler.modules[binding.name] = ModuleEntry(nil, binding.provider,
+          compiler:encode(binding.provider.view, binding.name, nil), {},
+          compiler:locate_externals({binding.name})[1])
+      end
+    end
+    if #names == 1 and not compiler.modules[names[1]] then self:report(unattributed(graph), names[1]) end
+  when failed(issues) then
+    if #names == 1 then self:report(issues, names[1]) end
+  when cancelled() then raise BridgeError(COMPILER_MODULE, "compiler request was cancelled")
+  else raise BridgeError(COMPILER_MODULE, "unrecognized compiler result")
+  end
+end
+
+-- What stops an external module from being used. One that is simply absent has
+-- nothing to add to its importer's own problem.
+local function Checking:external_issues(name: string): const {diagnostic.Issue}
+  const entry? = self.compiler.modules[name]
+  if entry then
+    if entry.module then return entry.module.result.issues end
+    return {}
+  end
+  const known? = self.causes[name]
+  if known then return known end
+  const causes: {diagnostic.Issue} = {}
+  local issues: const {diagnostic.Issue} = {}
+  case self:resolve({name})
+  when ok(graph) then issues = unattributed(graph)
+  when failed(reasons) then issues = reasons
+  else raise BridgeError(COMPILER_MODULE, "compiler request was cancelled")
+  end
+  for index = 1, #issues do
+    local absent = false
+    case issues[index].reason
+    when external(_, label) then absent = label == "MissingModule"
+    else
+    end
+    if not absent then causes[#causes + 1] = issues[index] end
+  end
+  self.causes[name] = causes as const {diagnostic.Issue}
+  return self.causes[name]
+end
+
+-- Every module that `roots` import, directly or through others. Without
+-- `through_projects`, another project module answers for its own imports.
+local function Checking:imported(roots: {string}, through_projects: boolean): {string}
+  const found: {string} = {}
+  const seen: {string: boolean} = {}
+  const follow = function (name: string)
+    const entry? = self.compiler.modules[name]
+    if entry == nil then return end
+    const names = entry:imported()
+    for index = 1, #names do
+      if not seen[names[index]] then
+        seen[names[index]] = true
+        found[#found + 1] = names[index]
+      end
+    end
+  end
+  for index = 1, #roots do follow(roots[index]) end
+  local at = 1
+  while at <= #found do
+    if through_projects or not self.projects[found[at]] then follow(found[at]) end
+    at = at + 1
+  end
+  return found
+end
+
+-- `filled` stands in for the file of the same path. The checker recognizes a
+-- completed name by that very file, so it is parsed as given.
+local function Checking:parse(module: ProjectModule, filled: source.SourceFile?): syntax.ModuleSyntax?
+  const trees: {syntax.FileSyntax} = {}
+  for index = 1, #module.files do
+    const path = canonical(module.files[index].filename)
+    local file = source.SourceFile(module.files[index].filename, path, module.files[index].contents, 0)
+    if filled and filled.canonical_path == path then file = filled end
+    const tree?, problem? = parser.parse(file)
+    if problem then
+      self:report({diagnostic.Issue(diagnostic.Stage.parse(), diagnostic.Severity.error(),
+        diagnostic.Reason.located(problem))}, module.module_name)
+    end
+    if tree then trees[#trees + 1] = tree end
+  end
+  if #trees < #module.files then return nil end
+  case checker.assemble(module.module_name, trees as const {syntax.FileSyntax})
+  when ok(tree) then return tree
+  when failed(issues) then
+    self:report(issues, module.module_name)
+    return nil
+  else return nil
+  end
+end
+
+-- The interfaces one module's imports grant, or the reasons it has none.
+local function Compiler:imports(edges: const {Edge}, open: {string: boolean}):
+    (const {checker.Imported}, const {diagnostic.Issue})
+  const imports: {checker.Imported} = {}
+  const issues: {diagnostic.Issue} = {}
+  for index = 1, #edges do
+    const edge = edges[index]
+    const entry? = self.modules[edge.name]
+    const checked? = entry and entry:checked()
+    if open[edge.name] then
+      issues[#issues + 1] = resolution_issue(edge, "CircularImport",
+        "circular reference to module '" .. edge.name .. "'")
+    elseif entry == nil or (edge.source_required and entry.provider) then
+      issues[#issues + 1] = resolution_issue(edge, "MissingImport",
+        (edge.source_required and "source module '" or "module '") .. edge.name .. "' not found")
+    elseif checked and edge.source_required then imports[#imports + 1] = checked:source_view()
+    else
+      const view? = entry:public_view()
+      if view then imports[#imports + 1] = checker.Imported.public(view)
+      else
+        issues[#issues + 1] = resolution_issue(edge, "DependencyFailed",
+          "cannot check imported module '" .. edge.name .. "'")
+      end
+    end
+  end
+  return imports as const {checker.Imported}, issues as const {diagnostic.Issue}
+end
+
+local function Compiler:owners(edges: const {Edge}): Owners?
+  if #edges == 0 then return nil end
+  return Owners(self.modules, edges)
+end
+
+local function Compiler:check(tree: syntax.ModuleSyntax, edges: const {Edge}, open: {string: boolean}): checker.Check
+  const imports, unresolved = self:imports(edges, open)
+  if #unresolved > 0 then return checker.Check(nil, unresolved, {}) end
+  const owners? = self:owners(edges)
+  case checker.check(tree, imports, self.pack.spec, self.queries, Running(), self.options.foreign_config, owners, owners)
+  when ok(result) then return result
+  when failed(issues) then return checker.Check(nil, issues, {})
+  when cancelled() then raise BridgeError(COMPILER_MODULE, "compiler request was cancelled")
+  else raise BridgeError(COMPILER_MODULE, "unrecognized compiler result")
+  end
+end
+
+-- Bring every import of a module here, checking project modules at the bytes
+-- of this analysis.
+local function Checking:dependencies(edges: const {Edge}, importer: string)
+  const modules = self.compiler.modules
+  local missing = false
+  for index = 1, #edges do
+    const name = edges[index].name
+    if not modules[name] and not self.open[name] then
+      if self.projects[name] then self:project(self.projects[name]) else missing = true end
+    end
+  end
+  -- The importer is resolved as a whole: its written imports, not a request
+  -- for the imported names, decide which modules it may use.
+  if missing then self:load({importer}) end
+end
+
+local function Checking:project(module: ProjectModule)
+  const name = module.module_name
+  const compiler = self.compiler
+  if compiler.modules[name] then return end
+  const tree? = self:parse(module, nil)
+  if tree == nil then
+    compiler.modules[name] = ModuleEntry(nil, nil, nil, {}, nil)
+    self.observer:checked(name, false)
+    return
+  end
+  self.open[name] = true
+  const edges = edges_of(tree)
+  self:dependencies(edges, name)
+  if not compiler.modules[name] then
+    const result = compiler:check(tree, edges, self.open)
+    compiler.modules[name] = compiler:entry(analysis.Module(tree, result), name, true)
+    self.observer:checked(name, result.checked ~= nil)
+  end
+  self.open[name] = false
+end

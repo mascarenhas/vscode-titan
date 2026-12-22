@@ -1,0 +1,389 @@
+-- The written structure of one module. The checker keeps no facts about module
+-- aliases, `ffi`, C type names, type binders, variant parts or case labels, so
+-- they are collected here together with the folding regions.
+
+--- One `ffi.name`, with the argument labels of a named call to it.
+local record FfiMember
+  const root: syntax.Identifier
+  const name: syntax.Identifier
+  const labels: {syntax.Identifier}
+end
+
+--- A named case pattern `part` of the arm `variant`. In the shorthand form the
+-- same identifier is also the local binding.
+local record CaseLabel
+  const variant: syntax.Identifier
+  const part: syntax.Identifier
+end
+
+--- A type named only to reach a constructor or static function, as in
+-- `library.Box.new`. `module` is the import alias or `M`, when one is written.
+local record OwnerName
+  const module: syntax.Identifier?
+  const name: syntax.Identifier
+  const member: syntax.Identifier
+end
+
+local record Outline
+  const files: SavedFiles
+  const folds: {Fold}
+  -- Names in value or qualifier position. One without a fact is a namespace.
+  const names: {syntax.Identifier}
+  const ffi_members: {FfiMember}
+  const binders: {syntax.Identifier}
+  const labels: {CaseLabel}
+  const owners: {OwnerName}
+  -- C types, where they are named and where `foreign type` declares them.
+  const c_types: {syntax.Identifier}
+  -- The identifier that a called or read expression ends with.
+  const selectors: {source.Span: syntax.Identifier}
+end
+
+local function Outline:fold(span: source.Span)
+  self.folds[#self.folds + 1] = Fold(self.files:span(span), false)
+end
+
+local function Outline:types(list: const {syntax.TypeSyntax})
+  for index = 1, #list do self:type_name(list[index]) end
+end
+
+local function Outline:tail(tail: syntax.Tail?)
+  if tail then self:type_name(tail.annotation) end
+end
+
+local function Outline:results(list: syntax.TypeList?)
+  if list == nil then return end
+  self:types(list.fixed)
+  self:tail(list.tail)
+end
+
+local function Outline:type_name(annotation: syntax.TypeSyntax?)
+  if annotation == nil then return end
+  case annotation.kind
+  when qualified(module) then self.names[#self.names + 1] = module
+  when applied(base, arguments) then
+    self:type_name(base)
+    self:types(arguments.items)
+  when grouped(inner) then self:type_name(inner)
+  when callable(inputs, outputs) then
+    self:results(inputs)
+    self:results(outputs)
+  when array(element) then self:type_name(element)
+  when qualified_array(element) then self:type_name(element)
+  when map(key, element) then
+    self:type_name(key)
+    self:type_name(element)
+  when option(inner) then self:type_name(inner)
+  when c_name(name) then self.c_types[#self.c_types + 1] = name
+  when c_pointer(base) then self:type_name(base)
+  when c_array(element) then self:type_name(element)
+  when owned(storage) then self:type_name(storage)
+  when c_function(inputs, result) then
+    self:types(inputs)
+    self:type_name(result)
+  else
+  end
+end
+
+local function Outline:type_parameters(list: const {syntax.TypeParameter})
+  for index = 1, #list do
+    self.binders[#self.binders + 1] = list[index].name
+    self:type_name(list[index].constraint)
+  end
+end
+
+local function Outline:parameters(list: const {syntax.Parameter})
+  for index = 1, #list do self:type_name(list[index].annotation) end
+end
+
+local function Outline:signature(signature: syntax.SignatureSyntax)
+  self:type_parameters(signature.type_parameters)
+  self:parameters(signature.parameters)
+  self:tail(signature.vararg)
+  self:results(signature.results)
+end
+
+local function selector(expr: syntax.Expr): syntax.Identifier?
+  case expr.kind
+  when name(id) then return id
+  when member(_, id) then return id
+  when method_ref(_, id) then return id
+  when type_apply(input) then return selector(input)
+  when group(inner) then return selector(inner)
+  else return nil
+  end
+end
+
+local function Outline:optional(expr: syntax.Expr?)
+  if expr then self:expression(expr) end
+end
+
+local function Outline:expressions(list: const {syntax.Expr})
+  for index = 1, #list do self:expression(list[index]) end
+end
+
+local function Outline:named(list: const {syntax.NamedArgument})
+  for index = 1, #list do self:expression(list[index].expression) end
+end
+
+local function Outline:owner(receiver: syntax.Expr, selected: syntax.Identifier)
+  case receiver.kind
+  when name(id) then self.owners[#self.owners + 1] = OwnerName(nil, id, selected)
+  when type_apply(input) then self:owner(input, selected)
+  when member(input, id) then
+    case input.kind
+    when name(alias) then self.owners[#self.owners + 1] = OwnerName(alias, id, selected)
+    else
+    end
+  else
+  end
+end
+
+local function Outline:select(span: source.Span, expr: syntax.Expr)
+  const selected? = selector(expr)
+  if selected then self.selectors[span] = selected end
+end
+
+-- The callee of a named call was collected just before its arguments.
+local function Outline:ffi_labels(callee: syntax.Expr, arguments: const {syntax.NamedArgument})
+  const called? = selector(callee)
+  if called == nil then return end
+  for index = #self.ffi_members, 1, -1 do
+    const item = self.ffi_members[index]
+    if item.name.span == called.span then
+      for label = 1, #arguments do item.labels[label] = arguments[label].name end
+      return
+    end
+  end
+end
+
+local function Outline:expression(expr: syntax.Expr)
+  self:select(expr.span, expr)
+  case expr.kind
+  when name(id) then self.names[#self.names + 1] = id
+  when lambda(parameters, vararg, results, body) then
+    self:fold(expr.span)
+    for index = 1, #parameters do self:type_name(parameters[index].annotation) end
+    if vararg then self:type_name(vararg.annotation) end
+    self:results(results)
+    self:block(body)
+  when constructor(fields) then
+    for index = 1, #fields do
+      case fields[index]
+      when positional(item) then self:expression(item)
+      when named(_, item) then self:expression(item)
+      when keyed(key, item) then
+        self:expression(key)
+        self:expression(item)
+      end
+    end
+  when c_type(annotation) then self:type_name(annotation)
+  when c_literal(annotation, fields) then
+    self:type_name(annotation)
+    self:named(fields)
+  when cast(input, annotation, _, count) then
+    self:expression(input)
+    self:type_name(annotation)
+    self:optional(count)
+  when type_test(input, annotation, _, count) then
+    self:expression(input)
+    self:type_name(annotation)
+    self:optional(count)
+  when type_apply(input, arguments) then
+    self:expression(input)
+    self:types(arguments.items)
+  when method_ref(receiver) then self:expression(receiver)
+  when spread(subject) then self:expression(subject)
+  when subset(receiver, first, last) then
+    self:expression(receiver)
+    self:optional(first)
+    self:optional(last)
+  when unary(_, operand) then self:expression(operand)
+  when binary(left, _, right) then
+    self:expression(left)
+    self:expression(right)
+  when group(inner) then self:expression(inner)
+  when call(callee, arguments) then
+    self:select(expr.span, callee)
+    self:expression(callee)
+    self:expressions(arguments)
+  when named_call(callee, arguments) then
+    self:select(expr.span, callee)
+    self:expression(callee)
+    self:named(arguments)
+    self:ffi_labels(callee, arguments)
+  when member(receiver, id) then
+    self:expression(receiver)
+    case receiver.kind
+    when name(root) then
+      if root.text == "ffi" then self.ffi_members[#self.ffi_members + 1] = FfiMember(root, id, {}) end
+    else
+    end
+    self:owner(receiver, id)
+  when index(receiver, key) then
+    self:expression(receiver)
+    self:expression(key)
+  else
+  end
+end
+
+local function Outline:arms(arms: const {syntax.CaseArm})
+  for index = 1, #arms do
+    const arm = arms[index]
+    if arm.is_named then
+      for binding = 1, #arm.bindings do
+        const written = arm.bindings[binding]
+        self.labels[#self.labels + 1] = CaseLabel(arm.name, written.part or written.name)
+      end
+    end
+    self:block(arm.body)
+  end
+end
+
+local function Outline:optional_block(block: syntax.Block?)
+  if block then self:block(block) end
+end
+
+local function Outline:statement(statement: syntax.Stmt)
+  case statement.kind
+  when scope(body) then
+    self:fold(statement.span)
+    self:block(body)
+  when publish(storage, body) then
+    self:expression(storage)
+    self:fold(statement.span)
+    self:block(body)
+  when adopt(token, body, _, handler, otherwise) then
+    self:expression(token)
+    self:fold(statement.span)
+    self:block(body)
+    self:block(handler)
+    self:optional_block(otherwise)
+  when catch_block(body, _, handler) then
+    self:fold(statement.span)
+    self:block(body)
+    self:block(handler)
+  when deferred(cleanup) then self:block(cleanup)
+  when raise_error(payload, trace) then
+    self:optional(payload)
+    self:optional(trace)
+  when bind(_, bindings, initializers) then
+    for index = 1, #bindings do self:type_name(bindings[index].annotation) end
+    self:expressions(initializers)
+  when assign(places, values) then
+    self:expressions(places)
+    self:expressions(values)
+  when branch(arms, otherwise) then
+    self:fold(statement.span)
+    for index = 1, #arms do
+      self:expression(arms[index].condition)
+      self:block(arms[index].body)
+    end
+    self:optional_block(otherwise)
+  when case_of(subject, arms, otherwise) then
+    self:expression(subject)
+    self:fold(statement.span)
+    self:arms(arms)
+    self:optional_block(otherwise)
+  when while_loop(condition, body) then
+    self:expression(condition)
+    self:fold(statement.span)
+    self:block(body)
+  when repeat_loop(body, condition) then
+    self:fold(statement.span)
+    self:block(body)
+    self:expression(condition)
+  when numeric_for(counter, first, last, step, body) then
+    self:type_name(counter.annotation)
+    self:expression(first)
+    self:expression(last)
+    self:optional(step)
+    self:fold(statement.span)
+    self:block(body)
+  when iterate(bindings, values, body) then
+    for index = 1, #bindings do self:type_name(bindings[index].annotation) end
+    self:expressions(values)
+    self:fold(statement.span)
+    self:block(body)
+  when return_values(values) then self:expressions(values)
+  when call(item) then self:expression(item)
+  else
+  end
+end
+
+local function Outline:block(block: syntax.Block)
+  for index = 1, #block.statements do self:statement(block.statements[index]) end
+end
+
+local function Outline:callable(span: source.Span, signature: syntax.SignatureSyntax, body: syntax.Block)
+  self:signature(signature)
+  self:fold(span)
+  self:block(body)
+end
+
+local function Outline:declaration(declaration: syntax.Decl)
+  case declaration.kind
+  when raw_func(_, parameters, result, body) then
+    self:parameters(parameters)
+    self:type_name(result)
+    self:fold(declaration.span)
+    self:block(body)
+  when func(_, parameters, results, body, type_parameters, vararg, flex) then
+    self:type_parameters(type_parameters)
+    self:parameters(parameters)
+    self:tail(vararg)
+    self:types(results)
+    self:tail(flex)
+    self:fold(declaration.span)
+    self:block(body)
+  when method(_, _, _, signature, body) then self:callable(declaration.span, signature, body)
+  when static(_, _, _, signature, body) then self:callable(declaration.span, signature, body)
+  when record_type(_, fields, type_parameters) then
+    self:type_parameters(type_parameters)
+    for index = 1, #fields do self:type_name(fields[index].annotation) end
+    self:fold(declaration.span)
+  when union_type(_, variants, type_parameters) then
+    self:type_parameters(type_parameters)
+    for index = 1, #variants do
+      const parts = variants[index].parts
+      for part = 1, #parts do self:type_name(parts[part].annotation) end
+    end
+    self:fold(declaration.span)
+  when interface_type(_, members, type_parameters) then
+    self:type_parameters(type_parameters)
+    for index = 1, #members do
+      case members[index]
+      when field(_, annotation) then self:type_name(annotation)
+      when method(_, signature) then self:signature(signature)
+      end
+    end
+    self:fold(declaration.span)
+  when c_alias(name, annotation) then
+    self.c_types[#self.c_types + 1] = name
+    self:type_name(annotation)
+  when alias(_, annotation) then self:type_name(annotation)
+  when variable(_, binding, initializer) then
+    self:type_name(binding.annotation)
+    self:optional(initializer)
+  else
+  end
+end
+
+-- Structural regions precede comments, so an equal span keeps its structure.
+local function module_outline(tree: syntax.ModuleSyntax, files: SavedFiles): Outline
+  const outline = Outline(files, {}, {}, {}, {}, {}, {}, {}, {})
+  for index = 1, #tree.files do
+    const file = tree.files[index]
+    for declaration = 1, #file.declarations do outline:declaration(file.declarations[declaration]) end
+    if file.initializer then outline:block(file.initializer) end
+  end
+  for index = 1, #tree.files do
+    const comments = tree.files[index].comments
+    for comment = 1, #comments do
+      if comments[comment].is_long then
+        outline.folds[#outline.folds + 1] = Fold(files:span(comments[comment].span), true)
+      end
+    end
+  end
+  return outline
+end

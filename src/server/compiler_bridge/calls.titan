@@ -1,0 +1,257 @@
+-- How a callable completion reads and inserts: its signature with parameter
+-- names, and a snippet with one placeholder for each parameter.
+
+--- Parameter names of the callables one module declares under each name.
+-- Different owners can share a name; the compiler's candidate does not say
+-- which one it offers.
+local record CallNames
+  const lists: {string: {const {string}}}
+  -- Type parameters of the module's generic functions, as in `<|T|>`. The
+  -- compiler's candidate shows them only for members.
+  const binders: {string: string}
+end
+
+local function CallNames:add(name: string, names: const {string})
+  local lists? = self.lists[name]
+  if lists == nil then
+    lists = {}
+    self.lists[name] = lists
+  end
+  lists[#lists + 1] = names
+end
+
+-- Names all declarations with this many parameters agree on, or none.
+local function CallNames:agreed(name: string, count: integer): {string}
+  local agreed: {string}? = nil
+  const lists? = self.lists[name]
+  if lists == nil then return {} end
+  for index = 1, #lists do
+    const names = lists[index]
+    if #names == count then
+      if agreed == nil then agreed = {...names}
+      else
+        for position = 1, count do
+          if agreed[position] ~= names[position] then return {} end
+        end
+      end
+    end
+  end
+  return agreed or {}
+end
+
+local function parameter_names(parameters: const {syntax.Parameter}): const {string}
+  const names: {string} = {}
+  for index = 1, #parameters do names[index] = parameters[index].name.text end
+  return names as const {string}
+end
+
+local function binders_text(names: {string}): string
+  if #names == 0 then return "" end
+  return "<|" .. joined(names) .. "|>"
+end
+
+local function written_calls(tree: syntax.ModuleSyntax): CallNames
+  const result = CallNames({}, {})
+  -- A record's own `new` replaces the constructor that takes its fields.
+  const constructed: {string: boolean} = {}
+  for index = 1, #tree.declarations do
+    case tree.declarations[index].kind
+    when static(owner, _, name) then
+      if name.text == "new" then constructed[owner.text] = true end
+    else
+    end
+  end
+  for index = 1, #tree.declarations do
+    case tree.declarations[index].kind
+    when func(name, parameters, _, _, type_parameters) then
+      result:add(name.text, parameter_names(parameters))
+      const binders: {string} = {}
+      for binder = 1, #type_parameters do binders[binder] = type_parameters[binder].name.text end
+      result.binders[name.text] = binders_text(binders)
+    when raw_func(name, parameters) then result:add(name.text, parameter_names(parameters))
+    when method(_, _, name, signature) then result:add(name.text, parameter_names(signature.parameters))
+    when static(_, _, name, signature) then result:add(name.text, parameter_names(signature.parameters))
+    when record_type(owner, fields) then
+      const names: {string} = {}
+      for field = 1, #fields do names[field] = fields[field].name.text end
+      if not constructed[owner.text] then result:add("new", names as const {string}) end
+    when union_type(_, variants) then
+      for variant = 1, #variants do
+        const names: {string} = {}
+        for part = 1, #variants[variant].parts do
+          const name? = variants[variant].parts[part].name
+          names[part] = name and name.text or ""
+        end
+        result:add(variants[variant].name.text, names as const {string})
+      end
+    when interface_type(_, members) then
+      for member = 1, #members do
+        case members[member]
+        when method(name, signature) then result:add(name.text, parameter_names(signature.parameters))
+        else
+        end
+      end
+    else
+    end
+  end
+  return result
+end
+
+local function declared_calls(catalog: Catalog): CallNames
+  const result = CallNames({}, {})
+  for _, symbol in iteration.pairs(catalog.callables) do result:add(symbol.name, symbol.names) end
+  for index = 1, #catalog.items do
+    case catalog.items[index]
+    when raw(entry) then result:add(entry.name, entry.prototype.names)
+    when func(symbol) then
+      const scheme? = symbol.scheme
+      if scheme then
+        const binders: {string} = {}
+        for binder = 1, #scheme.parameters do binders[binder] = scheme.parameters[binder].name end
+        result.binders[symbol.name] = binders_text(binders)
+      end
+    else
+    end
+  end
+  return result
+end
+
+--- A displayed function type, split at its top-level commas.
+local record DisplayedCall
+  -- Generic binders, as in `<|T|>`.
+  const binders: string
+  const inputs: {string}
+  const result: string
+end
+
+local const OPENING = "({["
+local const CLOSING = ")}]"
+
+local function displayed_call(display: string): DisplayedCall?
+  local at = 1
+  local binders = ""
+  if strings.sub(display, 1, 2) == "<|" then
+    const close? = strings.find(display, "|>", 3, true)
+    if close == nil then return nil end
+    binders = strings.sub(display, 1, close + 1)
+    at = close + 2
+  end
+  const head = "function ("
+  if strings.sub(display, at, at + #head - 1) ~= head then return nil end
+  at = at + #head
+  const inputs: {string} = {}
+  local first = at
+  local depth = 0
+  while at <= #display do
+    const char = strings.sub(display, at, at)
+    const pair = strings.sub(display, at, at + 1)
+    if pair == "<|" then depth = depth + 1
+    elseif pair == "|>" then depth = depth - 1
+    elseif strings.find(OPENING, char, 1, true) then depth = depth + 1
+    elseif depth == 0 and (char == "," or char == ")") then
+      if at > first then inputs[#inputs + 1] = strings.sub(display, first, at - 1) end
+      if char == ")" then return DisplayedCall(binders, inputs, strings.sub(display, at + 1)) end
+      first = at + 2
+    elseif strings.find(CLOSING, char, 1, true) then depth = depth - 1
+    end
+    at = at + 1
+  end
+  return nil
+end
+
+local function placeholder(text: string): string
+  return (strings.gsub(text, "[\\\\$}]", function (special: string): string return "\\" .. special end))
+end
+
+local function call_snippet(name: string, count: integer, names: const? {string}, open_ended: boolean): string
+  const output = strings.writer()
+  output:write(name .. "(")
+  for index = 1, count do
+    if index > 1 then output:write(", ") end
+    local label = "arg" .. index
+    if index <= #names and names[index] ~= "" then label = names[index] end
+    output:write("${" .. index .. ":" .. placeholder(label) .. "}")
+  end
+  -- A variadic callable without parameters still leaves the caret inside.
+  if count == 0 and open_ended then output:write("$1") end
+  output:write(")$0")
+  return output:drain()
+end
+
+-- The signature text and snippet of a callable candidate, or nil when its
+-- type is not callable. `display` is its type as the compiler shows it.
+local function called(name: string, display: string, calls: CallNames, binders: string): (string?, string?)
+  const call? = displayed_call(display)
+  if call == nil then return nil, nil end
+  local count = #call.inputs
+  local open_ended = false
+  if count > 0 and strings.sub(call.inputs[count], 1, 3) == "..." then
+    count = count - 1
+    open_ended = true
+  end
+  const names = calls:agreed(name, count)
+  const parts: {string} = {}
+  for index = 1, #call.inputs do
+    local prefix = ""
+    if index <= #names and names[index] ~= "" then prefix = names[index] .. ": " end
+    parts[index] = prefix .. call.inputs[index]
+  end
+  return name .. (call.binders ~= "" and call.binders or binders) .. "(" .. joined(parts) .. ")" .. call.result, call_snippet(name, count, names, open_ended)
+end
+
+--- Presents the candidates of one completion.
+local record CallPresenter
+  const edited: Edited
+  const catalogs: Catalogs
+  const c_declarations: const {cmodel.Declaration}
+  -- The headers declare more matching names than were asked about.
+  const truncated: boolean
+  const known: {string: CallNames}
+end
+
+local function CallPresenter:calls(module: string): CallNames
+  const known? = self.known[module]
+  if known then return known end
+  local calls: CallNames
+  if module == self.edited.tree.name then calls = written_calls(self.edited.tree)
+  else calls = declared_calls(self.catalogs:module(module))
+  end
+  self.known[module] = calls
+  return calls
+end
+
+local function CallPresenter:c_call(name: string): (string?, string?)
+  for index = 1, #self.c_declarations do
+    const declaration = self.c_declarations[index]
+    if declaration.origin.name == name then
+      case cmodel.normalized(declaration.ty)
+      when function_type(prototype) then
+        return prototype_text(name, prototype),
+          call_snippet(name, #prototype.inputs, prototype.names, prototype.variadic)
+      else
+      end
+    end
+  end
+  return nil, nil
+end
+
+-- The editor shows the name itself, so other values are described by their type.
+local function CallPresenter:present(item: analysis.Candidate): (string?, string?)
+  case item.context
+  when type_name() then return nil, nil
+  else
+  end
+  const owner = strings.gsub(item.owner_key, "^module:", function (_: string): string return "" end)
+  if owner == "ffi" then
+    const signature?, snippet? = self:c_call(item.name)
+    if signature then return signature, snippet end
+  end
+  const prefix = item.name .. ": "
+  if strings.sub(item.detail, 1, #prefix) ~= prefix then return nil, nil end
+  const shown = strings.sub(item.detail, #prefix + 1)
+  const calls = self:calls(owner)
+  local binders = ""
+  case item.kind when func() then binders = calls.binders[item.name] or "" else end
+  const signature?, snippet? = called(item.name, shown, calls, binders)
+  return signature or shown, snippet
+end

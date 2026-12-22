@@ -18,13 +18,11 @@ local lua_paths = import "server.lua_paths"
 local outbound_requests = import "server.outbound_requests"
 local protocol = import "server.protocol"
 local project_config = import "server.project_config"
-local root_settings = import "server.root_settings"
 local project_loader = import "server.project_loader"
 local roots = import "server.roots"
 local router = import "server.router"
 local source_text = import "server.source_text"
 local wire = import "server.wire"
-local workspace_cache = import "server.workspace_cache"
 
 local const UNAVAILABLE_DOCUMENT_METHOD = "titan/documentUnavailable"
 local const SET_EXCLUDED_CHILD_ROOTS_METHOD = "titan/setExcludedChildRoots"
@@ -48,7 +46,7 @@ local function parse_options(args: {string}): Options
   local target: string?
   local index = 1
   while index <= #args do
-    local argument = args[index]
+    const argument = args[index]
     if argument == "--print-paths" then
       print_paths = true
     elseif argument == "--worker" then
@@ -93,15 +91,14 @@ local function absolute_root(candidate: string?): string
 end
 
 -- A worker reports the process identity the router publishes as workerPid,
--- plus the SDK and probe prefix its own environment resolved. The router
+-- plus the SDK its own environment resolved. The router
 -- consumes this notification and never forwards it to the client, so an agent
 -- reading titan/workspaceStatus sees each root's observed isolation rather than
 -- the router's intention.
 local function info_envelope(): wire.Object
-  local params: wire.Object = {
+  const params: wire.Object = {
     ["pid"] = os.pid(),
     ["titanRoot"] = os.getenv("TITAN_ROOT") or "",
-    ["probePrefix"] = os.getenv("TITAN_PREFIX") or "",
   }
   return {
     ["jsonrpc"] = "2.0",
@@ -116,7 +113,7 @@ end
 local function unavailable_document(request: dispatcher.SemanticRequest,
                                    server: application.Application):
     dispatcher.SemanticOutcome
-  local params? = wire.as_object(request.params)
+  const params? = wire.as_object(request.params)
   if params == nil then
     return dispatcher.SemanticOutcome.failure(INVALID_PARAMS,
       "params must be an object")
@@ -126,7 +123,7 @@ local function unavailable_document(request: dispatcher.SemanticRequest,
     return dispatcher.SemanticOutcome.failure(INVALID_PARAMS,
       document_error.message)
   end
-  local version? = wire.as_integer(params["version"])
+  const version? = wire.as_integer(params["version"])
   if version == nil then
     return dispatcher.SemanticOutcome.failure(INVALID_PARAMS,
       "params.version must be an integer")
@@ -138,19 +135,19 @@ end
 local function set_excluded_child_roots_request(
     request: dispatcher.SemanticRequest,
     server: application.Application): dispatcher.SemanticOutcome
-  local params? = wire.as_object(request.params)
+  const params? = wire.as_object(request.params)
   if params == nil then
     return dispatcher.SemanticOutcome.failure(INVALID_PARAMS,
       "params must be an object")
   end
-  local raw_roots? = wire.as_array(params["roots"])
+  const raw_roots? = wire.as_array(params["roots"])
   if raw_roots == nil then
     return dispatcher.SemanticOutcome.failure(INVALID_PARAMS,
       "params.roots must be an array")
   end
-  local next_roots: {string} = {}
+  const next_roots: {string} = {}
   for index = 1, #raw_roots do
-    local item? = wire.as_string(raw_roots[index])
+    const item? = wire.as_string(raw_roots[index])
     if item == nil then
       return dispatcher.SemanticOutcome.failure(INVALID_PARAMS,
         "params.roots entries must be strings")
@@ -158,23 +155,23 @@ local function set_excluded_child_roots_request(
     if #item > 0 then next_roots[#next_roots + 1] = item end
   end
   server:set_excluded_child_roots(next_roots)
-  local reply: wire.Object = {}
+  const reply: wire.Object = {}
   return dispatcher.SemanticOutcome.result(reply)
 end
 
 local function log_server_failure(err: value, trace: string)
   if err is protocol.ProtocolError then
-    local failure: protocol.ProtocolError = err
+    const failure: protocol.ProtocolError = err
     logging.emit("error", "server.failure", {
       ["message"] = failure.message,
     })
   elseif err is framing.FrameError then
-    local failure: framing.FrameError = err
+    const failure: framing.FrameError = err
     logging.emit("error", "server.failure", {
       ["message"] = failure.message,
     })
   elseif err is async.OperationError then
-    local failure: async.OperationError = err
+    const failure: async.OperationError = err
     logging.emit("error", "server.failure", {
       ["operation"] = failure.operation,
       ["message"] = failure.message,
@@ -195,13 +192,12 @@ local function serve(root: string, excluded_child_roots: {string}): integer
   logging.emit("info", "server.start", {
     ["root"] = root,
     ["log_level"] = logging.level(),
-    ["probe_cache_prefix"] = os.getenv("TITAN_PREFIX"),
     ["compiler_root"] = bridge.compiler_root(),
   })
   defer logging.emit("info", "server.stop", nil)
   do
     project_loader.set_excluded_child_roots(excluded_child_roots)
-    local server = application.create(root, nil, nil, excluded_child_roots)
+    const server = application.create(root, nil, nil, excluded_child_roots)
     defer server:close()
     local diagnostic_listener: diagnostics.Listener?
     local capabilities_reader: lsp.CapabilitiesReader? = nil
@@ -227,7 +223,7 @@ local function serve(root: string, excluded_child_roots: {string}): integer
         -- Direct --worker mode also honors initializationOptions.excludedChildRoots
         -- before the first project scan begins (VSC-C1, D §6).
         if capabilities_reader ~= nil then
-          local caps? = capabilities_reader()
+          const caps? = capabilities_reader()
           if caps ~= nil and caps.excluded_child_roots ~= nil then
             server:merge_excluded_child_roots(caps.excluded_child_roots)
           end
@@ -262,16 +258,12 @@ end
 
 local function serve_router(root: string, executable: string,
                             excluded_child_roots: {string}): integer
-  local inherited_probe? = os.getenv("TITAN_PREFIX")
-  if inherited_probe == "" then inherited_probe = nil end
   local titan_root? = os.getenv("TITAN_ROOT")
   if titan_root == "" then titan_root = nil end
-  local launch_root = roots.canonical(root)
+  const launch_root = roots.canonical(root)
   logging.emit("info", "server.start", {
     ["root"] = launch_root,
     ["log_level"] = logging.level(),
-    ["probe_cache_prefix"] = root_settings.probe_prefix(
-      inherited_probe, launch_root),
   })
   defer logging.emit("info", "server.stop", nil)
   do
@@ -280,7 +272,6 @@ local function serve_router(root: string, executable: string,
       router.LaunchOptions {
         executable = executable,
         root = launch_root,
-        probe_prefix = inherited_probe,
         titan_root = titan_root,
         excluded_child_roots = excluded_child_roots,
       })
@@ -292,10 +283,10 @@ end
 
 --- Configure the compiler environment and serve the requested mode.
 function main(args: {string}): integer
-  local options = parse_options(args)
+  const options = parse_options(args)
   if options.print_paths then
     local path, cpath = lua_paths.configure()
-    local selected? = options.compiler_root
+    const selected? = options.compiler_root
     if selected ~= nil then
       path, cpath = lua_paths.select_compiler_root(selected)
     end
@@ -303,8 +294,8 @@ function main(args: {string}): integer
     io.print("package.cpath=" .. cpath)
     return 0
   end
-  local requested_level? = os.getenv("TITAN_LANGUAGE_SERVER_LOG_LEVEL")
-  local valid_level = logging.configure(requested_level)
+  const requested_level? = os.getenv("TITAN_LANGUAGE_SERVER_LOG_LEVEL")
+  const valid_level = logging.configure(requested_level)
   local invalid_level = ""
   if not valid_level then
     if requested_level ~= nil then invalid_level = requested_level end
@@ -319,16 +310,16 @@ function main(args: {string}): integer
     })
   end
   if options.worker then
-    local root = absolute_root(options.root)
+    const root = absolute_root(options.root)
     -- A worker owns its root as its process workspace, exactly like the
     -- single-root server this mode replaces.
     os.chdir(root)
-    local selected? = options.compiler_root
+    const selected? = options.compiler_root
     local target? = options.target
     if target == nil then
       -- Direct --worker launches do not have a router's accepted selection.
       -- Only --compiler-root opts that launcher into loading another SDK.
-      local configuration? = project_config.load_compiler_root(root)
+      const configuration? = project_config.load_compiler_root(root)
       if configuration ~= nil then target = configuration.target end
     elseif target == "native" then
       target = nil
@@ -339,13 +330,6 @@ function main(args: {string}): integer
     else
       lua_paths.configure()
       bridge.select_compiler_root(nil, target)
-    end
-    local probe_prefix? = os.getenv("TITAN_PREFIX")
-    if probe_prefix == nil or probe_prefix == "" then
-      -- Each native process owns its startup working directory as its workspace.
-      -- Set the compiler's cache-only prefix before its Lua driver first loads;
-      -- TITAN_PREFIX does not choose compiler source, providers, or SDK headers.
-      os.setenv("TITAN_PREFIX", workspace_cache.directory(root))
     end
     return serve(root, options.excluded_child_roots)
   end

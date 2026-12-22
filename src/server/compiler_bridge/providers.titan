@@ -1,0 +1,108 @@
+-- Compiled providers stay indexed between analyses. The standard library alone
+-- is tens of megabytes, so reading it again for every save is not affordable.
+
+local record ProviderImage
+  const identity: compiler_io.LstatIdentity
+  const index: objects.Index
+end
+
+--- The files one analysis elects providers from. Each image is indexed when a
+-- candidate is first inspected, and handed to the resolver ready to search.
+local record ProviderFiles
+  const disk: resolver.Files
+  const spec: targets.TargetSpec
+  -- Shared by every analysis of this process.
+  const images: {string: ProviderImage}
+  const offered: {string: boolean}
+  local providers: resolver.Providers?
+end
+
+local const MAX_PROVIDER_BYTES = 512 * 1024 * 1024
+
+local function ProviderFiles:index(path: string, shared: boolean): objects.Index?
+  case self.disk:read(path, MAX_PROVIDER_BYTES)
+  when ok(bytes) then
+    case objects.index(bytes, self.spec, Running(), metadata.reader(), not shared)
+    when ok(index) then return index
+    else return nil
+    end
+  else return nil
+  end
+end
+
+local function ProviderFiles:image(path: string, shared: boolean): ProviderImage?
+  const identity? = compiler_io.lstat_identity(path)
+  if identity == nil then return nil end
+  const known? = self.images[path]
+  if known and compiler_io.same_lstat_identity(known.identity, identity) then return known end
+  self.images[path] = nil
+  const index? = self:index(path, shared)
+  if index == nil then return nil end
+  const image = ProviderImage(identity, index)
+  self.images[path] = image
+  return image
+end
+
+-- The filesystem identity stands in for the content digest, which only final
+-- links compare. An unreadable or malformed image is left for the resolver to
+-- read and report.
+local function ProviderFiles:offer(path: string)
+  const providers? = self.providers
+  if self.offered[path] or providers == nil then return end
+  self.offered[path] = true
+  const shared = paths.extension(path) ~= ".a"
+  const image? = self:image(path, shared)
+  if image then providers:preload(path, image.index, content_identity.stat_identity(path), shared) end
+end
+
+local function ProviderFiles:inspect(path: string): diagnostic.Result<|resolver.Entry|>
+  const result = self.disk:inspect(path)
+  case result
+  when ok(entry) then
+    case entry
+    when file(canonical) then self:offer(canonical)
+    else
+    end
+  else
+  end
+  return result
+end
+
+local function ProviderFiles:list(path: string): diagnostic.Result<|const {string}|>
+  return self.disk:list(path)
+end
+
+local function ProviderFiles:read(path: string, max_bytes: integer): diagnostic.Result<|string|>
+  return self.disk:read(path, max_bytes)
+end
+
+local function Compiler:open_providers(disk: resolver.Files): resolver.Providers
+  const files = ProviderFiles(disk, self.pack.spec, self.images, {})
+  const providers = resolver.Providers(files, self.binaries as const {string}, self.pack.spec, false,
+    metadata.reader())
+  files.providers = providers
+  return providers
+end
+
+--- The standard library modules a project can import whether or not it does yet.
+function Compiler:standard_modules(): {string}
+  const permit = compiler_scheduler.acquire()
+  defer permit:release()
+  const files = ProviderFiles(resolver.filesystem(), self.pack.spec, self.images, {})
+  const extensions = self:provider_extensions()
+  for root = 1, #self.binaries do
+    for index = 1, #extensions do
+      const image? = files:image(canonical(paths.join(self.binaries[root], "titan" .. extensions[index])),
+        extensions[index] ~= ".a")
+      if image then return {...image.index.names} end
+    end
+  end
+  return {}
+end
+
+--- The identity a provider had when this process indexed it.
+local function Compiler:provider_identity(path: string): compiler_io.LstatIdentity?
+  const image? = self.images[path]
+  if image then return image.identity end
+  return compiler_io.lstat_identity(path)
+end

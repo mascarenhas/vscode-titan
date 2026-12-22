@@ -15,6 +15,7 @@ import {
   DEFAULT_SERVER_LOG_LEVEL,
   LANGUAGE_SERVER_LUA_CPATH_ENVIRONMENT_VARIABLE,
   LANGUAGE_SERVER_LUA_PATH_ENVIRONMENT_VARIABLE,
+  LANGUAGE_SERVER_PROVIDER_PATH_ENVIRONMENT_VARIABLE,
   LANGUAGE_SERVER_TITAN_ROOT_ENVIRONMENT_VARIABLE,
   SERVER_BASENAME,
   SERVER_LOG_LEVEL_ENVIRONMENT_VARIABLE,
@@ -411,6 +412,7 @@ describe("server launch validation", () => {
   test("constructs isolated process options with the workspace as cwd", () => {
     const sourceEnvironment = {
       TITAN_ROOT: "inherited-titan-root",
+      TITAN_PATH_0_7: "inherited-provider-path",
       TITAN_TEST_ENV: "configured"
     };
     const args = ["--stdio"];
@@ -445,7 +447,8 @@ describe("server launch validation", () => {
       TITAN_LS_LUA_PATH: "inherited-server-lua-path",
       TITAN_LS_LUA_CPATH: "inherited-server-lua-cpath",
       TITAN_ROOT: "inherited-titan-root",
-      TITAN_PREFIX: "inherited-cache-prefix",
+      TITAN_PATH_0_7: "inherited-provider-path",
+      TITAN_PATH: "inherited-fallback-path",
       TITAN_TEST_ENV: "preserved"
     };
 
@@ -468,6 +471,8 @@ describe("server launch validation", () => {
         bundledDiscovery.luaCPath,
       [LANGUAGE_SERVER_TITAN_ROOT_ENVIRONMENT_VARIABLE]:
         bundledDiscovery.titanRoot,
+      [LANGUAGE_SERVER_PROVIDER_PATH_ENVIRONMENT_VARIABLE]:
+        path.join("/extension", "dist", "titan", "lib", "titan", "0.7"),
       TITAN_LANGUAGE_SERVER_LOG_LEVEL: "debug"
     });
 
@@ -489,7 +494,8 @@ describe("server launch validation", () => {
       TITAN_LS_LUA_PATH: "/opt/titan/compiler/?.lua",
       TITAN_LS_LUA_CPATH: "/opt/titan/compiler/?.so",
       TITAN_ROOT: "/opt/titan",
-      TITAN_PREFIX: "inherited-cache-prefix",
+      TITAN_PATH_0_7: path.join("/opt/titan", "lib", "titan", "0.7"),
+      TITAN_PATH: "inherited-fallback-path",
       TITAN_LANGUAGE_SERVER_LOG_LEVEL: "debug",
       TITAN_TEST_ENV: "preserved"
     });
@@ -499,7 +505,8 @@ describe("server launch validation", () => {
       TITAN_LS_LUA_PATH: "inherited-server-lua-path",
       TITAN_LS_LUA_CPATH: "inherited-server-lua-cpath",
       TITAN_ROOT: "inherited-titan-root",
-      TITAN_PREFIX: "inherited-cache-prefix",
+      TITAN_PATH_0_7: "inherited-provider-path",
+      TITAN_PATH: "inherited-fallback-path",
       TITAN_TEST_ENV: "preserved"
     });
   });

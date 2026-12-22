@@ -200,7 +200,7 @@ local function occurrence(filename: string, line: integer,
     bridge.SourceSpan.new(
       start,
       bridge.SourceLocation.new(filename, line, finish_column)),
-    true, bridge.DeclarationVisibility.block(), nil)
+    bridge.DeclarationVisibility.block(), nil)
 end
 
 local function find_project(request: project_service.AnalysisRequest,
@@ -246,16 +246,13 @@ local function project_snapshot(module: bridge.ProjectModule):
   for index = 1, #module.files do
     filenames[index] = module.files[index].filename
   end
-  local nodes: {bridge.Node} = {}
+  local folds: {bridge.Fold} = {}
   -- Make the fixture's completed generation observably different: only the
-  -- initial three-line function contributes a structural folding node.
+  -- initial three-line function contributes a structural fold.
   if strings.find(module.files[1].contents, "  return 1\n") ~= nil then
     local start = bridge.SourceLocation.new(filenames[1], 1, 1)
-    nodes[1] = bridge.Node.new(
-      1, nil, "Ast.TopLevelFunc", bridge.NodeKind.declaration(), start,
-      bridge.SourceSpan.new(
-        start, bridge.SourceLocation.new(filenames[1], 3, 1)),
-      "answer", false, false, nil, nil, nil, nil, nil)
+    folds[1] = bridge.Fold(bridge.SourceSpan(
+      start, bridge.SourceLocation(filenames[1], 3, 1)), false)
   end
   local symbols: {bridge.SymbolOccurrence} = {}
   if strings.find(
@@ -278,7 +275,7 @@ local function project_snapshot(module: bridge.ProjectModule):
     bridge.Manifest.new(
       module.module_name, "public:" .. module.module_name,
       "source:" .. module.module_name),
-    nodes, symbols, {}, {}, nil, nil)
+    folds, symbols, {}, {}, nil, nil)
 end
 
 local function SavingRenameAnalyzer:analyze(
@@ -314,7 +311,7 @@ local function SavingRenameAnalyzer:analyze(
                  bridge.OccurrenceRole.reference()),
     }, {}, {}, nil, nil)
   return bridge.Analysis.new(snapshot.project_modules[1].module_name,
-                             {}, {checked}, {}, {}, {})
+                             {}, {checked}, {})
 end
 
 local function YieldingAnalyzer:analyze(
@@ -337,7 +334,7 @@ local function YieldingAnalyzer:analyze(
     if module == nil then raise "dirty project module is missing" end
     snapshots[index] = project_snapshot(module)
   end
-  return bridge.Analysis.new(request.root_module, {}, snapshots, {}, {}, {})
+  return bridge.Analysis.new(request.root_module, {}, snapshots, {})
 end
 
 local function RecoveringAnalyzer:analyze(
@@ -365,7 +362,7 @@ local function RecoveringAnalyzer:analyze(
     if dirty == nil then raise "repaired project module is missing" end
     snapshots[#snapshots + 1] = project_snapshot(dirty)
   end
-  return bridge.Analysis.new(request.root_module, {}, snapshots, {}, {}, {})
+  return bridge.Analysis.new(request.root_module, {}, snapshots, {})
 end
 
 local function request_for(path: string, id: integer,
@@ -833,14 +830,14 @@ local function with_cold_application(
     function (project_root: string,
               _progress_listener: bridge.ProgressListener?,
               snapshot_listener: project_service.SnapshotListener?):
-        (project_service.Service?, project_service.Error?, project_loader.Restoration?)
+        (project_service.Service?, project_service.Error?)
       local loaded?,failure? = test_service.load {
         project_root = project_root,
         installed_binary_modules_root = test_paths.sdk_binary_root(),
         analyzer = analyzer:analyze,
         snapshot_listener = snapshot_listener,
       }
-      return loaded,failure,nil
+      return loaded, failure
     end)
   defer do
     analyzer.block = false
@@ -992,14 +989,14 @@ local function recovers_configuration_load_failure_from_later_save()
     function (project_root: string,
               _progress_listener: bridge.ProgressListener?,
               snapshot_listener: project_service.SnapshotListener?):
-        (project_service.Service?, project_service.Error?, project_loader.Restoration?)
+        (project_service.Service?, project_service.Error?)
       local loaded?,failure? = test_service.load {
         project_root = project_root,
         installed_binary_modules_root = test_paths.sdk_binary_root(),
         analyzer = analyzer:analyze,
         snapshot_listener = snapshot_listener,
       }
-      return loaded,failure,nil
+      return loaded, failure
     end)
   defer app:close()
 
@@ -1801,213 +1798,6 @@ local function failed_revision_waits_for_a_saved_change_and_recovers()
     "repaired module did not enter the semantic View")
 end
 
-local function rebuilds_view_when_external_recheck_fails_clean_module()
-  local root = test_paths.temporary_name()
-  fs.unlink(root)
-  fs.mkdir(root)
-  local source_root = root .. "/src"
-  fs.mkdir(source_root)
-  local consumer_filename = source_root .. "/consumer.titan"
-  local unrelated_filename = source_root .. "/unrelated.titan"
-  local first_provider = root .. "/provider-one.so"
-  local second_provider = root .. "/provider-two.so"
-  fs.write_file(consumer_filename,
-    "function answer(): integer\n" ..
-    "  return 1\n" ..
-    "end\n")
-  fs.write_file(unrelated_filename,
-    "function answer(): integer\n" ..
-    "  return 1\n" ..
-    "end\n")
-  fs.write_file(first_provider, "first external provider")
-  fs.write_file(second_provider, "second external provider")
-  defer do
-    if fs.lstat(second_provider) ~= nil then fs.unlink(second_provider) end
-    if fs.lstat(first_provider) ~= nil then fs.unlink(first_provider) end
-    if fs.lstat(unrelated_filename) ~= nil then
-      fs.unlink(unrelated_filename)
-    end
-    if fs.lstat(consumer_filename) ~= nil then fs.unlink(consumer_filename) end
-    if fs.lstat(source_root) ~= nil then fs.rmdir(source_root) end
-    if fs.lstat(root) ~= nil then fs.rmdir(root) end
-  end
-
-  local provider_file = first_provider
-  local fail_consumer = false
-  local runs = 0
-  local checked_modules: {string} = {}
-  local analyzer: project_service.Analyzer =
-    function (request: project_service.AnalysisRequest): bridge.Analysis
-      runs = runs + 1
-      local modules: {bridge.ModuleSnapshot} = {}
-      local diagnostics: {bridge.Diagnostic} = {}
-      local binary_observations: {bridge.BinaryProviderObservation} = {}
-      local checked_consumer = false
-      for index = 1, #request.dirty_modules do
-        local name = request.dirty_modules[index]
-        checked_modules[#checked_modules + 1] = name
-        local module? = find_project(request, name)
-        test.assert(module ~= nil,
-                    "provider-failure analyzer lost a dirty module")
-        if module == nil then raise "dirty provider consumer is missing" end
-
-        local imports: {bridge.Import} = {}
-        if name == "consumer" then
-          checked_consumer = true
-          imports[1] = bridge.Import.new(
-            "vendor", "vendor.binary", false,
-            bridge.SourceLocation.new(module.files[1].filename, 1, 1))
-        end
-        if name == "consumer" and fail_consumer then
-          modules[#modules + 1] = bridge.ModuleSnapshot.new(
-            name,
-            bridge.Provenance.project_source(
-                module.files[1].filename, {module.files[1].filename}),
-            nil, {}, {}, imports, {}, nil, nil)
-          diagnostics[#diagnostics + 1] = bridge.Diagnostic.new(
-            bridge.DiagnosticKind.type_error(),
-            "replacement provider is incompatible",
-            bridge.SourceLocation.new(module.files[1].filename, 1, 1))
-        else
-          local snapshot = project_snapshot(module)
-          modules[#modules + 1] = bridge.ModuleSnapshot.new(
-            snapshot.module_name, snapshot.provenance, snapshot.manifest,
-            snapshot.nodes, snapshot.symbols, imports,
-            snapshot.c_header_dependencies, snapshot.hover_summaries,
-            snapshot.provider_identity)
-        end
-      end
-      if checked_consumer then
-        local provider_identity? = observed_provider_identity(provider_file)
-        modules[#modules + 1] = bridge.ModuleSnapshot.new(
-          "vendor.binary",
-          bridge.Provenance.dynamic_binary(
-            provider_file),
-          bridge.Manifest.new("vendor.binary", "vendor-public", nil),
-          {}, {}, {}, {}, nil, provider_identity)
-        binary_observations[1] = bridge.BinaryProviderObservation.new(
-          "vendor.binary", "dynamic", provider_file, provider_identity)
-      end
-      return bridge.Analysis.new(
-        request.root_module, diagnostics, modules, {},
-        binary_observations, {})
-    end
-  local resolver: project_service.ExternalResolver =
-    function (_config, _projects, requests):
-        {bridge.ExternalResolution}
-      local resolutions: {bridge.ExternalResolution} = {}
-      for index = 1, #requests do
-        resolutions[index] = bridge.ExternalResolution.new(
-          requests[index].module_name,
-          bridge.Provenance.dynamic_binary(
-            provider_file), nil)
-      end
-      return resolutions
-    end
-
-  local service?, service_error? =
-    test_service.load {
-      project_root = root,
-      installed_binary_modules_root = test_paths.sdk_binary_root(),
-      analyzer = analyzer,
-      external_resolver = resolver,
-    }
-  test.assert(service_error == nil and service ~= nil,
-              "provider-failure Application fixture did not load")
-  if service == nil then raise "provider-failure Service is missing" end
-  local app = application.create_with_service(root, service)
-  defer app:close()
-  app:stop_watching_for_testing()
-
-  local initial? = app:snapshot_for_testing()
-  test.assert(initial ~= nil,
-              "provider-failure fixture has no initial snapshot")
-  if initial == nil then raise "provider-failure snapshot is missing" end
-  local initial_consumer? = snapshot_project(initial, "consumer")
-  local initial_unrelated? = snapshot_project(initial, "unrelated")
-  test.assert(initial_consumer ~= nil and
-              project_is_clean(initial_consumer) and
-              initial_unrelated ~= nil and
-              project_is_clean(initial_unrelated) and
-              #initial.dirty_modules == 0,
-              "provider-failure fixture did not start fully clean")
-  test.assert(
-    result_array_length(
-      app:handle(request_for(
-        consumer_filename, 43, "textDocument/foldingRange")),
-      "initial provider consumer folding request") == 1 and
-    result_array_length(
-      app:handle(request_for(
-        unrelated_filename, 44, "textDocument/foldingRange")),
-      "initial unrelated folding request") == 1,
-    "initial semantic View did not contain both clean modules")
-  wait_until(function (): boolean
-    return not app:indexing_metrics().refresh_chain_active
-  end, "initial provider revalidation did not finish")
-
-  local initial_generation = initial.generation
-  local runs_before = runs
-  local checked_before = #checked_modules
-  local metrics_before = app:indexing_metrics()
-  provider_file = second_provider
-  fail_consumer = true
-
-  -- Unchanged read requests do not probe unwatched providers. The next saved
-  -- project refresh revalidates the provider topology, while reads remain
-  -- responsive through the preceding immutable View.
-  app:note_saved_change()
-  test.assert(
-    result_array_length(
-      app:handle(request_for(
-        consumer_filename, 45, "textDocument/foldingRange")),
-      "folding request during provider revalidation") == 1,
-    "provider revalidation did not serve the preceding semantic View")
-  wait_until(function (): boolean
-    return runs == runs_before + 1 and
-           not app:indexing_metrics().refresh_chain_active
-  end, "replacement provider did not finish its dependent recheck")
-
-  local failed? = app:snapshot_for_testing()
-  test.assert(failed ~= nil,
-              "provider failure did not publish a project snapshot")
-  if failed == nil then raise "provider failure snapshot is missing" end
-  local failed_consumer? = snapshot_project(failed, "consumer")
-  local clean_unrelated? = snapshot_project(failed, "unrelated")
-  local failed_metrics = app:indexing_metrics()
-  test.assert(failed.generation == initial_generation and
-              #failed.dirty_modules == 0 and
-              failed_consumer ~= nil and
-              project_is_failed(failed_consumer) and
-              clean_unrelated ~= nil and
-              project_is_clean(clean_unrelated),
-              "same-generation provider failure did not isolate its consumer")
-  test.assert(#checked_modules == checked_before + 1 and
-              checked_modules[#checked_modules] == "consumer",
-              "provider replacement rechecked an unrelated clean module")
-  test.assert(failed_metrics.view_builds == metrics_before.view_builds + 1,
-              "same-generation failed result reused the preceding View")
-
-  local runs_after_failure = runs
-  test.assert(
-    result_array_length(
-      app:handle(request_for(
-        consumer_filename, 46, "textDocument/foldingRange")),
-      "failed provider consumer folding request") == 0,
-    "rebuilt View retained the failed consumer's preceding AST")
-  test.assert(
-    result_array_length(
-      app:handle(request_for(
-        unrelated_filename, 47, "textDocument/foldingRange")),
-      "clean unrelated folding request after provider failure") == 1,
-    "rebuilt View dropped the unrelated clean module")
-  wait_until(function (): boolean
-    return not app:indexing_metrics().refresh_chain_active
-  end, "unchanged failed-provider revalidation did not finish")
-  test.assert(runs == runs_after_failure and
-              app:indexing_metrics().view_builds == failed_metrics.view_builds,
-              "unchanged semantic requests retried the failed revision")
-end
-
 local function ignores_extensionless_temporary_during_active_refresh()
   with_application(function (
       filename: string, analyzer: YieldingAnalyzer,
@@ -2710,9 +2500,6 @@ function test_application_indexing_state_machine(_context: test.Context)
       "failed revision save recovery",
       failed_revision_waits_for_a_saved_change_and_recovers)
     run_indexing_case(
-      "same-generation provider failure View rebuild",
-      rebuilds_view_when_external_recheck_fails_clean_module)
-    run_indexing_case(
       "unchanged View reuse", reuses_view_without_unchanged_refresh)
     run_indexing_case(
       "saved failure repair fallback",
@@ -2919,165 +2706,6 @@ end
 
 function test_application_close_drains_updater_and_readers(_context: test.Context)
   test_runtime.run(close_drains_updater_and_readers)
-end
-
-local record RestorationGate
-  block: boolean
-  started: boolean
-  finished: boolean
-  cancelled: boolean
-  missing: boolean
-end
-
-local function with_restoring_application(missing: boolean,
-    body: function (string, YieldingAnalyzer, RestorationGate, application.Application): ())
-  local root = test_paths.temporary_name()
-  fs.unlink(root)
-  fs.mkdir(root)
-  local source_root = root .. "/src"
-  fs.mkdir(source_root)
-  local filename = source_root .. "/main.titan"
-  fs.write_file(filename,"function answer(): integer\n  return 1\nend\n")
-  defer do
-    if fs.lstat(filename) ~= nil then fs.unlink(filename) end
-    if fs.lstat(source_root) ~= nil then fs.rmdir(source_root) end
-    if fs.lstat(root) ~= nil then fs.rmdir(root) end
-  end
-  local analyzer = YieldingAnalyzer.new(0,false,false,false,false)
-  local gate = RestorationGate.new(true,false,false,false,missing)
-  local app = application.create(root,
-    function (project_root: string,_progress: bridge.ProgressListener?,
-        listener: project_service.SnapshotListener?):
-        (project_service.Service?,project_service.Error?,project_loader.Restoration?)
-      local loaded?,failure? = test_service.load {
-        project_root = project_root,
-        installed_binary_modules_root = test_paths.sdk_binary_root(),
-        analyzer = analyzer:analyze,
-        snapshot_listener = listener,
-      }
-      if loaded == nil then return nil,failure,nil end
-      local restoring = project_loader.restoration(function (): {string}
-        gate.started = true
-        defer gate.finished = true
-        do
-          while gate.block do async.yield() end
-        catch
-          if error is async.CancellationReason then gate.cancelled = true end
-          raise
-        end
-        if gate.missing then return {"main"} end
-        return {}
-      end)
-      return loaded,nil,restoring
-    end)
-  defer do gate.block = false; app:close() end
-  -- Saved changes in this restoration fixture are injected explicitly. Keep
-  -- native hints from starting another epoch before its controlled READY.
-  app.watcher = project_watcher.start(
-    project_watcher.DirectoryScope.new({}, {}),
-    function (_batch: project_watcher.RediscoveryBatch) end)
-  body(filename,analyzer,gate,app)
-end
-
-local function serves_published_features_during_restoration()
-  with_restoring_application(false,function (filename: string,
-      analyzer: YieldingAnalyzer,gate: RestorationGate,app: application.Application)
-    local ready = false
-    app:set_indexing_listener(function (status: indexing_status.Status)
-      if indexing_status.state_name(status.state) == "ready" and not ready then
-        test.assert(not gate.started,"project restoration started before READY")
-        ready = true
-      end
-    end)
-    app:start_indexing()
-    wait_until(function (): boolean return gate.started end,
-      "project restoration did not start after publication")
-    app:stop_watching_for_testing()
-    test.assert(ready and not gate.finished,
-      "READY waited for project restoration")
-    local runs = analyzer.runs
-    test.assert(result_array_length(app:handle(request_for(
-      filename,501,"textDocument/foldingRange")),"folding during restoration") == 1,
-      "published folding rows were unavailable during restoration")
-    assert_result(app:handle(position_request_for(
-      filename,502,"textDocument/definition",1)),"definition during restoration")
-    assert_result(app:handle(position_request_for(
-      filename,503,"textDocument/hover",1)),"hover during restoration")
-    local references = position_request_for(filename,504,"textDocument/references",1)
-    local params = references.params as wire.Object
-    local context: wire.Object = {["includeDeclaration"] = true}
-    params["context"] = context
-    assert_result(app:handle(references),"references during restoration")
-    test.assert(analyzer.runs == runs and not gate.finished,
-      "read-only features waited for restoration or started analysis")
-    local rename = async.run<|dispatcher.SemanticOutcome,value|>(function ():
-        dispatcher.SemanticOutcome
-      return app:handle(request_for(filename,505,"textDocument/rename"))
-    end)
-    timer.yield()
-    test.assert(not rename:status():has_finished(),
-      "rename did not wait for the owned restoration")
-    rename:cancel(async.CancellationReason.simple("cancel waiting rename"))
-    async.join(rename)
-    test.assert(not gate.cancelled and not gate.finished,
-      "request cancellation cancelled application-owned restoration")
-    fs.write_file(filename,"function answer(): integer\n  return 999\nend\n")
-    app:note_saved_change()
-    timer.yield()
-    test.assert(analyzer.runs == runs,
-      "save analysis mutated compiler state before restoration finished")
-    gate.block = false
-    wait_until(function (): boolean
-      return not app:indexing_metrics().refresh_chain_active and analyzer.runs > runs
-    end,"save did not resume after restoration")
-    local snapshot = app:snapshot_for_testing() as project_service.Snapshot
-    test.assert(snapshot.project_modules[1].source_files[1].contents ==
-      "function answer(): integer\n  return 999\nend\n",
-      "save after restoration published stale bytes")
-  end)
-end
-
-function test_application_serves_sql_features_during_background_restoration(
-    _context: test.Context)
-  test_runtime.run(serves_published_features_during_restoration)
-end
-
-local function recovers_missing_restoration_payload()
-  with_restoring_application(true,function (_filename: string,
-      analyzer: YieldingAnalyzer,gate: RestorationGate,app: application.Application)
-    app:start_indexing()
-    wait_until(function (): boolean return gate.started end,
-      "missing-payload restoration did not start")
-    app:stop_watching_for_testing()
-    local before = analyzer.runs
-    gate.block = false
-    wait_until(function (): boolean
-      return analyzer.runs > before and not app:indexing_metrics().refresh_chain_active
-    end,"missing project payload did not schedule ordinary writer recovery")
-    test.assert(gate.finished and not gate.cancelled,
-      "missing-payload restoration was not drained")
-  end)
-end
-
-function test_application_recovers_missing_background_project_payload(
-    _context: test.Context)
-  test_runtime.run(recovers_missing_restoration_payload)
-end
-
-local function closes_blocked_restoration()
-  with_restoring_application(false,function (_filename: string,
-      _analyzer: YieldingAnalyzer,gate: RestorationGate,app: application.Application)
-    app:start_indexing()
-    wait_until(function (): boolean return gate.started end,
-      "shutdown restoration did not start")
-    app:close()
-    test.assert(gate.finished and gate.cancelled,
-      "shutdown did not cancel and drain project restoration before closing")
-  end)
-end
-
-function test_application_closes_blocked_background_restoration(_context: test.Context)
-  test_runtime.run(closes_blocked_restoration)
 end
 
 function test_application_native_windows_watch_paths(_context: test.Context)
@@ -4056,7 +3684,7 @@ local function InputAnalyzer:analyze(
       end
     end
   end
-  return bridge.Analysis.new(request.root_module, diagnostics, modules, {}, {}, {})
+  return bridge.Analysis.new(request.root_module, diagnostics, modules, {})
 end
 
 local function with_input_application(
@@ -4085,14 +3713,14 @@ local function with_input_application(
     function (project_root: string,
               _progress_listener: bridge.ProgressListener?,
               snapshot_listener: project_service.SnapshotListener?):
-        (project_service.Service?, project_service.Error?, project_loader.Restoration?)
+        (project_service.Service?, project_service.Error?)
       local loaded?, failure? = test_service.load {
         project_root = project_root,
         installed_binary_modules_root = test_paths.sdk_binary_root(),
         analyzer = analyzer:analyze,
         snapshot_listener = snapshot_listener,
       }
-      return loaded, failure, nil
+      return loaded, failure
     end)
   defer app:close()
   body(root, source_root, analyzer, app)
@@ -4311,8 +3939,8 @@ local function replay_after_superseding_first_warm_pass(root: string,
   local replacement: application.Application? = nil
   local app = application.create(root, function (directory: string,
       progress: bridge.ProgressListener?, listener: project_service.SnapshotListener?):
-      (project_service.Service?, project_service.Error?, project_loader.Restoration?)
-    local loaded?, failure?, restoration? =
+      (project_service.Service?, project_service.Error?)
+    local loaded?, failure? =
       project_loader.load(directory, progress, listener)
     if loaded ~= nil then
       local current = replacement
@@ -4320,7 +3948,7 @@ local function replay_after_superseding_first_warm_pass(root: string,
       fs.write_file(filename, NEXT_DIAGNOSTIC_SOURCE)
       current:note_saved_change()
     end
-    return loaded, failure, restoration
+    return loaded, failure
   end)
   replacement = app
   defer app:close()
@@ -4407,7 +4035,7 @@ function test_application_diagnostic_replay_rechecks_epoch_after_store_wait(
   end)
 end
 
-function test_application_first_publication_revokes_retained_hover_from_another_configuration(
+function test_application_configuration_change_revokes_retained_hover(
     _: test.Context)
   test_runtime.run(function ()
     local root = test_paths.canonical_path(test_paths.temporary_name())
@@ -4436,35 +4064,27 @@ function test_application_first_publication_revokes_retained_hover_from_another_
     test.assert(first ~= nil and cold_error == nil, "the warm fixture did not publish its original view")
     old:close()
 
-    local flipped = false
     local entered = false
     local proceed = false
     local replacement = application.create(root, function (directory: string,
         progress: bridge.ProgressListener?, listener: project_service.SnapshotListener?):
-        (project_service.Service?, project_service.Error?, project_loader.Restoration?)
-      local loaded?, failure?, restoration? = project_loader.load(directory, progress,
-        function (snapshot: project_service.Snapshot)
-          if listener ~= nil then listener(snapshot) end
-          -- Swap the source roots after watcher registration and before the
-          -- real startup rescan, leaving the original SQL publication intact.
-          if not flipped then
-            flipped = true
-            fs.write_file(configfile, configuration("second"))
-          end
-        end)
+        (project_service.Service?, project_service.Error?)
+      local loaded?, failure? = project_loader.load(directory, progress, listener)
       if loaded ~= nil then
         local hooks = loaded.publication_hooks
         loaded:set_publication_hooks(project_service.PublicationHooks(
           function (snapshot: project_service.Snapshot): boolean
             if not entered then
               entered = true
+              -- The scan behind this publication saw the original roots.
+              fs.write_file(configfile, configuration("second"))
               wait_until(function (): boolean return proceed end,
                 "startup fixture did not release the publication")
             end
             return hooks.prepare(snapshot)
           end, hooks.publish, hooks.committed))
       end
-      return loaded, failure, restoration
+      return loaded, failure
     end)
     defer do
       proceed = true
@@ -4478,7 +4098,7 @@ function test_application_first_publication_revokes_retained_hover_from_another_
       lsp.OpenDocument(lsp.TextDocument(uri, filename), 1, overlay)))
     replacement:start_indexing()
     wait_until(function (): boolean return entered end, "replacement did not reach its first publication")
-    test.assert(replacement.completed_view == nil and flipped)
+    test.assert(replacement.completed_view == nil)
     local caret = source_text.Position(1, #"function answer(): integer return dep.")
     local request = dispatcher.CompletionRequest(
       dispatcher.RequestId.integer_id(670),
@@ -4497,15 +4117,17 @@ function test_application_first_publication_revokes_retained_hover_from_another_
     proceed = true
     wait_until(function (): boolean return replacement.completed_view ~= nil end,
       "the new first view never published")
+    replacement:note_saved_change()
+    wait_until(function (): boolean
+      return (replacement.completed_view as application.View).configuration ~= first.configuration
+    end, "the changed configuration was never published")
     local published = replacement.completed_view as application.View
     test.assert(published.published_generation > first.published_generation,
       "the changing configuration did not advance the saved generation")
-    test.assert(published.configuration ~= first.configuration,
-      "the new first view kept the old configuration")
     case replacement:handle(position_request_for(filename, 672, "textDocument/hover", 7))
     when result(value) then
       test.assert(strings.find(wire.encode(value), "oldValue", 1, true) == nil,
-        "stale startup hover survived the first new publication: " .. wire.encode(value))
+        "a hover from the old configuration survived the change: " .. wire.encode(value))
     when failure{message} then raise message
     end
   end)

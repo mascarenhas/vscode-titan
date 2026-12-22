@@ -10,11 +10,12 @@ test("explicit SDK overrides PATH without invoking a compiler", () => {
 
 test("PATH compiler reports its SDK independently of Lua and probe overrides", () => {
   const environment = { PATH: "/selected/bin", TITAN_PREFIX: "", TITAN_ROOT: "/wrong",
-    LUA_PATH: "/wrong", LUA_CPATH_5_5: "/wrong", LUA_INIT_5_5: "wrong", TITAN_PATH_0_6: "/wrong", CC: "cc" };
+    LUA_PATH: "/wrong", LUA_CPATH_5_5: "/wrong", LUA_INIT_5_5: "wrong", TITAN_PATH_0_7: "/wrong",
+    TITAN_PATH_0_6: "/wrong", TITAN_PATH: "/wrong", CC: "clang" };
   const prefix = resolveTitanSdk({ platform: "linux", environment, run(command, args, options) {
     assert.equal(command, "titanc");
     assert.deepEqual(args, ["--print-root"]);
-    assert.deepEqual(options.env, { PATH: "/selected/bin", CC: "cc" });
+    assert.deepEqual(options.env, { PATH: "/selected/bin", CC: "clang" });
     assert.equal(options.shell, false);
     return { status: 0, stdout: "/actual/sdk with spaces\n" };
   } });
@@ -50,41 +51,24 @@ test("discovery failures are actionable and malformed output is rejected", () =>
   for (const stdout of ["", "relative\n", "/sdk\nnoise\n", "/sdk\0\n"]) {
     assert.throws(() => resolveTitanSdk({ platform: "linux", environment, run: () => ({ status: 0, stdout }) }), /one absolute/);
   }
-  assert.deepEqual(compilerDiscoveryEnvironment({ Path: "selected", tItAn_RoOt: "wrong", tItAn_PaTh_0_6: "wrong" }), { Path: "selected" });
+  assert.deepEqual(compilerDiscoveryEnvironment({ Path: "selected", tItAn_RoOt: "wrong", tItAn_PaTh_0_7: "wrong" }), { Path: "selected" });
 });
 
-test("Titan 0.6 release discovery falls back after the renamed option is rejected", () => {
-  const calls = [];
-  const prefix = resolveTitanSdk({ platform: "linux", environment: {}, run(command, args) {
-    calls.push([command, ...args]);
-    if (args[0] === "--print-root") {
-      return { status: 1, stderr: "Usage: titan [--print-prefix]\n\nError: unknown option '--print-root'\n" };
-    }
-    return { status: 0, stdout: "/release/sdk\n" };
-  } });
-  assert.equal(prefix, "/release/sdk");
-  assert.deepEqual(calls, [["titanc", "--print-root"], ["titanc", "--print-prefix"]]);
+test("a rejected root query fails once, naming the required series", () => {
+  for (const platform of ["linux", "win32"]) {
+    let calls = 0;
+    assert.throws(() => resolveTitanSdk({ platform, environment: {},
+      findCompiler: () => "C:\\Titan SDK\\bin\\titanc.exe",
+      run(command, args) {
+        calls += 1;
+        assert.deepEqual(args, ["--print-root"]);
+        return { status: 2, stderr: "titanc: unknown option: --print-root\n" };
+      } }), /unknown option: --print-root.*Titan 0[.]7 SDK/);
+    assert.equal(calls, 1);
+  }
 });
 
-test("Windows release fallback queries the same compiler program", () => {
-  const calls = [];
-  const prefix = resolveTitanSdk({ platform: "win32", environment: {},
-    findCompiler: () => "C:\\Titan SDK\\bin\\titanc.exe",
-    run(command, args, options) {
-      calls.push([command, ...args]);
-      assert.equal(options.shell, false);
-      return args.at(-1) === "--print-root"
-        ? { status: 1, stderr: "Error: unknown option '--print-root'\r\n" }
-        : { status: 0, stdout: "C:\\Titan SDK\r\n" };
-    } });
-  assert.equal(prefix, "C:\\Titan SDK");
-  assert.deepEqual(calls, [
-    ["C:\\Titan SDK\\bin\\titanc.exe", "--print-root"],
-    ["C:\\Titan SDK\\bin\\titanc.exe", "--print-prefix"]
-  ]);
-});
-
-test("root-query startup errors and malformed successes do not invoke the legacy query", () => {
+test("root-query startup errors and malformed successes are reported once", () => {
   for (const result of [
     { error: new Error("ENOENT") },
     { status: 1, stderr: "cannot locate the Titan installation root" },

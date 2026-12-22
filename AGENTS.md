@@ -14,7 +14,7 @@ Also read the matching specialist skill when the work touches it:
 
 - `titan-tester` for Titan tests;
 - `titan-async` for tasks, cancellation, files, watchers, or runtime ownership;
-- `titan-ffi` for `import "lua"`, compiler Lua modules, or C boundaries;
+- `titan-ffi` for `import "lua"` or C boundaries;
 - `titan-pegs` for protocol or source parsers.
 
 Use the repository-local `.agents/skills/vscode-titan-development/SKILL.md` for
@@ -29,16 +29,16 @@ Each fact has one home. Elsewhere, link to it in one line.
 | --- | --- |
 | Happy-path quickstart: VS Code VSIX, standalone CLI, local builds and F5 | `README.md` |
 | VS Code extension usage: VSIX install, editing features, `titan-config.lua`, settings, multi-root/symlink/remote workspaces, logs, `.titan-ls` cache, Windows notes | `docs/vscode-extension.md` |
-| Standalone language server usage: CLI install, compiler discovery, `initializationOptions`, multi-root routing, per-root `compiler_root` and `trustedRoots`, `titan/workspaceStatus`, `omp` setup, probe cache layout | `docs/language-server.md` |
+| Standalone language server usage: CLI install, compiler discovery, `initializationOptions`, multi-root routing, per-root `compiler_root` and `trustedRoots`, `titan/workspaceStatus`, `omp` setup | `docs/language-server.md` |
 | Codex plugin and `titan-lsp-query.mjs` query client | `docs/codex.md` |
 | Implementation book (*Inside `vscode-titan`*): architecture diagram, codebase map, Titan feature showcase matrix, Table of Contents | `docs/index.md` |
 | Ch. 1: Process architecture, multi-root routing (`server.router`), configuration inputs, compiler compatibility, browser analysis, composition path | `docs/server-data-flow.md` |
 | Ch. 2: Framing, JSON-RPC wire/reflect codecs, lifecycle/dispatch, O(1) queues, pre-Task capture, cancellation, outbound requests, stderr logging | `docs/protocol-and-concurrency.md` |
-| Ch. 3: External compiler bridge (`server.compiler_bridge`), cooperative permit, AST traversal, declaration documentation rendering, C FFI, `CompilerIO` proxy isolation | `docs/compiler-bridge.md` |
+| Ch. 3: The compiler bridge (`server.compiler_bridge`): SDK selection, incremental checking, declaration identities, Clang queries, completion, documentation rendering, the `.d.ts` bindings generator | `docs/compiler-bridge.md` |
 | Ch. 4: Discovery, watch filtering, fixed-point refresh (`server.project_service`), SQLite leases/batching, cache compatibility, header provenance, startup revalidation | `docs/sqlite-backend-storage.md` |
 | Ch. 5: Saved-file navigation, hover, folding, diagnostics, multi-part union shorthand rename (`server.semantic_features`), server data-model rules (`#server-data-models`), `server.application` lifecycle | `docs/semantic-features.md` |
 | Ch. 6: Unsaved completion, live hover after completion, TEMP storage and bounds | `docs/completion.md` |
-| Appendix A: Compiler-owned native builds, build profiles, test execution, output trees, paired browser semantic pack, CI, experimental Windows driver | `docs/native-build.md` |
+| Appendix A: Compiler-owned native builds, build profiles, test execution, output trees, browser target pack, CI, experimental Windows driver | `docs/native-build.md` |
 | Appendix B: Native executable line coverage | `docs/coverage.md` |
 | Appendix C: Benchmark scripts, measured conclusions, retired evidence records (`#retired-evidence-records`) | `docs/benchmarks.md` |
 
@@ -58,14 +58,12 @@ Documentation rules:
 - One executable serves every root and every SDK: the router owns the client
   session and starts one worker process per Titan root, and a root's
   `compiler_root` selects what its worker loads, never a different executable.
-- The server build produces one native executable. Its Titan standard library,
-  embedded Lua interpreter, and selected native dependencies are linked through
-  Titan's static-provider path.
-- The Titan compiler is not embedded in that executable. The embedded Lua loads
-  the ordinary compiler Lua modules through `package.path` and
-  `lua.require`.
-- The executable must export the embedded Lua C API so ordinary compiler
-  dependencies loaded through `package.cpath` can bind to that same Lua state.
+- The server build produces one native executable, linked dynamically against
+  the SDK's `titan` and `titan-compiler` libraries. The compiler is never
+  copied into it: `TITAN_ROOT` and `TITAN_PATH_0_7` decide which SDK a worker
+  runs.
+- The only Lua the server runs is the SDK's `.d.ts` bindings generator
+  (`titan-compiler.dts`), loaded with `lua.require`.
 - Stdout is exclusively for LSP framing. Diagnostics and debug logs go to
   stderr.
 - Definition, references, rename, folding and diagnostics use saved disk files.
@@ -74,27 +72,21 @@ Documentation rules:
 - FFI-definition navigation, external-source navigation, and watching external
   source trees remain out of scope.
 - Completion captures sessions, versions, contributors and the committed saved
-  generation before deferred work. Private preparation reads baseline
-  descriptors fenced by that generation without awaiting shared restoration;
-  the compiler permit still serializes Lua state. SQL selection reads only
-  qualified scalar facts. Only the watcher writes saved facts and caches; never
+  generation before deferred work. The compiler permit gives one Task at a time
+  the compiler. SQL selection reads only qualified scalar facts. Only the
+  watcher writes saved facts and caches; never
   promote TEMP data on save.
-- Convert compiler-owned Lua tables into typed Titan records/unions at a narrow
-  boundary. Do not spread untyped `value` maps through the server.
-- Retain declared top-level member/type manifests and exact provenance for
-  project modules. Bodies are transient during checking and SQL extraction;
-  release them after accepted publication. Reuse unchanged modules' SQL facts.
-  External source and binary modules retain manifests/provenance only.
+- Compiler types stay inside `server.compiler_bridge`. The rest of the server
+  sees the bridge's own records.
+- Compiler values belong to the worker that made them and are never persisted.
+  SQLite keeps the facts of unchanged modules, and exact provenance for every
+  project and external module.
 
 ## Toolchain and verification
 
-Titan is not publicly released. Keep its language-server API version at `1`
-until the first public release, and update the compiler and its consumers
-together without incrementing it.
-
 Consume an installed Titan SDK, selected by `TITAN_PREFIX` or by
-`titanc --print-root`, and use its compiler, Lua, modules, headers and
-providers together. Do not bootstrap a compiler or require a Titan checkout in
+`titanc --print-root`, and use its compiler, libraries, headers and Lua
+modules together. Do not bootstrap a compiler or require a Titan checkout in
 consumer builds, and never modify the SDK. Keep the package lockfile checked in
 and use `npm ci`. `docs/native-build.md` owns the build profiles, output rules,
 CI and the release-job requirements.

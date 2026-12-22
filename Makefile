@@ -16,33 +16,23 @@ ifeq ($(strip $(MAKE_VERSION_SUPPORTED)),)
 $(error this Makefile needs GNU Make $(MINIMUM_MAKE_VERSION) or newer, but found $(if $(MAKE_VERSION),GNU Make $(MAKE_VERSION),an unidentified make); on macOS, install GNU Make with "brew install make" and put "$$(brew --prefix make)/libexec/gnubin" first on PATH, as docs/native-build.md describes)
 endif
 
-# Choose a whole-invocation profile for compiler-owned builds.
-# Verification also exercises the ordinary server and disposable packaging.
-VALIDATION_GOALS := verify test server-test server-test-build server-test-objects server-test-run server-test-sharded \
-	server-coverage server-coverage-build server-coverage-run \
-	server-protocol-test completion-protocol-test codex-native-test extension-host-test incremental-build-test install-server-test
-BUILD_PROFILE ?= $(if $(TITAN_BUILD_PROFILE),$(TITAN_BUILD_PROFILE),$(if $(filter $(VALIDATION_GOALS),$(MAKECMDGOALS)),validation,production))
-ifneq ($(BUILD_PROFILE),validation)
-ifneq ($(BUILD_PROFILE),production)
-$(error BUILD_PROFILE must be validation or production)
-endif
-endif
-export BUILD_PROFILE
-# BUILD_PROFILE owns this invocation even if the compiler knob was supplied
-# on Make's command line; children must receive the same project profile.
-override export TITAN_BUILD_PROFILE := $(BUILD_PROFILE)
 SDK_FREE_GOALS := help clean clean-node npm-ci extension-test shard-runner-test plugin-validate
 ifneq ($(strip $(TITAN_PREFIX)),)
 override TITAN_PREFIX := $(abspath $(TITAN_PREFIX))
 else ifneq ($(filter-out $(SDK_FREE_GOALS),$(if $(MAKECMDGOALS),$(MAKECMDGOALS),all)),)
-override TITAN_PREFIX := $(shell node scripts/titan-sdk.mjs --print-prefix)
+override TITAN_PREFIX := $(shell node scripts/titan-sdk.mjs --print-root)
 ifneq ($(.SHELLSTATUS),0)
 $(error cannot select an installed Titan SDK; set TITAN_PREFIX or put titanc on PATH)
 endif
 endif
 TITANC := $(TITAN_PREFIX)/bin/titanc
-TITAN_LUA := $(TITAN_PREFIX)/bin/lua
-TITAN_STANDARD_PROVIDER := $(TITAN_PREFIX)/lib/titan/0.6/titan.a
+# The selected SDK's native target pack and providers. Its sealed build-profile
+# owns every compiler-owned build; the server loads titan.so and
+# titan-compiler.so from this directory at run time.
+TITAN_LIBRARY_DIR := $(TITAN_PREFIX)/lib/titan/0.7
+# LuaRocks installs Titan's license and third-party notices with its rock.
+TITAN_NOTICE_DIR = $(wildcard $(TITAN_PREFIX)/lib/luarocks/rocks-5.5/titan/0.7.*)
+# Only titan-compiler.dts (TypeScript bindings) and LPegLabel load through Lua.
 DEVELOPMENT_LUA_PATH := $(TITAN_PREFIX)/share/lua/5.5/?.lua;$(TITAN_PREFIX)/share/lua/5.5/?/init.lua
 DEVELOPMENT_LUA_CPATH := $(TITAN_PREFIX)/lib/lua/5.5/?.so
 
@@ -60,33 +50,15 @@ override SERVER := $(abspath $(SERVER))
 SERVER_TEST := $(TEST_BUILD_DIR)/server/tests
 SERVER_COVERAGE_BUILD_DIR ?= $(abspath .build/coverage/direct)
 SERVER_COVERAGE_REPORT_DIR ?= $(SERVER_COVERAGE_BUILD_DIR)/report
-SERVER_COVERAGE_GCOV ?= gcov
-SERVER_COVERAGE_GCOVR ?= gcovr
-SERVER_COVERAGE_FORMATS ?=
+SERVER_COVERAGE_FORMATS ?= lcov cobertura
 SERVER_COVERAGE_TIMEOUT ?= 1200
 COMPILER_IO_CLOCK_SOURCE := src/server/compiler_io_clock.c
-COMPILER_IO_PROCESS_FIXTURE := $(NATIVE_BUILD_DIR)/compiler_io_process_fixture
 ROUTER_WORKER_FIXTURE := $(NATIVE_BUILD_DIR)/router_worker_fixture
-EMBEDDED_INTERFACES_GENERATOR := scripts/generate-embedded-interfaces.lua
-EMBEDDED_INTERFACES_SOURCE := $(NATIVE_BUILD_DIR)/embedded_interfaces_native.c
 HOST_OS := $(shell uname -s)
 HOST_ARCH := $(shell uname -m)
-CC ?= cc
-AR ?= ar
-RANLIB ?= ranlib
-export CC AR RANLIB CCACHE_DISABLE
-OPENSSL_PKG_CONFIG ?= pkg-config
-CCACHE_DISABLE ?= 1
-NATIVE_OPTFLAGS := $(if $(filter validation,$(BUILD_PROFILE)),-O0 -fno-lto,-O3)
-ifeq ($(BUILD_PROFILE),production)
-ifeq ($(HOST_OS),Linux)
-NATIVE_OPTFLAGS += -flto=auto -ffat-lto-objects
-endif
-endif
 INSTALL_PREFIX ?= /usr/local
 
 ifeq ($(HOST_OS),Linux)
-EXPORT_LUA_LDFLAGS := -Wl,-E
 ifeq ($(HOST_ARCH),x86_64)
 DEFAULT_VSIX_TARGET := linux-x64
 else ifeq ($(HOST_ARCH),aarch64)
@@ -97,7 +69,6 @@ else ifeq ($(HOST_ARCH),armv7l)
 DEFAULT_VSIX_TARGET := linux-armhf
 endif
 else ifeq ($(HOST_OS),Darwin)
-EXPORT_LUA_LDFLAGS := -Wl,-export_dynamic
 ifeq ($(HOST_ARCH),x86_64)
 DEFAULT_VSIX_TARGET := darwin-x64
 else ifeq ($(HOST_ARCH),arm64)
@@ -127,66 +98,30 @@ VSIX := $(VSIX_DIR)/titan-$(VSIX_TARGET).vsix
 	plugin-validate verify inspect-vsix install-server install-server-test install-vsix clean clean-node
 
 # titanc owns module discovery, certification, scheduling and final outputs.
+# The SDK is selected only through TITAN_ROOT; ambient provider paths, targets
+# and Lua paths must not redirect a compiler invocation. titanc never reuses a
+# certified link while ambient linker search variables are set, and these
+# links need none of them.
 shell_quote = '$(subst ','"'"',$(1))'
-COMPILER_ENV = env -u LUA_PATH -u LUA_CPATH -u LUA_PATH_5_5 -u LUA_CPATH_5_5 -u TITAN_SOURCE_PATH \
-	TITAN_ROOT=$(call shell_quote,$(TITAN_PREFIX)) \
-	TITAN_PREFIX=$(call shell_quote,$(BUILD_ROOT)/compiler-cache) \
-	TITAN_PATH_0_6=$(call shell_quote,$(TITAN_PREFIX)/lib/titan/0.6) \
-	TITAN_PATH=$(call shell_quote,$(TITAN_PREFIX)/lib/titan/0.6)
+COMPILER_ENV = env -u LUA_PATH -u LUA_CPATH -u LUA_PATH_5_5 -u LUA_CPATH_5_5 \
+	-u TITAN_PREFIX -u TITAN_PATH -u TITAN_PATH_0_6 -u TITAN_PATH_0_7 -u TITAN_TARGET -u TITAN_TARGET_PACK \
+	-u LIBRARY_PATH -u COMPILER_PATH -u LD_RUN_PATH -u GCC_EXEC_PREFIX \
+	TITAN_ROOT=$(call shell_quote,$(TITAN_PREFIX))
 TITAN_FLAGS ?=
-TITAN_COMPILE_OPTIONS = --source-first --incremental --static \
-	-I $(call shell_quote,$(abspath src/server)) \
-	$(foreach flag,$(OPENSSL_CPPFLAGS),--cflag=$(call shell_quote,$(flag)))
+TITAN_COMPILE_OPTIONS = --source-first --incremental -I $(call shell_quote,$(abspath src/server))
 TITAN_COMPILE_FLAGS = $(TITAN_FLAGS) --tree $(call shell_quote,$(SOURCE_ROOT)) $(TITAN_COMPILE_OPTIONS)
-TITAN_LINK_FLAGS = --ldflag=$(call shell_quote,$(EXPORT_LUA_LDFLAGS)) \
-	--ldflag=$(call shell_quote,$(TITAN_STANDARD_PROVIDER)) \
-	$(foreach flag,$(OPENSSL_LDFLAGS),--ldflag=$(call shell_quote,$(flag))) \
-	--c-source $(call shell_quote,$(COMPILER_IO_CLOCK_SOURCE)) \
-	--c-source $(call shell_quote,$(EMBEDDED_INTERFACES_SOURCE))
-# Tests load compiler Lua dependencies outside the SDK's bin directory.
-# Ask its Lua executable for its own relocatable paths, as Titan's test harness
-# does. Ambient Titan paths must not replace that selected SDK at execution.
-TEST_ENV = env -u TITAN_PATH_0_6 -u TITAN_PATH \
+TITAN_LINK_FLAGS = --c-source $(call shell_quote,$(COMPILER_IO_CLOCK_SOURCE))
+# titanc and the server locate Clang and LLD themselves (TITAN_CLANG and
+# TITAN_LLD, otherwise PATH); Make passes no C compiler or flags.
+# The linked server, its tests and fixtures load titan.so and titan-compiler.so
+# from the selected SDK at run time; the language server reads the TypeScript
+# bindings generator through its own Lua paths.
+RUNTIME_ENV = env -u TITAN_PREFIX -u TITAN_PATH -u TITAN_PATH_0_6 \
 	TITAN_ROOT=$(call shell_quote,$(TITAN_PREFIX)) \
-	TITAN_PREFIX=$(call shell_quote,$(BUILD_ROOT)/compiler-cache) \
-	TITAN_COMPILER_IO_PROCESS_FIXTURE=$(call shell_quote,$(COMPILER_IO_PROCESS_FIXTURE)) \
-	TITAN_ROUTER_WORKER_FIXTURE=$(call shell_quote,$(ROUTER_WORKER_FIXTURE)) \
-	CCACHE_DISABLE=$(call shell_quote,$(CCACHE_DISABLE)) \
-	LUA_PATH_5_5="$$( $(call shell_quote,$(TITAN_LUA)) -E -e 'io.write(package.path)' )" \
-	LUA_CPATH_5_5="$$( $(call shell_quote,$(TITAN_LUA)) -E -e 'io.write(package.cpath)' )"
-
-# The server selects its workspace probe cache; TITAN_PREFIX here selects the SDK.
-SERVER_TEST_ENV = env -u TITAN_PREFIX -u TITAN_PATH_0_6 -u TITAN_PATH -u TITAN_SOURCE_PATH \
-	CC=$(call shell_quote,$(CC)) CCACHE_DISABLE=$(call shell_quote,$(CCACHE_DISABLE)) \
-	TITAN_EXTRA_CPPFLAGS=$(call shell_quote,$(strip $(TITAN_EXTRA_CPPFLAGS) $(OPENSSL_CPPFLAGS))) \
-	TITAN_ROOT=$(call shell_quote,$(TITAN_PREFIX)) \
-	TITAN_ROUTER_WORKER_FIXTURE=$(call shell_quote,$(ROUTER_WORKER_FIXTURE)) \
+	TITAN_PATH_0_7=$(call shell_quote,$(TITAN_LIBRARY_DIR)) \
 	TITAN_LS_LUA_PATH=$(call shell_quote,$(DEVELOPMENT_LUA_PATH)) \
-	TITAN_LS_LUA_CPATH=$(call shell_quote,$(DEVELOPMENT_LUA_CPATH))
-
-# Keep housekeeping and JavaScript-only goals usable without a native SDK.
-NON_NATIVE_GOALS := help clean clean-node npm-ci extension extension-test shard-runner-test incremental-build-test plugin-validate inspect-vsix server-test-run server-coverage-run
-ifneq ($(filter-out $(NON_NATIVE_GOALS),$(if $(MAKECMDGOALS),$(MAKECMDGOALS),all)),)
-# Titan installs OpenSSL headers only for its bundled provider. System-provider
-# static consumers repeat the ordered pkg-config inputs after the archive.
-OPENSSL_MODE := $(if $(wildcard $(TITAN_PREFIX)/include/openssl),bundled,system)
-ifneq ($(wildcard $(TITANC)),)
-ifeq ($(OPENSSL_MODE),system)
-OPENSSL_READY := $(shell $(OPENSSL_PKG_CONFIG) --atleast-version=3.0.0 openssl && echo ready)
-ifneq ($(OPENSSL_READY),ready)
-$(error system OpenSSL >= 3.0 development files and pkg-config are required for this Titan SDK)
-endif
-OPENSSL_CPPFLAGS := $(shell $(OPENSSL_PKG_CONFIG) --cflags openssl || echo __titan_openssl_query_failed__)
-OPENSSL_LDFLAGS := $(shell $(OPENSSL_PKG_CONFIG) --libs openssl || echo __titan_openssl_query_failed__)
-ifneq ($(filter __titan_openssl_query_failed__,$(OPENSSL_CPPFLAGS) $(OPENSSL_LDFLAGS)),)
-$(error cannot query system OpenSSL compiler/linker inputs with $(OPENSSL_PKG_CONFIG))
-endif
-ifeq ($(strip $(OPENSSL_LDFLAGS)),)
-$(error pkg-config returned no system OpenSSL libraries)
-endif
-endif
-endif
-endif
+	TITAN_LS_LUA_CPATH=$(call shell_quote,$(DEVELOPMENT_LUA_CPATH)) \
+	TITAN_ROUTER_WORKER_FIXTURE=$(call shell_quote,$(ROUTER_WORKER_FIXTURE))
 
 all: server extension
 
@@ -217,7 +152,7 @@ help:
 	@echo ""
 	@echo "  Coverage:"
 	@echo "    server-coverage          build and run native tests with Titan line coverage"
-	@echo "    server-coverage-build    build an isolated covered native aggregate (GCC 14+)"
+	@echo "    server-coverage-build    build an isolated covered native aggregate"
 	@echo "    server-coverage-run      run the covered aggregate and generate its reports"
 	@echo ""
 	@echo "  Inspect and install:"
@@ -250,45 +185,24 @@ node_modules/.package-lock.json: package.json package-lock.json
 
 server: $(SERVER)
 
-$(COMPILER_IO_PROCESS_FIXTURE): test/fixtures/compiler-io-process.c
-	@mkdir -p "$(dir $(COMPILER_IO_PROCESS_FIXTURE))"
-	CCACHE_DISABLE="$(CCACHE_DISABLE)" $(CC) -std=c99 $(NATIVE_OPTFLAGS) $(TITAN_EXTRA_CFLAGS) \
-		-Wall -Wextra -Werror "$<" $(TITAN_EXTRA_LDFLAGS) -o "$@"
-
-$(TITAN_STANDARD_PROVIDER): | $(TITANC)
-	@test -f "$@" || { \
-		echo "Titan standard provider not found at $@" >&2; \
-		exit 1; \
-	}
-
-# Equal generated bytes still need to acknowledge successfully checked inputs.
-$(EMBEDDED_INTERFACES_SOURCE): $(EMBEDDED_INTERFACES_GENERATOR) scripts/standard-interface-inventory.lua $(TITAN_STANDARD_PROVIDER)
-	@mkdir -p "$(dir $(EMBEDDED_INTERFACES_SOURCE))"
-	CCACHE_DISABLE="$(CCACHE_DISABLE)" CC="$(CC)" \
-		TITAN_ROOT="$(TITAN_PREFIX)" \
-		LUA_PATH="$(DEVELOPMENT_LUA_PATH)" \
-		LUA_CPATH="$(DEVELOPMENT_LUA_CPATH)" \
-		"$(TITAN_LUA)" "$(EMBEDDED_INTERFACES_GENERATOR)" \
-		"$(TITAN_STANDARD_PROVIDER)" "$@"
-	@touch "$@"
 
 server-objects: | $(TITANC)
-	+$(COMPILER_ENV) $(call shell_quote,$(TITANC)) $(TITAN_COMPILE_FLAGS) \
+	$(COMPILER_ENV) $(call shell_quote,$(TITANC)) $(TITAN_COMPILE_FLAGS) \
 		--output $(call shell_quote,$(SERVER_BUILD_DIR)) -c titan_language_server
 
 $(SERVER): server-build
 
 .PHONY: server-build
-server-build: $(EMBEDDED_INTERFACES_SOURCE) | $(TITANC)
-	+$(COMPILER_ENV) $(call shell_quote,$(TITANC)) $(TITAN_COMPILE_FLAGS) \
+server-build: | $(TITANC)
+	$(COMPILER_ENV) $(call shell_quote,$(TITANC)) $(TITAN_COMPILE_FLAGS) \
 		--output $(call shell_quote,$(SERVER_BUILD_DIR)) --exe $(call shell_quote,$(SERVER)) \
 		$(TITAN_LINK_FLAGS) titan_language_server
 
 # Like the server, let Titan own incremental products in a private output tree.
 # It always imports this checkout, not an application's SOURCE_ROOT override.
 .PHONY: $(ROUTER_WORKER_FIXTURE)
-$(ROUTER_WORKER_FIXTURE): $(EMBEDDED_INTERFACES_SOURCE) | $(TITANC)
-	+$(COMPILER_ENV) $(call shell_quote,$(TITANC)) $(TITAN_FLAGS) \
+$(ROUTER_WORKER_FIXTURE): | $(TITANC)
+	$(COMPILER_ENV) $(call shell_quote,$(TITANC)) $(TITAN_FLAGS) \
 		--tree $(call shell_quote,$(abspath src);$(abspath test/fixtures)) $(TITAN_COMPILE_OPTIONS) \
 		--output $(call shell_quote,$(BUILD_ROOT)/router-worker) \
 		--exe $(call shell_quote,$(ROUTER_WORKER_FIXTURE)) $(TITAN_LINK_FLAGS) router_worker_fixture
@@ -297,32 +211,28 @@ server-test: server-test-build
 	+$(MAKE) server-test-run
 
 server-test-objects: | $(TITANC)
-	+$(COMPILER_ENV) $(call shell_quote,$(TITANC)) $(TITAN_COMPILE_FLAGS) \
+	$(COMPILER_ENV) $(call shell_quote,$(TITANC)) $(TITAN_COMPILE_FLAGS) \
 		--output $(call shell_quote,$(TEST_BUILD_DIR)) --test -c server.tests
 
-server-test-build: $(EMBEDDED_INTERFACES_SOURCE) $(COMPILER_IO_PROCESS_FIXTURE) $(ROUTER_WORKER_FIXTURE) | $(TITANC)
-	+$(COMPILER_ENV) $(call shell_quote,$(TITANC)) $(TITAN_COMPILE_FLAGS) \
+server-test-build: $(ROUTER_WORKER_FIXTURE) | $(TITANC)
+	$(COMPILER_ENV) $(call shell_quote,$(TITANC)) $(TITAN_COMPILE_FLAGS) \
 		--output $(call shell_quote,$(TEST_BUILD_DIR)) --exe $(call shell_quote,$(SERVER_TEST)) \
 		--test --no-uv-bootstrap $(TITAN_LINK_FLAGS) server.tests
 
 server-test-run:
-	$(TEST_ENV) $(call shell_quote,$(SERVER_TEST))
+	$(RUNTIME_ENV) $(call shell_quote,$(SERVER_TEST))
 
 server-test-sharded: server-test-build
-	$(TEST_ENV) node scripts/run-server-tests.mjs $(call shell_quote,$(SERVER_TEST))
+	$(RUNTIME_ENV) node scripts/run-server-tests.mjs $(call shell_quote,$(SERVER_TEST))
 
-# Coverage uses a separate source tree; the test executable resets and reports
-# its own counters through the compiler's embedded coverage inventory.
-server-coverage-build: $(EMBEDDED_INTERFACES_SOURCE) $(COMPILER_IO_PROCESS_FIXTURE) $(ROUTER_WORKER_FIXTURE)
-	+$(COMPILER_ENV) node scripts/server-coverage.mjs build \
+# Coverage uses a separate source tree; titanc's built-in line counters write
+# their reports when the covered test executable exits successfully.
+server-coverage-build: $(ROUTER_WORKER_FIXTURE)
+	$(COMPILER_ENV) node scripts/server-coverage.mjs build \
 		--prefix $(call shell_quote,$(TITAN_PREFIX)) \
 		--build-dir $(call shell_quote,$(abspath $(SERVER_COVERAGE_BUILD_DIR))) \
 		--native-dir $(call shell_quote,$(NATIVE_BUILD_DIR)) \
-		--cc $(call shell_quote,$(CC)) --gcov $(call shell_quote,$(SERVER_COVERAGE_GCOV)) \
 		--report-dir $(call shell_quote,$(abspath $(SERVER_COVERAGE_REPORT_DIR))) \
-		--gcovr $(call shell_quote,$(SERVER_COVERAGE_GCOVR)) \
-		$(foreach flag,$(OPENSSL_CPPFLAGS),--cflag $(call shell_quote,$(flag))) \
-		$(foreach flag,$(OPENSSL_LDFLAGS),--ldflag $(call shell_quote,$(flag))) \
 		$(foreach format,$(SERVER_COVERAGE_FORMATS),--format $(call shell_quote,$(format)))
 
 server-coverage-run:
@@ -340,16 +250,16 @@ incremental-build-test:
 	node scripts/test-incremental-build.mjs --prefix $(call shell_quote,$(TITAN_PREFIX))
 
 server-protocol-test: $(SERVER) $(ROUTER_WORKER_FIXTURE) completion-protocol-test
-	$(SERVER_TEST_ENV) node --test scripts/browser-analysis-fixture.test.mjs
-	$(SERVER_TEST_ENV) node scripts/test-server-protocol.mjs "$(SERVER)"
-	$(SERVER_TEST_ENV) node scripts/test-workspace-cache.mjs "$(SERVER)"
-	$(SERVER_TEST_ENV) node scripts/test-multi-root.mjs "$(SERVER)"
+	$(RUNTIME_ENV) node --test scripts/browser-analysis-fixture.test.mjs
+	$(RUNTIME_ENV) node scripts/test-server-protocol.mjs "$(SERVER)"
+	$(RUNTIME_ENV) node scripts/test-workspace-cache.mjs "$(SERVER)"
+	$(RUNTIME_ENV) node scripts/test-multi-root.mjs "$(SERVER)"
 
 completion-protocol-test: $(SERVER)
-	$(SERVER_TEST_ENV) node scripts/test-completion-protocol.mjs "$(SERVER)"
+	$(RUNTIME_ENV) node scripts/test-completion-protocol.mjs "$(SERVER)"
 
 codex-native-test: $(SERVER)
-	$(SERVER_TEST_ENV) node scripts/test-codex-native.mjs "$(SERVER)"
+	$(RUNTIME_ENV) node scripts/test-codex-native.mjs "$(SERVER)"
 
 extension: npm-ci | $(TITANC)
 	TITAN_PREFIX=$(call shell_quote,$(TITAN_PREFIX)) npm run compile
@@ -415,22 +325,25 @@ verify: test extension-host-test package inspect-server plugin-validate install-
 	$(MAKE) inspect-vsix
 
 inspect-vsix:
-	TITAN_PREFIX="$(TITAN_PREFIX)" \
-		OPENSSL_PKG_CONFIG=$(call shell_quote,$(OPENSSL_PKG_CONFIG)) \
+	TITAN_PREFIX=$(call shell_quote,$(TITAN_PREFIX)) \
 		./scripts/inspect-vsix.sh "$(VSIX)" "$(VSIX_TARGET)"
 
 install-server: $(SERVER)
+	@test "$(words $(TITAN_NOTICE_DIR))" = 1 || { \
+		echo "expected one installed titan 0.7 rock under $(TITAN_PREFIX)/lib/luarocks/rocks-5.5/titan, found: $(TITAN_NOTICE_DIR)" >&2; \
+		exit 1; \
+	}
 	install -d "$(DESTDIR)$(INSTALL_PREFIX)/bin"
 	install -m 0755 "$(SERVER)" \
 		"$(DESTDIR)$(INSTALL_PREFIX)/bin/titan-language-server"
 	install -d "$(DESTDIR)$(INSTALL_PREFIX)/share/doc/titan-language-server/LICENSES"
 	install -m 0644 LICENSE \
 		"$(DESTDIR)$(INSTALL_PREFIX)/share/doc/titan-language-server/LICENSE"
-	install -m 0644 "$(TITAN_PREFIX)/share/titan/LICENSE" \
+	install -m 0644 "$(TITAN_NOTICE_DIR)/LICENSE" \
 		"$(DESTDIR)$(INSTALL_PREFIX)/share/doc/titan-language-server/Titan-LICENSE"
-	install -m 0644 "$(TITAN_PREFIX)/share/titan/THIRD_PARTY_NOTICES.md" \
+	install -m 0644 "$(TITAN_NOTICE_DIR)/THIRD_PARTY_NOTICES.md" \
 		"$(DESTDIR)$(INSTALL_PREFIX)/share/doc/titan-language-server/THIRD_PARTY_NOTICES.md"
-	install -m 0644 "$(TITAN_PREFIX)"/share/titan/LICENSES/* \
+	install -m 0644 "$(TITAN_NOTICE_DIR)"/LICENSES/* \
 		"$(DESTDIR)$(INSTALL_PREFIX)/share/doc/titan-language-server/LICENSES/"
 
 install-server-test: $(SERVER)

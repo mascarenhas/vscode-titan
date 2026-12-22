@@ -9,20 +9,17 @@ fi
 vsix=$1
 target=$2
 repository_root=$(CDPATH= cd "$(dirname "$0")/.." && pwd -P)
-titan_prefix=$(node "$repository_root/scripts/titan-sdk.mjs" --print-prefix)
-bundled_openssl=0
-if [[ -L "$titan_prefix/include/openssl" ||
-      ( -e "$titan_prefix/include/openssl" && ! -d "$titan_prefix/include/openssl" ) ]]; then
-  echo "selected Titan SDK OpenSSL headers must be a regular directory" >&2
-  exit 1
-fi
-if [[ -d "$titan_prefix/include/openssl" ]]; then
-  bundled_openssl=1
-fi
+titan_prefix=$(node "$repository_root/scripts/titan-sdk.mjs" --print-root)
 if [[ ! -f "$vsix" ]]; then
   echo "VSIX is missing: $vsix" >&2
   exit 1
 fi
+notice_dirs=("$titan_prefix"/lib/luarocks/rocks-5.5/titan/0.7.*)
+if [[ ${#notice_dirs[@]} -ne 1 || ! -d "${notice_dirs[0]}" ]]; then
+  echo "expected one installed titan 0.7 rock in $titan_prefix" >&2
+  exit 1
+fi
+titan_notices=${notice_dirs[0]}
 
 unzip -tqq "$vsix"
 contents=$(unzip -Z1 "$vsix")
@@ -33,6 +30,7 @@ if [[ -n "$(LC_ALL=C sort <<<"$contents" | uniq -d)" ]] ||
   exit 1
 fi
 
+payload=extension/dist/titan
 for required in \
   extension/bin/titan-language-server \
   extension/dist/extension.js \
@@ -45,77 +43,34 @@ for required in \
   extension/dist/notices/titan/LICENSE \
   extension/dist/notices/titan/THIRD_PARTY_NOTICES.md \
   extension/dist/notices/titan/LICENSES/libuv-LICENSE \
-  extension/dist/notices/titan/LICENSES/libuv-LICENSE-extra \
-  extension/dist/notices/titan/LICENSES/libuv-tree-LICENSE \
-  extension/dist/notices/titan/LICENSES/libuv-inet-LICENSE \
+  extension/dist/notices/titan/LICENSES/llhttp-LICENSE \
+  extension/dist/notices/titan/LICENSES/sqlite3-LICENSE \
   extension/dist/notices/titan/LICENSES/openssl-LICENSE \
-  extension/dist/notices/titan/LICENSES/go-LICENSE \
-  extension/dist/notices/titan/LICENSES/lpeg-LICENSE \
-  extension/dist/notices/titan/LICENSES/lpeg-patterns-LICENSE \
   extension/dist/notices/titan/LICENSES/lpeglabel-LICENSE \
   extension/dist/notices/titan/LICENSES/lua-LICENSE \
-  extension/dist/notices/titan/LICENSES/ta-regex-LICENSE \
-  extension/dist/notices/titan/LICENSES/sqlite3-LICENSE \
-  extension/dist/notices/titan/LICENSES/uwasi-LICENSE \
-  extension/dist/notices/lua/argparse/LICENSE \
-  extension/dist/notices/lua/inspect/LICENSE \
   extension/dist/notices/lua/lpeglabel/LICENSE \
-  extension/dist/notices/lua/luafilesystem/LICENSE.html \
   extension/dist/notices/javascript/semver/LICENSE \
   extension/dist/notices/javascript/vscode-languageclient/License.txt \
-  extension/dist/titan/share/lua/5.5/c-parser/cdriver.lua \
-  extension/dist/titan/share/lua/5.5/inspect.lua \
-  extension/dist/titan/share/lua/5.5/relabel.lua \
-  extension/dist/titan/share/lua/5.5/titan-compiler/driver.lua \
-  extension/dist/titan/share/lua/5.5/titan-compiler/maybe3.lua \
-  extension/dist/titan/share/lua/5.5/titan-compiler/path.lua \
-  extension/dist/titan/share/lua/5.5/titan-compiler/source_selection.lua \
-  extension/dist/titan/share/lua/5.5/titan-compiler/documentation.lua \
-  extension/dist/titan/share/lua/5.5/titan-compiler/completion.lua \
-  extension/dist/titan/share/lua/5.5/titan-compiler/checker/completion.lua \
-  extension/dist/titan/share/lua/5.5/titan-compiler/version.lua \
-  extension/dist/titan/lib/lua/5.5/lfs.so \
-  extension/dist/titan/lib/lua/5.5/lpeglabel.so \
-  extension/dist/titan/lib/lua/5.5/luv.so \
-  extension/dist/titan/lib/titan-browser/0.6/absent-modules \
-  extension/dist/titan/lib/titan-browser/0.6/analysis-target \
-  extension/dist/titan/lib/titan-browser/0.6/titan.a \
-  extension/dist/titan/include/titan.h \
-  extension/dist/titan/include/titan/ffi.h \
-  extension/dist/titan/include/minicoro.h \
-  extension/dist/titan/include/llhttp.h \
-  extension/dist/titan/include/sqlite3.h \
-  extension/dist/titan/include/uv.h \
-  extension/dist/titan/include/lua.h \
-  extension/dist/titan/src/lua-5.5.1/lobject.h \
-  extension/dist/titan/src/lua-5.5.1/luaconf.h; do
+  "$payload/lib/titan/0.7/target.tpk" \
+  "$payload/lib/titan/0.7/build-profile" \
+  "$payload/lib/titan/0.7/titan.so" \
+  "$payload/lib/titan/0.7/titan-compiler.so" \
+  "$payload/lib/titan/0.7/include/lua/lua.h" \
+  "$payload/lib/titan/0.7/include/lua/lobject.h" \
+  "$payload/libexec/titan/0.7/query" \
+  "$payload/lib/titan-browser/0.7/target.tpk" \
+  "$payload/lib/titan-browser/0.7/build-profile" \
+  "$payload/lib/titan-browser/0.7/titan.a" \
+  "$payload/share/lua/5.5/relabel.lua" \
+  "$payload/share/lua/5.5/titan-compiler/dts.lua" \
+  "$payload/lib/lua/5.5/lpeglabel.so"; do
   if ! grep -Fxq "$required" <<<"$contents"; then
     echo "VSIX is missing $required" >&2
     exit 1
   fi
 done
 
-if [[ -d "$titan_prefix/lib/browser/include" ]]; then
-  for header in lua.h luaconf.h lobject.h; do
-    required="extension/dist/titan/lib/browser/include/$header"
-    if ! grep -Fxq "$required" <<<"$contents"; then
-      echo "VSIX is missing $required" >&2
-      exit 1
-    fi
-  done
-fi
-
-if [[ "$bundled_openssl" == 1 ]]; then
-  for header in ssl.h crypto.h opensslv.h; do
-    required="extension/dist/titan/include/openssl/$header"
-    if ! grep -Fxq "$required" <<<"$contents"; then
-      echo "VSIX is missing $required" >&2
-      exit 1
-    fi
-  done
-fi
-
-if grep -Eq '^extension/(\.agents|\.build|\.titan(-(validation|production))?|\.wasi-sdk|\.binaryen|node_modules|plugins|src|test)/' \
+if grep -Eq '^extension/(\.agents|\.build|\.titan(-(validation|production))?|\.titan-ls|\.wasi-sdk|\.binaryen|node_modules|plugins|src|test)/' \
     <<<"$contents"; then
   echo "VSIX contains a development-only directory" >&2
   exit 1
@@ -131,7 +86,7 @@ if grep -Eq '[.]map$' <<<"$contents"; then
   exit 1
 fi
 
-if grep -Fxv 'extension/dist/titan/lib/titan-browser/0.6/titan.a' <<<"$contents" |
+if grep -Fxv "$payload/lib/titan-browser/0.7/titan.a" <<<"$contents" |
     grep -E '^extension/.*([.]a|[.]so[.][^/]*)$' >/dev/null; then
   echo "VSIX contains an unexpected archive or versioned native library" >&2
   exit 1
@@ -139,39 +94,37 @@ fi
 
 expected_native_modules=$(
   printf '%s\n' \
-    extension/dist/titan/lib/lua/5.5/lfs.so \
-    extension/dist/titan/lib/lua/5.5/lpeglabel.so \
-    extension/dist/titan/lib/lua/5.5/luv.so |
+    "$payload/lib/lua/5.5/lpeglabel.so" \
+    "$payload/lib/titan/0.7/titan-compiler.so" \
+    "$payload/lib/titan/0.7/titan.so" |
     LC_ALL=C sort
 )
 actual_native_modules=$(
   grep -E '^extension/.*[.]so$' <<<"$contents" | LC_ALL=C sort || true
 )
 if [[ "$actual_native_modules" != "$expected_native_modules" ]]; then
-  echo "VSIX native-module inventory does not match the reviewed Lua tree" >&2
+  echo "VSIX native-module inventory does not match the reviewed SDK payload" >&2
   diff -u \
     <(printf '%s\n' "$expected_native_modules") \
     <(printf '%s\n' "$actual_native_modules") || true
   exit 1
 fi
 
+# Every staged file is checked byte-for-byte against the selected SDK below;
+# this rejects any tree outside the reviewed selection first.
 unexpected_titan_payload=$(
   grep -E '^extension/dist/titan(/|$)' <<<"$contents" |
-    grep -Ev \
-      '^extension/dist/titan/?$|^extension/dist/titan/(share|lib|src)/?$|^extension/dist/titan/(share|lib)/lua/?$|^extension/dist/titan/(share|lib)/lua/5[.]5(/.*)?$|^extension/dist/titan/include(/.*)?$|^extension/dist/titan/src/lua-5[.]5[.]1(/.*)?$' \
-    | grep -Ev '^extension/dist/titan/lib/titan-browser(/0[.]6)?/?$|^extension/dist/titan/lib/titan-browser/0[.]6/(absent-modules|analysis-target|titan[.]a)$' \
-    | grep -Ev '^extension/dist/titan/lib/browser(/include)?/?$|^extension/dist/titan/lib/browser/include/[^/]+[.]h$' \
+    grep -Ev '^extension/dist/titan/?$' |
+    grep -Ev '^extension/dist/titan/(lib|libexec|share)/?$' |
+    grep -Ev '^extension/dist/titan/lib/titan(/0[.]7)?/?$|^extension/dist/titan/lib/titan/0[.]7/(target[.]tpk|build-profile|titan[.]so|titan-compiler[.]so|include(/.*)?)$' |
+    grep -Ev '^extension/dist/titan/libexec/titan(/0[.]7)?/?$|^extension/dist/titan/libexec/titan/0[.]7/query$' |
+    grep -Ev '^extension/dist/titan/lib/titan-browser(/0[.]7)?/?$|^extension/dist/titan/lib/titan-browser/0[.]7/(target[.]tpk|build-profile|titan[.]a|include(/.*)?|sysroot/?|sysroot/include(/.*)?)$' |
+    grep -Ev '^extension/dist/titan/(share|lib)/lua(/5[.]5)?/?$|^extension/dist/titan/share/lua/5[.]5/(relabel[.]lua|titan-compiler/?|titan-compiler/dts[.]lua|titan-compiler/dts(/.*)?)$|^extension/dist/titan/lib/lua/5[.]5/lpeglabel[.]so$' \
     || true
 )
 if [[ -n "$unexpected_titan_payload" ]]; then
-  echo "VSIX contains content outside the reviewed compiler module and SDK trees:" >&2
+  echo "VSIX contains content outside the reviewed SDK payload:" >&2
   printf '%s\n' "$unexpected_titan_payload" >&2
-  exit 1
-fi
-
-if grep -Eq '^extension/dist/titan/(lib/titan|share/titan)(/|$)' \
-    <<<"$contents"; then
-  echo "VSIX contains Titan provider or non-Lua share content" >&2
   exit 1
 fi
 
@@ -182,17 +135,29 @@ unzip -qq "$vsix" \
   'extension/dist/titan/*' \
   'extension/dist/notices/titan/*' \
   -d "$extract_root"
-if [[ ! -x "$extract_root/extension/bin/titan-language-server" ]]; then
-  echo "VSIX did not preserve the native server executable mode" >&2
+for executable in extension/bin/titan-language-server extension/dist/titan/libexec/titan/0.7/query; do
+  if [[ ! -x "$extract_root/$executable" ]]; then
+    echo "VSIX did not preserve the executable mode of $executable" >&2
+    exit 1
+  fi
+done
+
+node "$repository_root/scripts/stage-sdk.mjs" --check-payload \
+  "$titan_prefix" "$extract_root/extension/dist/titan"
+node "$repository_root/scripts/browser-pack.mjs" --check-prefix \
+  "$titan_prefix" "$extract_root/extension/dist/titan"
+packaged_notices="$extract_root/extension/dist/notices/titan"
+if ! diff <(cd "$titan_notices" && find LICENSE THIRD_PARTY_NOTICES.md LICENSES -type f | LC_ALL=C sort) \
+    <(cd "$packaged_notices" && find . -type f | sed 's|^[.]/||' | LC_ALL=C sort) >/dev/null; then
+  echo "packaged Titan notices do not match the installed titan rock: $titan_notices" >&2
   exit 1
 fi
-
-node "$repository_root/scripts/stage-lua-modules.mjs" --check-payload \
-  "$titan_prefix" "$extract_root/extension/dist/titan"
-node "$repository_root/scripts/browser-semantic-pack.mjs" --check-prefix \
-  "$titan_prefix" "$extract_root/extension/dist/titan"
-node "$repository_root/scripts/browser-semantic-pack.mjs" --check-notices \
-  "$titan_prefix" "$extract_root/extension/dist/notices/titan"
+while IFS= read -r notice; do
+  if ! cmp -s "$titan_notices/$notice" "$packaged_notices/$notice"; then
+    echo "packaged Titan notice differs from the installed titan rock: $notice" >&2
+    exit 1
+  fi
+done < <(cd "$titan_notices" && find LICENSE THIRD_PARTY_NOTICES.md LICENSES -type f)
 
 inspect_target_arch() {
   local binary=$1
@@ -252,60 +217,77 @@ inspect_target_arch() {
 
 inspect_target_arch "$extract_root/extension/bin/titan-language-server"
 
+# Linux dynamic dependencies allowed per packaged binary. The runtime provider
+# may use the host's OpenSSL (system mode); the query worker uses the host's
+# LLVM/Clang 23 libraries, which the extension does not bundle.
+allowed_dependencies() {
+  case "$(basename "$1")" in
+    titan.so) printf '%s' 'lib(ssl|crypto)[.]' ;;
+    query) printf '%s' 'lib(clang-cpp|LLVM)[.-]|libc[+][+]|libstdc[+][+]' ;;
+    *) printf '%s' '^$' ;;
+  esac
+}
+
+check_glibc() {
+  local module=$1 required_glibc newest_glibc
+  required_glibc=$(
+    objdump -T "$module" |
+      sed -n 's/.*(GLIBC_\([0-9][0-9.]*\)).*/\1/p' |
+      sort -Vu |
+      tail -n 1
+  )
+  if [[ -n "$required_glibc" ]]; then
+    echo "maximum required GLIBC symbol version: $required_glibc"
+  fi
+  if [[ -n "${TITAN_MAX_GLIBC_VERSION:-}" ]]; then
+    if [[ ! "$TITAN_MAX_GLIBC_VERSION" =~ ^[0-9]+([.][0-9]+)*$ ]]; then
+      echo "invalid TITAN_MAX_GLIBC_VERSION: $TITAN_MAX_GLIBC_VERSION" >&2
+      exit 2
+    fi
+    newest_glibc=$(
+      printf '%s\n' "$required_glibc" "$TITAN_MAX_GLIBC_VERSION" |
+        sort -Vu |
+        tail -n 1
+    )
+    if [[ -n "$required_glibc" &&
+          "$newest_glibc" != "$TITAN_MAX_GLIBC_VERSION" ]]; then
+      echo "$module requires GLIBC_$required_glibc, newer than the allowed GLIBC_$TITAN_MAX_GLIBC_VERSION baseline" >&2
+      exit 1
+    fi
+  fi
+}
+
 inspect_native_module() {
-  local module=$1
+  local module=$1 dependencies allowed
   file "$module"
   inspect_target_arch "$module"
+  allowed=$(allowed_dependencies "$module")
   case "$(uname -s)" in
     Linux)
-      local dependencies
       dependencies=$(ldd "$module")
       printf '%s\n' "$dependencies"
-      if grep -Eiq 'lib(lua|titan|uv|ssl|crypto|lpeg|pcre)' \
-          <<<"$dependencies"; then
-        echo "bundled Lua module has an unexpected runtime dependency: $module" >&2
+      if grep -Fq 'not found' <<<"$dependencies"; then
+        echo "packaged binary has an unresolved dynamic dependency on this host: $module" >&2
         exit 1
       fi
-
-      local required_glibc
-      required_glibc=$(
-        objdump -T "$module" |
-          sed -n 's/.*(GLIBC_\([0-9][0-9.]*\)).*/\1/p' |
-          sort -Vu |
-          tail -n 1
-      )
-      if [[ -n "$required_glibc" ]]; then
-        echo "maximum required GLIBC symbol version: $required_glibc"
+      if grep -Ev "$allowed" <<<"$dependencies" |
+          grep -Eiq 'lib(lua|titan|uv|llhttp|sqlite|ssl|crypto|lpeg|pcre|clang|LLVM)'; then
+        echo "packaged binary has an unexpected runtime dependency: $module" >&2
+        exit 1
       fi
-      if [[ -n "${TITAN_MAX_GLIBC_VERSION:-}" ]]; then
-        if [[ ! "$TITAN_MAX_GLIBC_VERSION" =~ ^[0-9]+([.][0-9]+)*$ ]]; then
-          echo "invalid TITAN_MAX_GLIBC_VERSION: $TITAN_MAX_GLIBC_VERSION" >&2
-          exit 2
-        fi
-        local newest_glibc
-        newest_glibc=$(
-          printf '%s\n' "$required_glibc" "$TITAN_MAX_GLIBC_VERSION" |
-            sort -Vu |
-            tail -n 1
-        )
-        if [[ -n "$required_glibc" &&
-              "$newest_glibc" != "$TITAN_MAX_GLIBC_VERSION" ]]; then
-          echo "$module requires GLIBC_$required_glibc, newer than the allowed GLIBC_$TITAN_MAX_GLIBC_VERSION baseline" >&2
-          exit 1
-        fi
-      fi
+      check_glibc "$module"
       ;;
     Darwin)
-      local dependencies
-      dependencies=$(otool -L "$module")
+      dependencies=$(otool -L "$module" | tail -n +2)
       printf '%s\n' "$dependencies"
-      if grep -Eiq 'lib(lua|titan|uv|ssl|crypto|lpeg|pcre)' \
-          <<<"$dependencies"; then
-        echo "bundled Lua module has an unexpected runtime dependency: $module" >&2
+      if grep -Ev "$allowed" <<<"$dependencies" |
+          grep -Eiq 'lib(lua|titan|uv|llhttp|sqlite|ssl|crypto|lpeg|pcre|clang|LLVM)'; then
+        echo "packaged binary has an unexpected runtime dependency: $module" >&2
         exit 1
       fi
-      if grep -Eiq '^[[:space:]]+(/opt/homebrew|/usr/local)/' <<<"$dependencies"; then
-        echo "bundled Lua module has a non-system Homebrew dynamic dependency: $module" >&2
+      if grep -Ev "$allowed" <<<"$dependencies" |
+          grep -Eiq '^[[:space:]]+(/opt/homebrew|/usr/local)/'; then
+        echo "packaged binary has a non-system Homebrew dynamic dependency: $module" >&2
         exit 1
       fi
       ;;
@@ -316,66 +298,44 @@ inspect_native_module() {
   esac
 }
 
-inspect_native_module \
-  "$extract_root/extension/dist/titan/lib/lua/5.5/lfs.so"
-inspect_native_module \
-  "$extract_root/extension/dist/titan/lib/lua/5.5/lpeglabel.so"
-inspect_native_module \
-  "$extract_root/extension/dist/titan/lib/lua/5.5/luv.so"
+for module in \
+  lib/titan/0.7/titan.so \
+  lib/titan/0.7/titan-compiler.so \
+  libexec/titan/0.7/query \
+  lib/lua/5.5/lpeglabel.so; do
+  inspect_native_module "$extract_root/extension/dist/titan/$module"
+done
 
+# Run the extracted server exactly as the extension launches it: the payload is
+# its whole installation root and every ambient Titan or Lua path is hostile.
 node_executable=$(command -v node)
-sdk_compiler=${CC:-cc}
+packaged_root="$extract_root/extension/dist/titan"
 protocol_root="$extract_root/unrelated-working-directory"
-cache_root="$extract_root/compiler-cache"
 hostile_titan_root="$extract_root/ambient-titan-must-not-be-used"
-mkdir -p \
-  "$protocol_root" \
-  "$cache_root" \
-  "$hostile_titan_root/lib/titan/0.6" \
-  "$hostile_titan_root/source"
+mkdir -p "$protocol_root" "$hostile_titan_root/lib/titan/0.7"
 (
   cd "$protocol_root"
-  # Embedded interfaces must remain usable without a C toolchain or ambient
-  # Titan SDK headers, including when their metadata contains portable C types.
-  unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH
-  unset TITAN_EXTRA_CPPFLAGS TITAN_EXTRA_CFLAGS
-  export CC="$extract_root/c-compiler-must-not-be-used"
-  export CCACHE_DISABLE=1
   export LUA_PATH=/ambient/must-not-be-used/?.lua
   export LUA_CPATH=/ambient/must-not-be-used/?.so
-  export TITAN_ROOT="$hostile_titan_root"
-  export TITAN_PATH="$hostile_titan_root/lib/titan/0.6"
-  export TITAN_PATH_0_6="$hostile_titan_root/lib/titan/0.6"
-  export TITAN_SOURCE_PATH="$hostile_titan_root/source/?.titan"
-  export TITAN_LS_LUA_PATH="$extract_root/extension/dist/titan/share/lua/5.5/?.lua;$extract_root/extension/dist/titan/share/lua/5.5/?/init.lua"
-  export TITAN_LS_LUA_CPATH="$extract_root/extension/dist/titan/lib/lua/5.5/?.so"
-  export TITAN_PREFIX="$cache_root"
+  export TITAN_PATH="$hostile_titan_root/lib/titan/0.7"
+  unset TITAN_PREFIX
+  export TITAN_ROOT="$packaged_root"
+  export TITAN_PATH_0_7="$packaged_root/lib/titan/0.7"
+  export TITAN_LS_LUA_PATH="$packaged_root/share/lua/5.5/?.lua;$packaged_root/share/lua/5.5/?/init.lua"
+  export TITAN_LS_LUA_CPATH="$packaged_root/lib/lua/5.5/?.so"
+
+  # Interfaces come from the packaged providers. Some standard modules expose
+  # Lua C types, whose headers need the host Clang's builtin headers.
   "$node_executable" "$repository_root/scripts/test-server-protocol.mjs" \
     "$extract_root/extension/bin/titan-language-server" \
     --self-contained-smoke
 
-  # C imports need a C compiler, with all Titan/Lua headers supplied by the
-  # extracted package and no checkout-specific include configuration.
-  # The extracted compiler payload is a complete installation root, exactly as
-  # the extension names it at launch; SDK-backed C imports read its headers and
-  # Lua sources instead of deriving them from a Lua path.
-  export TITAN_ROOT="$extract_root/extension/dist/titan"
+  # This group also analyzes pure browser code with no toolchain at all.
   TITAN_TEST_HOST_SDK="$titan_prefix" "$node_executable" \
     "$repository_root/scripts/test-multi-root.mjs" \
     "$extract_root/extension/bin/titan-language-server" browser-packaged
 
-  export CC="$sdk_compiler"
-  export TITAN_PROBE_CACHE_DISABLE=1
-  if [[ "$bundled_openssl" == 0 ]]; then
-    openssl_pkg_config=${OPENSSL_PKG_CONFIG:-pkg-config}
-    if ! VSCODE_TITAN_OPENSSL_CPPFLAGS=$("$openssl_pkg_config" --cflags openssl); then
-      echo "system OpenSSL SDK smoke requires pkg-config OpenSSL compiler flags" >&2
-      exit 1
-    fi
-    export VSCODE_TITAN_OPENSSL_CPPFLAGS
-  else
-    unset VSCODE_TITAN_OPENSSL_CPPFLAGS
-  fi
+  # The complete packaged native header surface.
   "$node_executable" "$repository_root/scripts/test-server-protocol.mjs" \
     "$extract_root/extension/bin/titan-language-server" \
     --sdk-smoke

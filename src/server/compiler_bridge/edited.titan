@@ -1,0 +1,210 @@
+-- One module at bytes the editor has not saved, checked against the saved
+-- project around it. The table of saved modules stays as it was.
+
+local function edited_project(projects: {ProjectModule}, active: ProjectModule): {ProjectModule}
+  const result: {ProjectModule} = {active}
+  for index = 1, #projects do
+    if projects[index].module_name ~= active.module_name then result[#result + 1] = projects[index] end
+  end
+  return result
+end
+
+--- One edited module at unsaved bytes, with its imports checked.
+local record Edited
+  const tree: syntax.ModuleSyntax
+  const edges: const {Edge}
+  const files: SavedFiles
+end
+
+-- `filled` replaces the file that holds the completed name. Nil means the edit
+-- does not parse.
+local function Compiler:open_edited(projects: {ProjectModule}, active: ProjectModule,
+                                    filled: source.SourceFile?): Edited?
+  local module = active
+  if filled then
+    const edited_files: {SourceFile} = {}
+    for index = 1, #active.files do
+      edited_files[index] = active.files[index]
+      if canonical(active.files[index].filename) == filled.canonical_path then
+        edited_files[index] = SourceFile(active.files[index].filename, filled.bytes)
+      end
+    end
+    module = ProjectModule(active.module_name, edited_files)
+  end
+  -- The published project may have dropped modules since the last analysis.
+  const published: {string: ProjectModule} = {}
+  for index = 1, #projects do published[projects[index].module_name] = projects[index] end
+  self:expire(published, {})
+  const overlays, files, named = project_files(edited_project(projects, module))
+  const checking = Checking(self, named, overlays as const {analysis.Overlay}, Progress(nil, {}, 0, 0), {}, {}, {})
+  const tree? = checking:parse(module, filled)
+  if tree == nil then return nil end
+  const name = module.module_name
+  const edges = edges_of(tree)
+  -- Dependencies stay; the edited module itself is only borrowed.
+  const saved? = self.modules[name]
+  checking.open[name] = true
+  checking:dependencies(edges, name)
+  self.modules[name] = saved
+  return Edited(tree, edges, files)
+end
+
+-- The checker describes only a module without errors. This expression of no
+-- particular type can stand in for one that is unfinished or wrong, so that the
+-- rest is still described.
+local const STOPGAP = "(nil as value)"
+
+-- Each round checks the module again.
+local const MAX_STOPGAP_ROUNDS = 4
+
+--- Zero-based bytes `first` to `finish` of one edited file.
+record EditedRange
+  const filename: string
+  const first: integer
+  const finish: integer
+end
+
+record EditedModule
+  const snapshot: ModuleSnapshot
+  -- The text that the snapshot describes.
+  const module: ProjectModule
+  const headers: {CHeaderDependency}
+  -- Where that text has stopgaps, in the editor's text and in order.
+  local const stopgaps: {EditedRange}
+end
+
+-- The editor's byte behind one of the described text, or nil inside a stopgap.
+local function editor_offset(stopgaps: {EditedRange}, filename: string, offset: integer): integer?
+  local shift = 0
+  for index = 1, #stopgaps do
+    const stopgap = stopgaps[index]
+    if stopgap.filename == filename then
+      const start = stopgap.first + shift
+      if offset <= start then break end
+      if offset < start + #STOPGAP then return nil end
+      shift = shift + #STOPGAP - (stopgap.finish - stopgap.first)
+    end
+  end
+  return offset - shift
+end
+
+--- Map a range of the described text to the editor's text. Nil means that a
+-- stopgap stands there.
+function EditedModule:editor_range(filename: string, first: integer, finish: integer): EditedRange?
+  const from? = editor_offset(self.stopgaps, filename, first)
+  const to? = editor_offset(self.stopgaps, filename, finish)
+  if from == nil or to == nil then return nil end
+  return EditedRange(filename, from, to)
+end
+
+local function with_stopgaps(active: ProjectModule, stopgaps: {EditedRange}): ProjectModule
+  const files: {SourceFile} = {}
+  for index = 1, #active.files do
+    const file = active.files[index]
+    const output = strings.writer()
+    local at = 0
+    for position = 1, #stopgaps do
+      const stopgap = stopgaps[position]
+      if stopgap.filename == file.filename then
+        output:write(strings.sub(file.contents, at + 1, stopgap.first) .. STOPGAP)
+        at = stopgap.finish
+      end
+    end
+    output:write(strings.sub(file.contents, at + 1))
+    files[index] = SourceFile(file.filename, output:drain())
+  end
+  return ProjectModule(active.module_name, files)
+end
+
+-- Insert a stopgap in order. It takes the place of those inside it; one that
+-- overlaps another otherwise, or changes nothing, is not added.
+local function add_stopgap(stopgaps: {EditedRange}, added: EditedRange): boolean
+  if added.finish <= added.first then return false end
+  const kept: {EditedRange} = {}
+  local position = 1
+  for index = 1, #stopgaps do
+    const other = stopgaps[index]
+    if other.filename == added.filename and added.first < other.finish and other.first < added.finish then
+      const inside = added.first <= other.first and other.finish <= added.finish
+      if not inside or added.finish - added.first == other.finish - other.first then return false end
+    else
+      kept[#kept + 1] = other
+      if other.filename == added.filename and other.first < added.first then position = #kept + 1 end
+    end
+  end
+  for index = 1, #kept + 1 do
+    if index < position then stopgaps[index] = kept[index]
+    elseif index == position then stopgaps[index] = added
+    else stopgaps[index] = kept[index - 1] end
+  end
+  for index = #stopgaps, #kept + 2, -1 do stopgaps[index] = nil end
+  return true
+end
+
+-- The expression to replace for a problem at `span`: a problem with a member's
+-- name is one with the whole selection.
+local function problem_expression(outline: Outline, span: source.Span): source.Span
+  local found = span
+  for expression, name in iteration.pairs(outline.selectors) do
+    if name.span.first == span.first and name.span.file == span.file and
+       (found == span or expression.limit - expression.first < found.limit - found.first) then
+      found = expression
+    end
+  end
+  return found
+end
+
+local function add_problems(stopgaps: {EditedRange}, edited: Edited, issues: const {diagnostic.Issue}): boolean
+  const outline = module_outline(edited.tree, edited.files)
+  const ranges: {EditedRange} = {}
+  for index = 1, #issues do
+    case issues[index].reason
+    when located(item) then
+      const span = problem_expression(outline, item.span)
+      const filename = edited.files:filename(span.file)
+      const first? = editor_offset(stopgaps, filename, span.first - 1)
+      const finish? = editor_offset(stopgaps, filename, span.limit - 1)
+      if first and finish then ranges[#ranges + 1] = EditedRange(filename, first, finish) end
+    else
+    end
+  end
+  local added = false
+  for index = 1, #ranges do
+    if add_stopgap(stopgaps, ranges[index]) then added = true end
+  end
+  return added
+end
+
+--- Describe one edited module for hover. `unfinished` is the name at the caret,
+-- which is replaced first when the module does not check. Nil means that the
+-- module does not parse, or has errors no stopgap can stand in for.
+function Compiler:analyze_edited(projects: {ProjectModule}, active: ProjectModule,
+                                 unfinished: EditedRange?): EditedModule?
+  const permit = compiler_scheduler.acquire()
+  defer permit:release()
+  self.queries:begin()
+  const stopgaps: {EditedRange} = {}
+  for round = 0, MAX_STOPGAP_ROUNDS do
+    const module = with_stopgaps(active, stopgaps)
+    const edited? = self:open_edited(projects, module, nil)
+    local issues: const {diagnostic.Issue} = {}
+    if edited then
+      const checked = analysis.Module(edited.tree, self:check(edited.tree, edited.edges, {}))
+      if checked.result.checked then
+        const entry = ModuleEntry(checked, nil, nil, {}, nil)
+        const catalogs = Catalogs(self.modules, {[active.module_name] = entry}, {}, {})
+        return EditedModule(project_snapshot(entry, checked, edited.files, catalogs), module,
+          {...self.queries:headers(active.module_name)}, stopgaps)
+      end
+      issues = checked.result.issues
+    end
+    local added = false
+    if round == 0 and unfinished then added = add_stopgap(stopgaps, unfinished) end
+    if edited and not added then added = add_problems(stopgaps, edited, issues) end
+    if not added then return nil end
+  end
+  return nil
+catch
+  if error is async.CancellationReason or error is BridgeError then raise end
+  raise BridgeError(COMPILER_MODULE, "compiler analysis failed: " .. strings.tostring(error))
+end

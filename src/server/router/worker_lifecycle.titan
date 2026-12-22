@@ -120,7 +120,6 @@ local function Router:stop_worker_locked(slot: Slot, reason: string)
   defer slot:clear_worker_diagnostics(self)
   slot.worker_pid = nil
   slot.titan_root = nil
-  slot.probe_prefix = nil
   -- Stopping ends busy, but idle eviction must not dismiss a latest failure.
   local status? = slot.indexing_status
   if status ~= nil and
@@ -203,10 +202,6 @@ local function Router:worker_listener(slot: Slot): worker_process.Listener
           local titan_root? = wire.as_string(info["titanRoot"])
           if titan_root ~= nil and titan_root ~= "" then
             slot.titan_root = titan_root
-          end
-          local probe? = wire.as_string(info["probePrefix"])
-          if probe ~= nil and probe ~= "" then
-            slot.probe_prefix = probe
           end
         end
         return
@@ -301,8 +296,7 @@ local function Router:worker_listener(slot: Slot): worker_process.Listener
       slot.worker = nil
       slot.worker_pid = nil
       slot.titan_root = nil
-      slot.probe_prefix = nil
-      slot:clear_worker_diagnostics(self)
+          slot:clear_worker_diagnostics(self)
       slot.replay_diagnostics = false
       slot:set_failure(self, message)
       -- The process is gone, so the requests it owed the client can never be
@@ -396,7 +390,6 @@ local function Router:kill_worker_locked(slot: Slot, reason: string)
   defer slot:clear_worker_diagnostics(self)
   slot.worker_pid = nil
   slot.titan_root = nil
-  slot.probe_prefix = nil
   local status? = slot.indexing_status
   if status ~= nil and
      indexing_status.state_name(status.state) == "indexing" then
@@ -558,12 +551,10 @@ local function Router:start_worker(slot: Slot,
     arguments[#arguments + 1] = "--exclude-child-root"
     arguments[#arguments + 1] = excluded_children[index]
   end
-  local probe = root_settings.probe_prefix(
-    self.options.probe_prefix, slot.root.path)
   slot.generation = slot.generation + 1
   local worker = worker_process.spawn(
-    self.options.executable, arguments, slot.root.path, probe,
-    self:worker_listener(slot))
+    self.options.executable, arguments, slot.root.path,
+    root_settings.worker_environment(compiler_root), self:worker_listener(slot))
   slot.worker = worker
   slot.worker_pid = nil
   slot.last_used = now_milliseconds()
@@ -593,7 +584,6 @@ local function Router:start_worker(slot: Slot,
     logging.emit("info", "root.start", {
       ["root"] = slot.root.path,
       ["generation"] = slot.generation,
-      ["probe_cache_prefix"] = probe,
       ["compiler_root"] = compiler_root,
     })
     return true

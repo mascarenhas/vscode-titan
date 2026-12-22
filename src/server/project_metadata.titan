@@ -35,18 +35,6 @@ record ExternalModule
   const c_header_dependencies: {compiler_bridge.CHeaderDependency}
 end
 
--- Immutable pre-analysis identity for one external import name. The optional
--- origin represents a clean resolver miss/error. It never carries a compiler
--- type, AST, or symbol table.
-record ExternalFingerprint
-  const module_name: string
-  const source_required: boolean
-  const topology_resolved: boolean
-  const origin: ExternalOrigin?
-  const stamps: {project_graph.FileStamp}
-  const error: string?
-end
-
 -- Exact compiler-observed inputs for one module's C preprocessor closure.
 -- These are deliberately path identities rather than watched directories:
 -- `search` entries include misses and therefore notice a new earlier shadow.
@@ -83,10 +71,10 @@ local const SCHEMA_STATEMENTS: const {string} = {
   "CREATE UNIQUE INDEX IF NOT EXISTS main.project_source_path ON project_sources(path)",
   "CREATE TABLE IF NOT EXISTS main.project_diagnostics(module BLOB NOT NULL REFERENCES project_records(name) ON DELETE CASCADE, ordinal INTEGER NOT NULL, kind INTEGER NOT NULL, message BLOB NOT NULL, path BLOB, line INTEGER, column_number INTEGER, owner BLOB, PRIMARY KEY(module,ordinal)) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS main.external_records(name BLOB PRIMARY KEY, kind INTEGER NOT NULL, main_path BLOB NOT NULL, public_manifest BLOB NOT NULL, source_manifest BLOB NOT NULL, analyzed_identity BLOB) WITHOUT ROWID",
-  "CREATE TABLE IF NOT EXISTS main.external_observations(name BLOB PRIMARY KEY, source_required INTEGER NOT NULL, topology_resolved INTEGER NOT NULL, kind INTEGER, main_path BLOB, error BLOB) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS main.external_files(scope INTEGER NOT NULL, module BLOB NOT NULL, ordinal INTEGER NOT NULL, path BLOB NOT NULL, seconds INTEGER NOT NULL, nanos INTEGER NOT NULL, size INTEGER NOT NULL, identity BLOB, physical_identity BLOB, PRIMARY KEY(scope,module,ordinal)) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS main.external_sources(scope INTEGER NOT NULL, module BLOB NOT NULL, ordinal INTEGER NOT NULL, path BLOB NOT NULL, PRIMARY KEY(scope,module,ordinal)) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS main.external_import_details(module BLOB NOT NULL, ordinal INTEGER NOT NULL, alias BLOB NOT NULL, imported BLOB NOT NULL, source_required INTEGER NOT NULL, path BLOB NOT NULL, line INTEGER NOT NULL, column_number INTEGER NOT NULL, PRIMARY KEY(module,ordinal)) WITHOUT ROWID",
+  "CREATE TABLE IF NOT EXISTS main.external_locations(name BLOB PRIMARY KEY, paths BLOB NOT NULL, state BLOB NOT NULL) WITHOUT ROWID",
 }
 
 --- Open project metadata storage on the shared workspace connection.
@@ -110,12 +98,27 @@ function Metadata:project_names(): {string}
   return self:names("SELECT name FROM main.project_records ORDER BY name")
 end
 
-function Metadata:external_names(): {string}
-  return self:names("SELECT name FROM main.external_records ORDER BY name")
+--- Every imported module that no project source declares, resolved or not.
+function Metadata:imported_externals(): {string}
+  return self:names("SELECT DISTINCT CAST(imported AS BLOB) FROM main.graph_imports WHERE imported NOT IN " ..
+    "(SELECT name FROM main.graph_modules WHERE provenance=0) ORDER BY imported")
 end
 
-function Metadata:fingerprint_names(): {string}
-  return self:names("SELECT name FROM main.external_observations ORDER BY name")
+--- Return where an import was last located, or nil before its first record.
+function Metadata:external_location(name: string): compiler_bridge.ExternalLocation?
+  local rows = sql.rows(self.connection,
+    "SELECT paths,state FROM main.external_locations WHERE name=?", sqlite3.Blob(name))
+  if #rows == 0 then return nil end
+  return compiler_bridge.ExternalLocation(name, sql.bytes(rows[1], 1), sql.bytes(rows[1], 2))
+end
+
+function Metadata:write_external_location(location: compiler_bridge.ExternalLocation)
+  sql.execute(self.connection, "INSERT OR REPLACE INTO main.external_locations VALUES(?,?,?)",
+    sqlite3.Blob(location.module_name), sqlite3.Blob(location.paths), sqlite3.Blob(location.state))
+end
+
+function Metadata:external_names(): {string}
+  return self:names("SELECT name FROM main.external_records ORDER BY name")
 end
 
 function Metadata:header_names(): {string}
@@ -336,11 +339,6 @@ function Metadata:refresh_external_observations(name: string,
   self:refresh_observations(1, name, stamps)
 end
 
-function Metadata:refresh_fingerprint_observations(name: string,
-    stamps: {project_graph.FileStamp})
-  self:refresh_observations(0, name, stamps)
-end
-
 local function Metadata:headers(scope: integer, name: string): HeaderFingerprint?
   local inputs? = header_store.read(self.connection, scope, name)
   if inputs == nil then
@@ -359,12 +357,6 @@ local function Metadata:write_headers(scope: integer, name: string,
   header_store.replace(self.connection, scope, name, dependencies)
 end
 
-function Metadata:refresh_header_observations(name: string,
-    dependencies: {compiler_bridge.CHeaderDependency})
-  header_store.refresh(self.connection, 0, name, dependencies)
-  header_store.refresh(self.connection, 1, name, dependencies)
-end
-
 function Metadata:header(name: string): HeaderFingerprint?
   return self:headers(0, name)
 end
@@ -379,44 +371,6 @@ end
 
 function Metadata:clear_headers()
   header_store.clear_scope(self.connection, 0)
-end
-
-function Metadata:fingerprint(name: string): ExternalFingerprint?
-  local rows = sql.rows(self.connection,
-    "SELECT source_required,topology_resolved,kind,main_path,error FROM main.external_observations WHERE name=?",sqlite3.Blob(name))
-  if #rows == 0 then return nil end
-  local row = rows[1]
-  local source_required: integer = row:get(1)
-  local topology_resolved: integer = row:get(2)
-  local kind?: integer = row:get(3)
-  return ExternalFingerprint {
-    module_name = name,
-    source_required = source_required == 1,
-    topology_resolved = topology_resolved == 1,
-    origin = self:origin(0, name, kind, sql.optional_bytes(row, 4)),
-    stamps = self:stamps(0, name),
-    error = sql.optional_bytes(row, 5),
-  }
-end
-
-function Metadata:write_fingerprint(fingerprint: ExternalFingerprint)
-  local name = fingerprint.module_name
-  local kind?, path? = origin_values(fingerprint.origin)
-  local source_required = 0
-  if fingerprint.source_required then source_required = 1 end
-  local topology = 0
-  if fingerprint.topology_resolved then topology = 1 end
-  sql.execute(self.connection,
-    "INSERT INTO main.external_observations VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET source_required=excluded.source_required,topology_resolved=excluded.topology_resolved,kind=excluded.kind,main_path=excluded.main_path,error=excluded.error",
-    sqlite3.Blob(name), source_required, topology, kind, optional_blob(path), optional_blob(fingerprint.error))
-  self:write_origin(0, name, fingerprint.origin)
-  self:write_stamps(0, name, fingerprint.stamps)
-end
-
-function Metadata:remove_fingerprint(name: string)
-  sql.execute(self.connection,"DELETE FROM main.external_observations WHERE name=?",sqlite3.Blob(name))
-  self:write_origin(0, name, nil)
-  self:write_stamps(0, name, {})
 end
 
 function Metadata:external(name: string): ExternalModule?
@@ -482,8 +436,8 @@ end
 function Metadata:clear_externals()
   sql.execute(self.connection,"DELETE FROM main.external_records")
   sql.execute(self.connection,"DELETE FROM main.external_import_details")
-  sql.execute(self.connection,"DELETE FROM main.external_observations")
   sql.execute(self.connection,"DELETE FROM main.external_files")
   sql.execute(self.connection,"DELETE FROM main.external_sources")
+  sql.execute(self.connection,"DELETE FROM main.external_locations")
   header_store.clear_scope(self.connection, 1)
 end

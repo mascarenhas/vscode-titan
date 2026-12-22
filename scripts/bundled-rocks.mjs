@@ -1,33 +1,20 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { lstat, readFile } from "node:fs/promises";
+import { lstat, readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 
-export function compilerRocks(platform = process.platform) {
+// The only Lua rock the extension ships: LPegLabel backs Titan's TypeScript
+// bindings generator (titan-compiler.dts), which the language server runs
+// through its embedded Lua.
+export function bundledLuaRocks(platform = process.platform) {
   const suffix = platform === "win32" ? "dll" : "so";
   return [
-    { name: "argparse", rockName: "argparse", version: "0.7.2-1",
-      payloads: [["share/lua/5.5/argparse.lua", "lua/argparse.lua"]],
-      license: "doc/LICENSE", notice: "lua/argparse/LICENSE",
-      markers: ["The MIT License (MIT)", "Peter Melnichenko"] },
-    { name: "inspect", rockName: "inspect", version: "3.1.3-0",
-      payloads: [["share/lua/5.5/inspect.lua", "lua/inspect.lua"]],
-      embeddedLicense: "share/lua/5.5/inspect.lua", notice: "lua/inspect/LICENSE",
-      markers: ["MIT LICENSE", "Enrique García Cota"] },
-    { name: "LuaFileSystem", rockName: "luafilesystem", version: "1.9.0-1",
-      payloads: [[`lib/lua/5.5/lfs.${suffix}`, `lib/lfs.${suffix}`]],
-      license: "docs/license.html", notice: "lua/luafilesystem/LICENSE.html",
-      markers: ["<h1>License</h1>", "The LuaFileSystem authors"] },
     { name: "LPegLabel", rockName: "LPegLabel", directory: "lpeglabel", version: "1.6.2-1",
       payloads: [[`lib/lua/5.5/lpeglabel.${suffix}`, `lib/lpeglabel.${suffix}`],
         ["share/lua/5.5/relabel.lua", "lua/relabel.lua"]],
       license: "doc/LICENSE", notice: "lua/lpeglabel/LICENSE",
-      markers: ["The MIT License (MIT)", "Sérgio Medeiros"] },
-    { name: "luv", rockName: "luv", version: "1.53.0-1",
-      payloads: [[`lib/lua/5.5/luv.${suffix}`, `lib/luv.${suffix}`]],
-      license: "doc/LICENSE.txt", notice: "lua/luv/LICENSE.txt",
-      markers: ["Apache License", "Version 2.0, January 2004"] }
+      markers: ["The MIT License (MIT)", "Sérgio Medeiros"] }
   ];
 }
 
@@ -92,22 +79,20 @@ async function regularFile(filename) {
   return readFile(filename);
 }
 
-export function extractInspectLicense(contents, source) {
-  const match = contents.match(/inspect\._LICENSE\s*=\s*\[\[\r?\n([\s\S]*?)\]\]/);
-  assert(match, `inspect license source mismatch in ${source}: _LICENSE is missing`);
-  return `${match[1].replace(/\r?\n$/, "")}\n`;
-}
-
 // LuaRocks owns installed module/version/checksum metadata. Use those ordinary
 // manifests directly; the consumer does not invent a parallel source receipt.
-export async function verifyCompilerRocks(sdk, {
-  platform = process.platform,
-  manifestReader = (filename) => readRockManifest(filename, {
+function defaultManifestReader(sdk, platform) {
+  return (filename) => readRockManifest(filename, {
     lua: path.join(sdk, "bin", platform === "win32" ? "lua.exe" : "lua")
-  })
+  });
+}
+
+export async function verifyBundledLuaRocks(sdk, {
+  platform = process.platform,
+  manifestReader = defaultManifestReader(sdk, platform)
 } = {}) {
   const result = [];
-  for (const component of compilerRocks(platform)) {
+  for (const component of bundledLuaRocks(platform)) {
     const directory = rockDirectory(sdk, component);
     const specName = `${component.directory ?? component.rockName}-${component.version}.rockspec`;
     const specFile = path.join(directory, specName);
@@ -129,15 +114,59 @@ export async function verifyCompilerRocks(sdk, {
     }
     await verify(specFile, specName);
     for (const [installed, member] of component.payloads) await verify(path.join(sdk, installed), member);
-    const licenseSource = component.embeddedLicense
-      ? path.join(sdk, component.embeddedLicense) : path.join(directory, component.license);
-    const license = component.embeddedLicense
-      ? extractInspectLicense((await regularFile(licenseSource)).toString("utf8"), licenseSource)
-      : (await verify(licenseSource, component.license)).toString("utf8");
+    const licenseSource = path.join(directory, component.license);
+    const license = (await verify(licenseSource, component.license)).toString("utf8");
     for (const marker of component.markers) {
       assert(license.includes(marker), `${component.name} license source mismatch in ${licenseSource}: ${marker}`);
     }
     result.push({ ...component, licenseSource, license });
   }
   return result;
+}
+
+// LuaRocks installs Titan's own license and third-party notices with the titan
+// rock. Verify them against its manifest, so the VSIX ships exactly the notices
+// of the SDK whose runtime and compiler providers it stages.
+export const titanNoticeMarkers = {
+  "LICENSES/libuv-LICENSE": "libuv project contributors",
+  "LICENSES/lua-LICENSE": "Lua.org, PUC-Rio",
+  "LICENSES/lpeglabel-LICENSE": "Sérgio Medeiros",
+  "LICENSES/openssl-LICENSE": "Apache License",
+  "LICENSES/sqlite3-LICENSE": "disclaims copyright",
+  "LICENSES/llhttp-LICENSE": "Fedor Indutny"
+};
+
+export async function titanRockNotices(sdk, {
+  platform = process.platform,
+  series = "0.7",
+  manifestReader = defaultManifestReader(sdk, platform)
+} = {}) {
+  const rocks = path.join(sdk, "lib", "luarocks", "rocks-5.5", "titan");
+  const versions = (await readdir(rocks, { withFileTypes: true }).catch((error) => {
+    throw new Error(`cannot find the installed titan rock under ${rocks}: ${error.message}`);
+  })).filter((entry) => entry.isDirectory() && entry.name.startsWith(`${series}.`)).map((entry) => entry.name);
+  assert.equal(versions.length, 1,
+    `expected exactly one installed titan ${series} rock under ${rocks}, found ${JSON.stringify(versions)}`);
+  const [version] = versions;
+  const directory = path.join(rocks, version);
+  const manifestFile = path.join(directory, "rock_manifest");
+  await regularFile(manifestFile);
+  const manifest = await manifestReader(manifestFile);
+  const members = [...manifest.keys()].filter((member) =>
+    member === "LICENSE" || member === "THIRD_PARTY_NOTICES.md" || /^LICENSES\/[^/]+$/.test(member)).sort();
+  for (const required of ["LICENSE", "THIRD_PARTY_NOTICES.md", ...Object.keys(titanNoticeMarkers)]) {
+    assert(members.includes(required), `titan rock manifest does not own ${required}: ${manifestFile}`);
+  }
+  const files = [];
+  for (const member of members) {
+    const filename = path.join(directory, ...member.split("/"));
+    const contents = await regularFile(filename);
+    assert.equal(createHash("md5").update(contents).digest("hex"), manifest.get(member),
+      `LuaRocks manifest checksum mismatch: ${filename}`);
+    const marker = titanNoticeMarkers[member];
+    assert(marker === undefined || contents.toString("utf8").includes(marker),
+      `Titan notice source mismatch in ${filename}: ${marker}`);
+    files.push({ member, filename });
+  }
+  return { version, directory, files };
 }

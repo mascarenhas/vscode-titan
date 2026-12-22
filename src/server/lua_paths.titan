@@ -1,4 +1,4 @@
---- Configure embedded Lua source and native-module search paths for compiler loading.
+--- Configure embedded Lua source and native-module search paths for the SDK's Lua modules.
 -- @module server.lua_paths
 
 foreign import "compiler_io_platform.h"
@@ -13,14 +13,14 @@ local const DEFAULT_LUA_PATH = "./?.lua"
 local const DEFAULT_LUA_CPATH = "./?.so"
 
 local function set_package_paths(path: string, cpath: string)
-  local set_paths = lua.load(
+  const set_paths = lua.load(
     "package.path, package.cpath = ...",
     "=titan-language-server.lua-paths", nil)
   set_paths(path, cpath)
 end
 
 local function current_package_paths(): (string, string)
-  local get_paths = lua.load(
+  const get_paths = lua.load(
     "return package.path, package.cpath",
     "=titan-language-server.lua-paths", nil)
   return get_paths()
@@ -28,39 +28,29 @@ end
 
 --- Apply independent source/native Lua path overrides and return the selected paths.
 function configure(): (string, string)
-  local path = os.getenv(LUA_PATH_ENVIRONMENT_VARIABLE) or DEFAULT_LUA_PATH
+  const path = os.getenv(LUA_PATH_ENVIRONMENT_VARIABLE) or DEFAULT_LUA_PATH
   local default_cpath = DEFAULT_LUA_CPATH
   if ffi.VSCODE_TITAN_WINDOWS ~= 0 then default_cpath = "./?.dll" end
-  local cpath =
+  const cpath =
     os.getenv(LUA_CPATH_ENVIRONMENT_VARIABLE) or default_cpath
   set_package_paths(path, cpath)
   return path, cpath
 end
 
 local function compiler_root_paths(prefix: string): (string, string)
-  local source = paths.to_slash(paths.join(prefix, "share/lua/5.5"))
-  local native = paths.to_slash(paths.join(prefix, "lib/lua/5.5"))
-  local path = source .. "/?.lua;" .. source .. "/?/init.lua"
+  const source = paths.to_slash(paths.join(prefix, "share/lua/5.5"))
+  const native = paths.to_slash(paths.join(prefix, "lib/lua/5.5"))
+  const path = source .. "/?.lua;" .. source .. "/?/init.lua"
   local cpath = native .. "/?.so"
   if ffi.VSCODE_TITAN_WINDOWS ~= 0 then cpath = native .. "/?.dll" end
   return path, cpath
 end
 
--- A selected SDK supplies its own compiler Lua, native modules, headers and
--- providers. Inherited TITAN_* provider paths could otherwise mix another
--- installation into this worker, and os.spawn cannot remove a variable, so the
--- worker removes them here before any compiler module is required.
---
--- They must be removed rather than assigned an empty string: the driver reads
--- `platform.getenv("TITAN_PATH_0_6") or platform.getenv("TITAN_PATH")`, and in
--- Lua `""` is a present value, so an empty assignment would replace the
--- selected prefix's own default provider path with an empty entry list.
---- Select one installed SDK prefix for this process before compiler modules load.
+-- The router starts a selected SDK's worker with that SDK's TITAN_ROOT and
+-- provider path, so the compiler this process linked is already the SDK's.
+-- Its Lua modules (the .d.ts generator) come from the same prefix.
+--- Select one installed SDK prefix's Lua modules for this process.
 function select_compiler_root(prefix: string): (string, string)
-  os.setenv("TITAN_ROOT", prefix)
-  os.unsetenv("TITAN_PATH_0_6")
-  os.unsetenv("TITAN_PATH")
-  os.unsetenv("TITAN_SOURCE_PATH")
   local path, cpath = compiler_root_paths(prefix)
   set_package_paths(path, cpath)
   return path, cpath

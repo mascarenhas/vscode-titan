@@ -1,8 +1,8 @@
 # Inside `vscode-titan`: Building a Language Server in Titan
 
-`vscode-titan` ships a VS Code extension and a standalone stdio language server for [Titan](https://github.com/mascarenhas/titan), written in Titan itself. The server totals roughly 35,700 lines of production Titan across 47 logical modules (64 `.titan` source files, including five multi-file folder modules), verified by roughly 33,400 lines of native `titan.test` suites alongside a thin TypeScript client in [`src/extension/`](../src/extension/extension.ts).
+`vscode-titan` ships a VS Code extension and a standalone stdio language server for [Titan](https://github.com/mascarenhas/titan), written in Titan itself. The server totals roughly 30,000 lines of production Titan across 46 logical modules (71 `.titan` source files, including five multi-file folder modules), verified by roughly 25,800 lines of native `titan.test` suites alongside a thin TypeScript client in [`src/extension/`](../src/extension/extension.ts).
 
-As a real systems application, the codebase exercises Titan's core abstractions together under production constraints: static nominal types across dynamic JSON and Lua boundaries, folder-module encapsulation, `const` value records and read-only array views, exhaustive tagged unions, structural `io` interfaces, cooperative `async` Tasks with deterministic cancellation, SQLite persistence, and C FFI. This guide walks through the server from its process boundary down to incremental storage and unsaved completion, pairing each architectural decision with the Titan code that implements it.
+As a real systems application, the codebase exercises Titan's core abstractions together under production constraints: static nominal types across dynamic JSON boundaries, folder-module encapsulation, `const` value records and read-only array views, exhaustive tagged unions, structural `io` interfaces, cooperative `async` Tasks with deterministic cancellation, SQLite persistence, and C FFI. This guide walks through the server from its process boundary down to incremental storage and unsaved completion, pairing each architectural decision with the Titan code that implements it.
 
 For installation, editor settings, `titan-config.lua` reference, and standalone client setup, use the task-oriented guides:
 
@@ -12,7 +12,7 @@ For installation, editor settings, `titan-config.lua` reference, and standalone 
 
 ## System architecture
 
-One native executable runs in two modes. The default **router** process owns the client stdio session, tracks workspace roots, and supervises isolated per-root **worker** processes. Each worker loads one root's selected compiler Lua modules and C-header environment, indexes saved files into SQLite `main.*` tables, and runs private unsaved completions in connection-local `temp.*` tables.
+One native executable runs in two modes. The default **router** process owns the client stdio session, tracks workspace roots, and supervises isolated per-root **worker** processes. Each worker runs the compiler of one root's selected SDK, indexes saved files into SQLite `main.*` tables, and runs private unsaved completions in connection-local `temp.*` tables.
 
 ```mermaid
 flowchart LR
@@ -22,7 +22,7 @@ flowchart LR
   App["Worker Application (server.application)"]
   Project["Discovery, Graph & Service (server.project_service)"]
   Bridge["Compiler Bridge (server.compiler_bridge)"]
-  Lua["External Compiler Lua & C FFI"]
+  Compiler["titan-compiler library & Clang query worker"]
   Store["SQLite Store (server.workspace_store)"]
   Queries["Saved Features & Unsaved Completion"]
 
@@ -32,7 +32,7 @@ flowchart LR
   App --> Project
   App --> Queries
   Project --> Bridge
-  Bridge --> Lua
+  Bridge --> Compiler
   Project --> Store
   Queries --> Store
   Queries --> Bridge
@@ -40,7 +40,7 @@ flowchart LR
 
 ## Codebase map
 
-The 47 logical production Titan modules (plus five C/header helpers and eight TypeScript extension modules) divide into five architectural layers.
+The 45 logical production Titan modules (plus three C/header helpers and eight TypeScript extension modules) divide into five architectural layers.
 
 ### 1. Entrypoint, multi-root routing, and configuration
 
@@ -48,7 +48,7 @@ The 47 logical production Titan modules (plus five C/header helpers and eight Ty
 - `server.router` *(folder module, 4 files)* — Multi-root session router: [`router.titan`](../src/server/router/router.titan) (state, types, session loop), [`client_routing.titan`](../src/server/router/client_routing.titan) (root ownership, forwarding, `titan/workspaceStatus`), [`worker_lifecycle.titan`](../src/server/router/worker_lifecycle.titan) (spawn, crash accounting, settings revalidation, idle eviction), [`overlays_and_diagnostics.titan`](../src/server/router/overlays_and_diagnostics.titan) (buffer replay, diagnostic reconciliation, session indexing status).
 - `server.worker_process` ([`src/server/worker_process.titan`](../src/server/worker_process.titan)) — Child worker launch (`os.spawn`), framed stdio relay Tasks, stderr log forwarding, and bounded shutdown.
 - `server.roots` ([`src/server/roots.titan`](../src/server/roots.titan)) — Symlink-canonical path identity, root membership (`folder`, `discovered`, `released`), nearest-ancestor config discovery, and most-specific containment.
-- `server.root_settings` ([`src/server/root_settings.titan`](../src/server/root_settings.titan)) — Per-root SDK trust policy, prefix layout validation, reinstall stat fingerprinting, and `TITAN_PREFIX` probe isolation.
+- `server.root_settings` ([`src/server/root_settings.titan`](../src/server/root_settings.titan)) — Per-root SDK trust policy, prefix layout validation, and the stat identity that detects a reinstalled SDK.
 - `server.project_config` ([`src/server/project_config.titan`](../src/server/project_config.titan)) — Sandboxed Lua evaluation of `titan-config.lua` and `titan-config.local.lua` into normalized `ProjectConfig` records.
 - TypeScript extension (`src/extension/`) — [`extension.ts`](../src/extension/extension.ts), [`clientConfig.ts`](../src/extension/clientConfig.ts), [`workspaceUris.ts`](../src/extension/workspaceUris.ts), [`uriPaths.ts`](../src/extension/uriPaths.ts), [`indexingProtocol.ts`](../src/extension/indexingProtocol.ts), [`indexingStatus.ts`](../src/extension/indexingStatus.ts), [`outputChannel.ts`](../src/extension/outputChannel.ts), [`serverLog.ts`](../src/extension/serverLog.ts).
 
@@ -65,17 +65,15 @@ The 47 logical production Titan modules (plus five C/header helpers and eight Ty
 - `server.protocol` ([`src/server/protocol.titan`](../src/server/protocol.titan)) — Acknowledged stdin reader Task, serialized stdout writer Task, and ordered session teardown.
 - `server.logging` ([`src/server/logging.titan`](../src/server/logging.titan)) — Severity-filtered structured JSON log lines queued to a dedicated stderr writer Task.
 
-### 3. Compiler bridge, Lua interop, and C FFI
+### 3. Compiler bridge and native helpers
 
-- `server.compiler_bridge` *(folder module, 8 files)* — Typed boundary over the external Titan compiler: [`compiler_bridge.titan`](../src/server/compiler_bridge/compiler_bridge.titan), [`loader.titan`](../src/server/compiler_bridge/loader.titan), [`headers_and_providers.titan`](../src/server/compiler_bridge/headers_and_providers.titan), [`hover_summaries.titan`](../src/server/compiler_bridge/hover_summaries.titan), [`ast_walker.titan`](../src/server/compiler_bridge/ast_walker.titan), [`analysis.titan`](../src/server/compiler_bridge/analysis.titan), [`cache_and_completion.titan`](../src/server/compiler_bridge/cache_and_completion.titan), [`dts.titan`](../src/server/compiler_bridge/dts.titan).
-- `server.compiler_scheduler` ([`src/server/compiler_scheduler.titan`](../src/server/compiler_scheduler.titan)) — Zero-closure cooperative permit serializing shared compiler Lua state.
-- `server.compiler_io` ([`src/server/compiler_io.titan`](../src/server/compiler_io.titan)) — Task-aware filesystem and process I/O userdata proxy injected into the compiler.
-- `server.lua_paths` ([`src/server/lua_paths.titan`](../src/server/lua_paths.titan)) — `package.path`/`package.cpath` and `TITAN_*` environment setup before loading compiler Lua.
+- `server.compiler_bridge` *(folder module, 14 files)* — Typed use of the SDK's `titan-compiler` library: checking, completion, and conversion into the server's own records. [Chapter 3](compiler-bridge.md#files-of-the-bridge) lists its files.
+- `server.compiler_scheduler` ([`src/server/compiler_scheduler.titan`](../src/server/compiler_scheduler.titan)) — Cooperative permit that gives one Task at a time the compiler.
+- `server.compiler_io` ([`src/server/compiler_io.titan`](../src/server/compiler_io.titan)) — `lstat` identities of compiled providers.
+- `server.lua_paths` ([`src/server/lua_paths.titan`](../src/server/lua_paths.titan)) — `package.path` and `package.cpath` for the Lua `.d.ts` bindings generator.
 - `server.documentation` ([`src/server/documentation.titan`](../src/server/documentation.titan)) — Detached LDoc tag rendering and manual-link sanitization.
-- `server.embedded_interfaces` ([`src/server/embedded_interfaces.titan`](../src/server/embedded_interfaces.titan)) — Metadata-only standard-library interface provider embedded in the server image.
-- `server.selected_interfaces` ([`src/server/selected_interfaces.titan`](../src/server/selected_interfaces.titan)) — Subprocess interface extraction for a selected Windows SDK's `titan.dll`.
-- `server.content_identity` ([`src/server/content_identity.titan`](../src/server/content_identity.titan)) — OpenSSL SHA-256 digests over `owned` C buffers and filesystem stat identities.
-- C and header helpers — [`compiler_io_clock.c`](../src/server/compiler_io_clock.c), [`compiler_io_clock.h`](../src/server/compiler_io_clock.h), [`compiler_io_platform.h`](../src/server/compiler_io_platform.h), [`embedded_interfaces_native.h`](../src/server/embedded_interfaces_native.h), [`embedded_interfaces_windows.c`](../src/server/embedded_interfaces_windows.c).
+- `server.content_identity` ([`src/server/content_identity.titan`](../src/server/content_identity.titan)) — SHA-256 digests and filesystem stat identities.
+- C and header helpers — [`compiler_io_clock.c`](../src/server/compiler_io_clock.c), [`compiler_io_clock.h`](../src/server/compiler_io_clock.h), [`compiler_io_platform.h`](../src/server/compiler_io_platform.h).
 
 ### 4. Incremental indexing, provenance, and SQLite storage
 
@@ -85,10 +83,10 @@ The 47 logical production Titan modules (plus five C/header helpers and eight Ty
 - `server.project_metadata` ([`src/server/project_metadata.titan`](../src/server/project_metadata.titan)) — Persistent diagnostics, manifests, and external/header provenance tables.
 - `server.project_service` *(folder module, 3 files)* — Incremental refresh engine: [`project_service.titan`](../src/server/project_service/project_service.titan), [`scan_and_provenance.titan`](../src/server/project_service/scan_and_provenance.titan), [`analysis_commit.titan`](../src/server/project_service/analysis_commit.titan).
 - `server.dts_sync` ([`src/server/dts_sync.titan`](../src/server/dts_sync.titan)) — Browser-target `.d.ts` binding synchronization, warm witness caching, checked-leaf I/O, atomic output writes, and safe orphan cleanup.
-- `server.project_loader` ([`src/server/project_loader.titan`](../src/server/project_loader.titan)) — Production compiler wiring, cache validation, and deferred cached-body `Restoration`.
+- `server.project_loader` ([`src/server/project_loader.titan`](../src/server/project_loader.titan)) — Production wiring of the compiler, cache and project service.
 - `server.workspace_store` ([`src/server/workspace_store.titan`](../src/server/workspace_store.titan)) — Cooperative SQLite connection leases and batched multi-row `INSERT` writers.
-- `server.workspace_cache` ([`src/server/workspace_cache.titan`](../src/server/workspace_cache.titan)) — Workspace cache compatibility, binary payload staging, and publication reuse.
-- `server.header_store` ([`src/server/header_store.titan`](../src/server/header_store.titan)) — Four-scope normalized C-header dependency closure storage.
+- `server.workspace_cache` ([`src/server/workspace_cache.titan`](../src/server/workspace_cache.titan)) — Workspace cache compatibility and publication reuse.
+- `server.header_store` ([`src/server/header_store.titan`](../src/server/header_store.titan)) — Ordered C-header dependencies of each module.
 - `server.source_text` ([`src/server/source_text.titan`](../src/server/source_text.titan)) — UTF-16/byte-offset binary search, path normalization, and file URI conversion.
 
 ### 5. Application lifecycle, saved semantics, and private completion
@@ -121,8 +119,8 @@ Use this index to jump straight to a Titan language or standard-library pattern 
 | `async` Tasks, `ResumeToken`, `defer`, and cancellation | [Ch. 2](protocol-and-concurrency.md), [Ch. 3](compiler-bridge.md) | `ResponseQueue:take` ([`response_queue.titan`](../src/server/response_queue.titan)), `PendingRequest:wait` ([`outbound_requests.titan`](../src/server/outbound_requests.titan)), `Permit` ([`compiler_scheduler.titan`](../src/server/compiler_scheduler.titan)) |
 | `os.spawn` child streams and `for line in io.lines` | [Ch. 1](server-data-flow.md) | `spawn`, `WorkerProcess:read_diagnostics` ([`worker_process.titan`](../src/server/worker_process.titan)) |
 | `strings.writer()` and variadic `...: value` forwarding | [Ch. 3](compiler-bridge.md), [Ch. 4](sqlite-backend-storage.md) | `Documentation:markdown` ([`documentation.titan`](../src/server/documentation.titan)), `Batch` ([`workspace_store.titan`](../src/server/workspace_store.titan)) |
-| `import "lua"` sandboxing and userdata proxies | [Ch. 3](compiler-bridge.md) | `CompilerIO` ([`compiler_io.titan`](../src/server/compiler_io.titan)), `configure` ([`lua_paths.titan`](../src/server/lua_paths.titan)) |
-| `foreign import`, `owned` C buffers, and Lua C API | [Ch. 3](compiler-bridge.md) | `digest` ([`content_identity.titan`](../src/server/content_identity.titan)), `provider` ([`embedded_interfaces.titan`](../src/server/embedded_interfaces.titan)) |
+| `import "lua"` and Lua module paths | [Ch. 3](compiler-bridge.md) | `Compiler:dts_module` ([`dts.titan`](../src/server/compiler_bridge/dts.titan)), `configure` ([`lua_paths.titan`](../src/server/lua_paths.titan)) |
+| Implementing a library's Interface | [Ch. 3](compiler-bridge.md) | `Queries` ([`queries.titan`](../src/server/compiler_bridge/queries.titan)), `ProviderFiles` ([`providers.titan`](../src/server/compiler_bridge/providers.titan)) |
 | `sqlite3` leases, `temp.*` tables, and `titanc --test` | [Ch. 4](sqlite-backend-storage.md), [Ch. 6](completion.md), [App. A](native-build.md) | `Store:acquire` ([`workspace_store.titan`](../src/server/workspace_store.titan)), `Store:select` ([`completion_store.titan`](../src/server/completion_store.titan)), [`tests.titan`](../src/server/tests.titan) |
 
 ## Table of contents
@@ -131,13 +129,13 @@ Use this index to jump straight to a Titan language or standard-library pattern 
 
 1. **[Chapter 1: Process Architecture, Multi-Root Routing, and Configuration](server-data-flow.md)** — How one executable splits into a compiler-free router and isolated per-root workers, canonicalizes symlinked roots, enforces SDK trust and compatibility, and wires one production composition path.
 2. **[Chapter 2: Framing, JSON-RPC Transport, and Cooperative Concurrency](protocol-and-concurrency.md)** — Polymorphic `Content-Length` framing, strict JSON/reflection decoding, five-state LSP lifecycle validation, O(1) cursor queues with `async.ResumeToken`, synchronous pre-Task state capture, and bounded outbound requests.
-3. **[Chapter 3: Crossing the Lua and C Boundaries](compiler-bridge.md)** — The eight-file `compiler_bridge` folder module, optional `titan-compiler.dts` binding generation, zero-closure cooperative permits, narrow Lua AST decoding, DAG-safe traversal, detached LDoc formatting, userdata-proxy isolation, and raw Lua/OpenSSL C FFI.
-4. **[Chapter 4: Incremental Indexing, Provenance, and SQLite Storage](sqlite-backend-storage.md)** — Target-aware module discovery, symlink-fenced watching, browser `.d.ts` binding synchronization, fixed-point refresh with SHA-256 manifest digests, deferred cached-body restoration, cooperative SQLite leases, batched writers, and four-scope C-header provenance.
-5. **[Chapter 5: Saved-File Intelligence — Navigation, Hover, Folding, Diagnostics, and Rename](semantic-features.md)** — Scalar SQL occurrence queries, `@dts_origin` definition vs. implementation navigation, nominal record vs. multi-part union design, shorthand-preserving rename with compiler preflight, lexer-free comment folding, epoch-fenced view publication, and pull-diagnostic freshness barriers.
-6. **[Chapter 6: Unsaved Buffers — Private Completion and Live Hover](completion.md)** — Immutable editor buffer captures, disk-free completion discovery, compiler hole injection, `PRAGMA temp_store = MEMORY` candidate ranking, provisional responses, and debounced live hover over recent edits.
+3. **[Chapter 3: Talking to the Compiler](compiler-bridge.md)** — The `compiler_bridge` folder module: SDK selection, incremental checking, declaration identities, remembered Clang answers and compiled providers, completion, LDoc formatting, and the Lua `.d.ts` bindings generator.
+4. **[Chapter 4: Incremental Indexing, Provenance, and SQLite Storage](sqlite-backend-storage.md)** — Target-aware module discovery, symlink-fenced watching, browser `.d.ts` binding synchronization, fixed-point refresh with SHA-256 manifest digests, cooperative SQLite leases, batched writers, and C-header provenance.
+5. **[Chapter 5: Saved-File Intelligence — Navigation, Hover, Folding, Diagnostics, and Rename](semantic-features.md)** — Scalar SQL occurrence queries, `@dts_origin` definition vs. implementation navigation, nominal record vs. multi-part union design, shorthand-preserving rename with compiler preflight, structural and comment folding, epoch-fenced view publication, and pull-diagnostic freshness barriers.
+6. **[Chapter 6: Unsaved Buffers — Private Completion and Live Hover](completion.md)** — Immutable editor buffer captures, disk-free completion discovery, `PRAGMA temp_store = MEMORY` candidate ranking, provisional responses, and debounced live hover over recent edits.
 
 ### Engineering appendices
 
-- **[Appendix A: Build System, Static Providers, Testing, and Packaging](native-build.md)** — SDK selection, `titanc --incremental --static` object ownership, `production` vs. `validation` profiles, two-shard native tests, paired browser semantic pack, CI lanes, and the Windows CLANG64 build.
-- **[Appendix B: Executable Line Coverage](coverage.md)** — Opt-in `titanc --coverage` aggregate builds, folder-module contributor discovery, and gcov/gcovr reporting.
+- **[Appendix A: Build System, Dynamic Providers, Testing, and Packaging](native-build.md)** — SDK selection, incremental builds linked dynamically against `titan` and `titan-compiler`, `production` and `validation` profiles, two-shard native tests, the browser target pack, CI lanes, and the Windows CLANG64 build.
+- **[Appendix B: Executable Line Coverage](coverage.md)** — Opt-in `titanc --coverage` aggregate builds, folder-module contributor discovery, and the reports they write.
 - **[Appendix C: Performance Measurement and Retired Evidence](benchmarks.md)** — Comparable benchmark rules, server and cache timing scripts, measured conclusions, and permalinks to retired investigation records.

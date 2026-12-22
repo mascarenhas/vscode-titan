@@ -3,7 +3,6 @@ local bridge = import "server.compiler_bridge"
 local graph = import "server.project_graph"
 local metadata = import "server.project_metadata"
 local stores = import "server.workspace_store"
-local header_store = import "server.header_store"
 local test_runtime = import "server.test_runtime"
 
 function test_project_metadata_roundtrips_named_origin_parts(_context: test.Context)
@@ -77,12 +76,8 @@ function test_project_metadata_roundtrips_ordered_batches_and_nullable_binary_fi
         "message\0\255" .. index, location, owner)
       local kind = bridge.CHeaderDependencyKind.file()
       if index % 2 == 0 then kind = bridge.CHeaderDependencyKind.search() end
-      local observation: bridge.HeaderObservation?
-      if index % 3 == 0 then
-        observation = bridge.HeaderObservation.new(index, index + 1, "guard\0\255" .. index)
-      end
       headers[index] = bridge.CHeaderDependency.new(kind, "include/" .. index .. ".h",
-        "header\0\255" .. index, observation)
+        "header\0\255" .. index)
     end
     access.connection:set_autocommit(false)
     cache:observe_project("folder", stamps)
@@ -130,15 +125,6 @@ function test_project_metadata_roundtrips_ordered_batches_and_nullable_binary_fi
         fingerprint.dependencies[index].identity == headers[index].identity and
         external.c_header_dependencies[index].path == headers[index].path,
         "external/header ordinal or binary input identity changed across batches")
-      local observation? = fingerprint.dependencies[index].observation
-      test.assert((observation ~= nil) == (index % 3 == 0),
-        "nullable header observation shifted bound columns")
-      if observation ~= nil then
-        test.assert(observation.modified_seconds == index and
-          observation.modified_nanoseconds == index + 1 and
-          observation.physical_identity == "guard\0\255" .. index,
-          "header observation did not preserve timestamps and binary physical identity")
-      end
     end
   end)
 end
@@ -156,18 +142,13 @@ function test_project_metadata_refreshes_observations_without_rewriting_semantic
     local source = metadata.SourceFileSnapshot.new("main.titan", "saved\0bytes", stamp)
     local origin = metadata.ExternalOrigin.source("main.titan", {"main.titan"})
     local header = bridge.CHeaderDependency.new(bridge.CHeaderDependencyKind.file(),
-      "input.h", "header-digest", bridge.HeaderObservation.new(1, 2, "header-physical"))
+      "input.h", "header-digest")
     cache:observe_project("main", {stamp})
     saved:write_project_sources("main", {source})
     saved:write_diagnostics("main", {bridge.Diagnostic.new(bridge.DiagnosticKind.type_error(),
       "retained diagnostic", nil, nil)})
-    saved:write_header("vendor", {header})
-    saved:write_header("other", {header})
-    local header_list: const {bridge.CHeaderDependency} = {header}
-    header_store.replace(access.connection, 2, "vendor", header_list)
     saved:write_external(metadata.ExternalModule.new("vendor", origin,
       graph.Manifest.new("public", "source"), {stamp}, "analyzed", {}, {}, {header}))
-    saved:write_fingerprint(metadata.ExternalFingerprint.new("vendor", false, true, origin, {stamp}, nil))
     stores.execute(access.connection,
       "CREATE TRIGGER retained_source BEFORE UPDATE OF contents,identity,physical_identity " ..
       "ON main.project_sources BEGIN SELECT RAISE(ABORT,'source payload rewritten'); END")
@@ -178,26 +159,12 @@ function test_project_metadata_refreshes_observations_without_rewriting_semantic
     saved:refresh_project_observations("main", {
       metadata.SourceFileSnapshot.new("main.titan", "must not replace contents", touched)})
     saved:refresh_external_observations("vendor", {touched})
-    saved:refresh_fingerprint_observations("vendor", {touched})
-    saved:refresh_header_observations("vendor", {bridge.CHeaderDependency.new(
-      bridge.CHeaderDependencyKind.file(), "input.h", "header-digest",
-      bridge.HeaderObservation.new(3, 4, "header-physical"))})
     local project? = saved:project("main")
     local external? = saved:external("vendor")
-    local fingerprint? = saved:fingerprint("vendor")
-    local headers? = saved:header("vendor")
     test.assert(project ~= nil and project.source_files[1].contents == "saved\0bytes" and
       project.source_files[1].stamp.modified_seconds == 3 and #project.diagnostics == 1 and
       external ~= nil and external.analyzed_input_identity == "analyzed" and
-      external.stamps[1].modified_seconds == 3 and
-      fingerprint ~= nil and fingerprint.stamps[1].modified_seconds == 3 and
-      headers ~= nil and headers.dependencies[1].observation ~= nil and
-      headers.dependencies[1].observation.modified_seconds == 3 and
-      external.c_header_dependencies[1].observation ~= nil and
-      external.c_header_dependencies[1].observation.modified_seconds == 3,
-      "observation refresh lost source bytes, semantics, diagnostics, or a header owner")
-    test.assert(saved:header("other").dependencies[1].observation.modified_seconds == 1 and
-      header_store.read(access.connection, 2, "vendor")[1].observation.modified_seconds == 1,
-      "module refresh changed an unrelated module or artifact sharing the old observation")
+      external.stamps[1].modified_seconds == 3 and #external.c_header_dependencies == 1,
+      "observation refresh lost source bytes, semantics, diagnostics, or C header inputs")
   end)
 end

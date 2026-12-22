@@ -1,36 +1,32 @@
 # Browser analysis protocol fixture
 
-The `sdk` directory contains only the three browser analysis inputs. Its Wasm
-archive contains `titan.gc` and all four object parts of `titan.browser`,
-rebuilt from the pinned source rock under `/tmp/titan-browser-fixture`. The
-regenerator strips DWARF with the pinned `wasi-sdk` 34 `llvm-objcopy` and verifies
-exact public `.titan.meta` bytes, each Wasm fingerprint and the aggregate
-linker-visible symbol inventory against the full pack. The separate
-`browser_external` archive exercises project binary lookup.
+The `sdk` directory is a minimal installation root for browser analysis: the
+browser target pack manifest `target.tpk`, its sealed `build-profile`, and a
+`titan.a` holding only `titan.browser` and `titan.gc` from the installed
+browser standard provider, without DWARF. The separate `browser_external`
+archive exercises project binary lookup. Browser analysis needs no
+`wasi-sdk`; the fixture source imports no C headers, so the pack's `include`
+and `sysroot` trees are omitted.
 
-`provenance.json` pins the exact Titan source commit, matching source rock
-and full browser semantic pack, and the original asset hashes. `SHA256SUMS`
-covers the bytes accepted by the test suite. `LICENSE` and `lua-LICENSE`
-come from the producer SDK's notice inventory.
+`provenance.json` pins the Titan source commit, the `titan-browser` source
+rock, and the digests of the installed pack files the subset came from.
+`SHA256SUMS` covers the bytes accepted by the test suite. `LICENSE` and
+`lua-LICENSE` come from the installed `titan-browser` rock's notices.
 
-To regenerate, use a full, finished SDK that matches the verified rock and
-companion pack, with `wasi-sdk` 34 (`WASI_SDK_PATH`) and Binaryen `version_133`
-(`BINARYEN_ROOT` or `wasm-opt` on `PATH`) available. From the repository root:
+To regenerate, use an SDK with the matching `titan` and `titan-browser` rocks
+installed and `wasi-sdk` 34 (`WASI_SDK_PATH`), which supplies `llvm-ar` and
+`llvm-objcopy` and compiles the external archive. From the repository root:
 
 ```sh
 bash scripts/regenerate-browser-analysis-fixture.sh \
-  "$SDK" "$SOURCE_ROCK" "$SEMANTIC_PACK" "$WASI_SDK_PATH/bin/llvm-ar"
+  "$SDK" "$BROWSER_SOURCE_ROCK" "$TITAN_COMMIT"
 TITAN_ROOT="$SDK" node --test scripts/browser-analysis-fixture.test.mjs
 ```
 
-The second command needs the matching native compiler, not `wasi-sdk`. The
-regenerator refuses an existing scratch prefix. The fixture's semantics are
-reproducible; independent recompiles can change archive bytes because source
-certificates record filesystem and toolchain observations. The changing
-certificate can also move a pre-link GC transfer manifest pointer slot. The
-canonical descriptor is byte-reproducible for the same archive bytes. Across
-regenerations only the descriptor's provider digest changes. CI checks the
-checked-in assets against the checked-in `SHA256SUMS`.
+The regenerator builds under the fixed neutral root `/tmp/titan-browser-fixture`
+and refuses to reuse it, so the external archive is byte-reproducible for the
+same compiler, source and `wasi-sdk`. The test needs only the matching native
+compiler. CI checks the checked-in assets against the checked-in `SHA256SUMS`.
 
-Only disposable protocol-test prefixes may use this subset. The VSIX takes
-the full companion instead.
+Only disposable protocol-test roots use this subset. The VSIX stages the full
+installed browser target pack.

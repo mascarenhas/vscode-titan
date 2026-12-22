@@ -1,0 +1,325 @@
+-- The names C headers declare, for completion. Clang answers only about names
+-- it is asked for and refuses a question that includes an undeclared one, so
+-- this finds the file-scope declarations in the header text and asks about
+-- those.
+
+local const MAX_C_NAMES = 256
+
+-- A name the scan got wrong, such as a declaration under an `#if` that is
+-- off, costs one more question each.
+local const MAX_REFUSALS = 16
+
+-- Words that show a macro is a piece of a declaration or a statement.
+local const DECLARING_WORDS: {string: boolean} = {
+  ["const"] = true, ["do"] = true, ["enum"] = true, ["extern"] = true, ["for"] = true, ["if"] = true,
+  ["inline"] = true, ["register"] = true, ["restrict"] = true, ["return"] = true, ["static"] = true,
+  ["struct"] = true, ["typedef"] = true, ["union"] = true, ["volatile"] = true, ["while"] = true,
+}
+
+local function word_byte(byte: integer): boolean
+  return byte == 95 or (byte >= 48 and byte <= 57) or (byte >= 65 and byte <= 90) or
+    (byte >= 97 and byte <= 122)
+end
+
+local const BLANKS = " \t\r\n\v\f"
+
+local record HeaderScan
+  const text: string
+  const prefix: string
+  const types_only: boolean
+  const seen: {string: boolean}
+  const declared: {string}
+  const macros: {string}
+  at: integer
+end
+
+local function HeaderScan:add(list: {string}, word: string)
+  if strings.sub(word, 1, #self.prefix) ~= self.prefix or self.seen[word] then return end
+  -- Reserved names are an implementation's own.
+  if strings.sub(word, 1, 2) == "__" and strings.sub(self.prefix, 1, 2) ~= "__" then return end
+  self.seen[word] = true
+  list[#list + 1] = word
+end
+
+local function HeaderScan:mark(): string
+  return strings.sub(self.text, self.at, self.at)
+end
+
+local function HeaderScan:past(text: string)
+  const _, last? = strings.find(self.text, text, self.at, true)
+  if last then self.at = last + 1 else self.at = #self.text + 1 end
+end
+
+-- Past blanks, comments and literals.
+local function HeaderScan:skip()
+  while self.at <= #self.text do
+    const mark = self:mark()
+    const pair = strings.sub(self.text, self.at, self.at + 1)
+    if pair == "//" then self:past("\n")
+    elseif pair == "/*" then
+      self.at = self.at + 2
+      self:past("*/")
+    elseif mark == "\"" or mark == "'" then
+      self.at = self.at + 1
+      while self.at <= #self.text and self:mark() ~= mark do
+        if self:mark() == "\\" then self.at = self.at + 1 end
+        self.at = self.at + 1
+      end
+      self.at = self.at + 1
+    elseif strings.find(BLANKS, mark, 1, true) then self.at = self.at + 1
+    else return end
+  end
+end
+
+local function HeaderScan:blanks()
+  while self:mark() == " " or self:mark() == "\t" do self.at = self.at + 1 end
+end
+
+local function HeaderScan:word(): string
+  const first = self.at
+  while self.at <= #self.text and word_byte(strings.byte(self.text, self.at)) do self.at = self.at + 1 end
+  return strings.sub(self.text, first, self.at - 1)
+end
+
+-- Past the rest of a preprocessor line and its continuation lines.
+local function HeaderScan:line()
+  while self.at <= #self.text do
+    self:past("\n")
+    local last = self.at - 2
+    if last > 0 and strings.byte(self.text, last) == 13 then last = last - 1 end
+    if last < 1 or strings.byte(self.text, last) ~= 92 then return end
+  end
+end
+
+-- Whether a macro body reads like an expression.
+local function expression_like(body: string): boolean
+  local at = 1
+  local blank = true
+  while at <= #body do
+    const first = at
+    while at <= #body and word_byte(strings.byte(body, at)) do at = at + 1 end
+    if at > first then
+      const word = strings.sub(body, first, at - 1)
+      if DECLARING_WORDS[word] or strings.sub(word, 1, 2) == "__" then return false end
+      blank = false
+    else
+      const mark = strings.sub(body, at, at)
+      if strings.find("{};#", mark, 1, true) then return false end
+      if not strings.find(BLANKS, mark, 1, true) then blank = false end
+      at = at + 1
+    end
+  end
+  return not blank
+end
+
+-- A macro can be a value when it takes no arguments and has an expression.
+local function HeaderScan:directive()
+  self.at = self.at + 1
+  self:blanks()
+  if self:word() ~= "define" then
+    self:line()
+    return
+  end
+  self:blanks()
+  const name = self:word()
+  const callable = self:mark() == "("
+  const first = self.at
+  self:line()
+  if not self.types_only and not callable and expression_like(strings.sub(self.text, first, self.at - 1)) then
+    self:add(self.macros, name)
+  end
+end
+
+--- What the scan knows about the declaration it is inside.
+local record Declaring
+  is_type: boolean
+  -- A function's own name comes before any attribute macro's.
+  named_function: boolean
+  is_enum: boolean
+  in_enumerators: boolean
+  -- Depth of struct, union and function bodies, and of parentheses.
+  bodies: integer
+  parens: integer
+  -- The last word or mark; `(*` before the name in a function pointer.
+  previous: string
+end
+
+local function HeaderScan:name(word: string, now: Declaring)
+  if now.previous == "struct" or now.previous == "union" then
+    if self.types_only then self:add(self.declared, word) end
+    return
+  end
+  -- Titan names an enum only through a typedef.
+  if now.previous == "enum" then return end
+  if now.in_enumerators then
+    if not self.types_only and (now.previous == "{" or now.previous == ",") then self:add(self.declared, word) end
+    return
+  end
+  if now.is_type ~= self.types_only or now.named_function then return end
+  if now.parens > 1 or (now.parens == 1 and now.previous ~= "(*") then return end
+  -- The declared name is the one the declaration's punctuation follows.
+  const after = self:mark()
+  if after == "" or not strings.find("(;,=[)", after, 1, true) then return end
+  if after == "(" then
+    -- `result (*name)(...)` declares a pointer whose name is still to come.
+    local next_mark = self.at + 1
+    while strings.find(BLANKS, strings.sub(self.text, next_mark, next_mark), 1, true) and next_mark <= #self.text do
+      next_mark = next_mark + 1
+    end
+    if strings.sub(self.text, next_mark, next_mark) == "*" then return end
+    now.named_function = true
+  end
+  self:add(self.declared, word)
+end
+
+local function HeaderScan:declarations()
+  local now = Declaring(false, false, false, false, 0, 0, "")
+  self:skip()
+  while self.at <= #self.text and #self.declared < MAX_C_NAMES do
+    const mark = self:mark()
+    if mark == "#" then self:directive()
+    elseif word_byte(strings.byte(mark)) then
+      const word = self:word()
+      self:skip()
+      if now.bodies == 0 then
+        if word == "typedef" then now.is_type = true
+        elseif word == "enum" then now.is_enum = true
+        elseif strings.byte(word) > 57 then self:name(word, now) end
+      end
+      now.previous = word
+    else
+      self.at = self.at + 1
+      if mark == "{" then
+        if now.bodies > 0 then now.bodies = now.bodies + 1
+        elseif now.is_enum then now.in_enumerators = true
+        elseif now.previous ~= "extern" then now.bodies = 1 end
+      elseif mark == "}" then
+        if now.bodies > 0 then now.bodies = now.bodies - 1 end
+        now.in_enumerators = false
+        now.named_function = false
+      elseif mark == "(" then now.parens = now.parens + 1
+      elseif mark == ")" then now.parens = now.parens - 1
+      elseif mark == ";" and now.bodies == 0 then now = Declaring(false, false, false, false, 0, 0, "") end
+      now.previous = mark == "*" and now.previous == "(" and "(*" or mark
+    end
+    self:skip()
+  end
+end
+
+--- Declarations and value-like macros that start with `prefix`, at most
+-- MAX_C_NAMES together.
+local function header_names(paths_read: {string}, prefix: string, types_only: boolean): ({string}, {string})
+  const seen: {string: boolean} = {}
+  const declared: {string} = {}
+  const macros: {string} = {}
+  for index = 1, #paths_read do
+    if #declared == MAX_C_NAMES then break end
+    do
+      const text = fs.read_file(paths_read[index])
+      if prefix == "" or strings.find(text, prefix, 1, true) then
+        HeaderScan(text, prefix, types_only, seen, declared, macros, 1):declarations()
+      end
+    catch
+      if error is async.CancellationReason then raise end
+    end
+  end
+  while #declared + #macros > MAX_C_NAMES do macros[#macros] = nil end
+  return declared, macros
+end
+
+-- Append a question for each name. Every name gets its own span, by which a
+-- refusal identifies it.
+local function ask_names(questions: {cmodel.Query}, names: {string}, label: string, types_only: boolean)
+  const written = strings.writer()
+  for index = 1, #names do written:write(names[index] .. "\n") end
+  const list = source.SourceFile(label, label, written:drain(), 1)
+  local first = 1
+  for index = 1, #names do
+    const word = names[index]
+    const span = source.Span(list, first, first + #word)
+    first = first + #word + 1
+    if types_only then questions[#questions + 1] = cmodel.Query.type_name(word, span)
+    else questions[#questions + 1] = cmodel.Query.value_name(word, span) end
+  end
+end
+
+local function same_span(left: source.Span, right: source.Span): boolean
+  return left.file.canonical_path == right.file.canonical_path and left.first == right.first and
+    left.limit == right.limit
+end
+
+-- Drop the questions Clang refuses until it answers the rest. After too many
+-- refusals only the questions before the last one are asked: those are known
+-- to be good. Nil means a failure that names no question.
+local function Compiler:answered(environment: cmodel.Environment, asked: const {cmodel.Query}): cmodel.Answer?
+  local questions = asked
+  for attempt = 0, MAX_REFUSALS + 1 do
+    case self.queries:resolve(self.pack.spec, environment, questions, Running())
+    when ok(answer) then return answer
+    when failed(issues) then
+      local refused?: source.Span
+      case issues[1].reason
+      when located(item) then refused = item.span
+      else
+      end
+      if refused == nil then return nil end
+      const kept: {cmodel.Query} = {}
+      for index = 1, #questions do
+        if not same_span(questions[index].span, refused) then kept[#kept + 1] = questions[index]
+        elseif attempt >= MAX_REFUSALS then break end
+      end
+      if #kept == #questions then return nil end
+      questions = kept as const {cmodel.Query}
+    else raise BridgeError(COMPILER_MODULE, "compiler request was cancelled")
+    end
+  end
+  return nil
+end
+
+-- C declarations for completion: those the module names, and those its headers
+-- declare with the typed prefix. The flag reports that the list was cut short.
+local function Compiler:c_catalog(edited: Edited, prefix: string, types_only: boolean,
+                                  hole: source.Span): (cmodel.Answer?, boolean)
+  const name = edited.tree.name
+  -- Checking stops at the first unknown name, which here is the unfinished
+  -- one. The module's last complete check knows what the rest of it uses.
+  const complete? = self.queries.answered[name]
+  self.queries.asked[name] = nil
+  self:check(edited.tree, edited.edges, {})
+  const attempted? = self.queries.asked[name]
+  if attempted == nil then return nil, false end
+  defer do self.queries.answered[name] = complete end
+  const questions: {cmodel.Query} = {}
+  const seen: {string: boolean} = {}
+  const collect = function (list: const {cmodel.Query})
+    for index = 1, #list do
+      const question = list[index]
+      const key = (question.type_only and "T" or "V") .. question.name
+      if not seen[key] and not same_span(question.span, hole) then
+        seen[key] = true
+        questions[#questions + 1] = question
+      end
+    end
+  end
+  collect(attempted.questions)
+  if complete then collect(complete.questions) end
+  const known? = self:answered(attempted.environment, questions as const {cmodel.Query})
+  if known == nil then return nil, false end
+  const headers: {string} = {}
+  for index = 1, #known.observations do
+    const path? = known.observations[index].resolved
+    if path then headers[#headers + 1] = path end
+  end
+  const declared, macros = header_names(headers, prefix, types_only)
+  if #declared + #macros == 0 then return known, false end
+  ask_names(questions, declared, "C declarations", types_only)
+  if #macros > 0 then
+    const all: {cmodel.Query} = {...questions}
+    ask_names(all, macros, "C macros", false)
+    const answer? = self:answered(attempted.environment, all as const {cmodel.Query})
+    if answer then return answer, #declared + #macros == MAX_C_NAMES end
+    -- One macro that is no expression fails the question for all of them.
+  end
+  const answer? = self:answered(attempted.environment, questions as const {cmodel.Query})
+  return answer or known, answer == nil or #macros > 0 or #declared == MAX_C_NAMES
+end

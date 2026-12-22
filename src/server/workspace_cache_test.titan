@@ -3,7 +3,6 @@ local async = import "async"
 local fs = import "fs"
 local sqlite3 = import "sqlite3"
 local strings = import "string"
-local lua = import "lua"
 local test = import "test"
 local caches = import "server.workspace_cache"
 local sql = import "server.workspace_store"
@@ -12,8 +11,6 @@ local identity = import "server.content_identity"
 local test_runtime = import "server.test_runtime"
 local features = import "server.semantic_features"
 local published_diagnostics = import "server.published_diagnostics"
-local graph = import "server.project_graph"
-local headers = import "server.header_store"
 local completion = import "server.completion_store"
 local os = import "os"
 local project_loader = import "server.project_loader"
@@ -21,7 +18,6 @@ local project_service = import "server.project_service"
 local semantic_index = import "server.semantic_index"
 local source_text = import "server.source_text"
 local test_paths = import "server.test_paths"
-foreign import "utime.h"
 
 local function new_root(): string
   local root = fs.tmpname()
@@ -40,81 +36,26 @@ local function cleanup(root: string)
   fs.rmdir(root)
 end
 
+-- One checked module and every table a complete saved view owns.
 local function initialize_revision(cache: caches.Cache)
   local access = cache.store:acquire()
   defer access:release()
   features.initialize_schema(access.connection)
   published_diagnostics.initialize_schema(access.connection)
-  sql.execute(access.connection,"CREATE TABLE IF NOT EXISTS main.graph_modules(" ..
+  sql.execute(access.connection, "CREATE TABLE IF NOT EXISTS main.graph_modules(" ..
     "name TEXT PRIMARY KEY,provenance INTEGER,state INTEGER,revision INTEGER)")
-  sql.execute(access.connection,"INSERT INTO main.graph_modules VALUES('main',0,2,1) " ..
+  sql.execute(access.connection, "INSERT INTO main.graph_modules VALUES('main',0,2,1) " ..
     "ON CONFLICT(name) DO NOTHING")
-  headers.replace(access.connection, 0, "main",
-    {} as const {bridge.CHeaderDependency})
-  completion.publish_saved(access.connection, {
-    completion.SavedDescriptor.new("main", 1, 2, "project", "/main.titan",
-      "test-descriptor", "", nil, {"/main.titan"}, {}, {}, {}),
-  }, {"main"}, bridge.CompilerConfiguration.new())
+  sql.execute(access.connection, "INSERT INTO main.graph_modules VALUES('failed',0,3,2) " ..
+    "ON CONFLICT(name) DO NOTHING")
+  completion.publish_saved(access.connection, {completion.SavedModule("main", "project")}, nil, nil, nil, nil)
 end
 
-function test_workspace_cache_rejects_project_payload_ahead_of_its_publication(
-    _context: test.Context)
-  test_runtime.run(function ()
-    local root = new_root()
-    defer cleanup(root)
-    local cache = caches.open(root,"crash-window")
-    initialize_revision(cache)
-    cache:prepare()
-    cache:set_projects({bridge.ProjectPayload.new("main","old-checked-graph")})
-    publish(cache)
-    do
-      local access = cache.store:acquire()
-      defer access:release()
-      sql.execute(access.connection,"UPDATE main.graph_modules SET revision=2 WHERE name='main'")
-    end
-    cache.store:close()
-    local reopened = caches.open(root,"crash-window")
-    defer reopened.store:close()
-    test.assert(#reopened:project_payloads() == 0 and not reopened:prepare(),
-      "restart hydrated an old payload after newer compiler work committed alone")
-  end)
-end
-
-function test_workspace_cache_missing_semantic_table_rebuilds_materialized_view(
-    _context: test.Context)
-  test_runtime.run(function ()
-    local missing_tables = {"semantic_hovers", "semantic_files", "semantic_dts_origins",
-      "completion_members", "completion_descriptors", "completion_configuration"}
-    for index = 1, #missing_tables do
-      local cache = caches.memory("missing-table")
-      defer cache.store:close()
-      initialize_revision(cache)
-      do
-        local access = cache.store:acquire()
-        defer access:release()
-        sql.execute(access.connection,
-          "INSERT INTO main.graph_modules VALUES('failed',0,3,2)")
-        sql.execute(access.connection,
-          "INSERT INTO main.semantic_projects VALUES(CAST('main' AS BLOB),1,1,2)," ..
-          "(CAST('failed' AS BLOB),2,2,3)")
-      end
-      cache:prepare()
-      cache:set_projects({bridge.ProjectPayload.new("main","checked-graph")})
-      publish(cache)
-      test.assert(#cache:unpublished_projects() == 0,
-        "complete publication selected an unchanged module for rechecking")
-      do
-        local access = cache.store:acquire()
-        defer access:release()
-        sql.execute(access.connection,"DROP TABLE main." .. missing_tables[index])
-      end
-      test.assert(#cache:project_payloads() == 1 and not cache:prepare(),
-        "missing materialized table was treated as a reusable complete view")
-      local recheck = cache:unpublished_projects()
-      test.assert(#recheck == 1 and recheck[1] == "main",
-        "incomplete publication did not require a fresh clean snapshot or rechecked a failed module")
-    end
-  end)
+local function unpublished(cache: caches.Cache): string
+  local names = cache:unpublished_projects()
+  if #names == 0 then return "" end
+  test.assert(#names == 1, "a failed module was selected for another check")
+  return names[1]
 end
 
 local function publish(cache: caches.Cache)
@@ -126,6 +67,61 @@ local function publish(cache: caches.Cache)
     "UPDATE main.store_state SET published_generation=3 WHERE singleton=1")
   access.connection:commit()
   cache:publication_committed()
+end
+
+local function publish_saved_view(cache: caches.Cache)
+  initialize_revision(cache)
+  test.assert(not cache:prepare(), "an unpublished view was treated as reusable")
+  test.assert(unpublished(cache) == "main", "a checked module without facts was not selected for a recheck")
+  do
+    local access = cache.store:acquire()
+    defer access:release()
+    sql.execute(access.connection, "INSERT INTO main.semantic_projects VALUES(CAST('main' AS BLOB),1,1,2)," ..
+      "(CAST('failed' AS BLOB),2,2,3)")
+  end
+  publish(cache)
+  test.assert(unpublished(cache) == "", "a published module was selected for a recheck")
+  test.assert(cache:prepare(), "a complete publication was not reusable")
+end
+
+function test_workspace_cache_rejects_a_view_behind_the_graph_revisions(_context: test.Context)
+  test_runtime.run(function ()
+    local root = new_root()
+    defer cleanup(root)
+    local cache = caches.open(root, "crash-window")
+    publish_saved_view(cache)
+    do
+      local access = cache.store:acquire()
+      defer access:release()
+      sql.execute(access.connection, "UPDATE main.graph_modules SET revision=2 WHERE name='main'")
+    end
+    cache.store:close()
+    local reopened = caches.open(root, "crash-window")
+    defer reopened.store:close()
+    test.assert(not reopened:prepare(),
+      "restart reused a saved view after newer compiler work committed alone")
+    test.assert(unpublished(reopened) == "main",
+      "restart did not recheck a module whose newer revision was never published")
+  end)
+end
+
+function test_workspace_cache_missing_table_rebuilds_the_saved_view(_context: test.Context)
+  test_runtime.run(function ()
+    local tables = {"semantic_folds", "semantic_files", "semantic_dts_origins",
+      "completion_descriptors", "completion_configuration"}
+    for index = 1, #tables do
+      local cache = caches.memory("missing-table")
+      defer cache.store:close()
+      publish_saved_view(cache)
+      do
+        local access = cache.store:acquire()
+        defer access:release()
+        sql.execute(access.connection, "DROP TABLE main." .. tables[index])
+      end
+      test.assert(not cache:prepare(), "a view without " .. tables[index] .. " was reusable")
+      test.assert(unpublished(cache) == "main", "the facts of " .. tables[index] .. " would never come back")
+    end
+  end)
 end
 
 function test_content_identity_hashes_arbitrary_saved_bytes(_context: test.Context)
@@ -181,7 +177,7 @@ end
 
 local function changed_observation_case(context: test.Context, name: string,
                                         changed: identity.FileObservation)
-  context:run(name, function (_child: test.Context)
+  context:run(name, function (_: test.Context)
     local original = identity.FileObservation.new("file", 123, 456, 7, "physical")
     test.assert(not identity.same_observation(original, changed),
       "saved observation ignored changed " .. name)
@@ -190,7 +186,7 @@ end
 
 function test_content_identity_compares_every_saved_observation_field(
     context: test.Context)
-  context:run("equal", function (_child: test.Context)
+  context:run("equal", function (_: test.Context)
     local original = identity.FileObservation.new("file", 123, 456, 7, "physical")
     local equal = identity.FileObservation.new("file", 123, 456, 7, "physical")
     test.assert(identity.same_observation(original, equal),
@@ -208,96 +204,27 @@ function test_content_identity_compares_every_saved_observation_field(
     identity.FileObservation.new("file", 123, 456, 7, "replacement"))
 end
 
-function test_workspace_cache_publishes_binary_payloads_and_preserves_warm_projects(
-    _context: test.Context)
-  test_runtime.run(function ()
-    local cache = caches.memory("test-context")
-    defer cache.store:close()
-    initialize_revision(cache)
-    test.assert(not cache:prepare(),"empty cache exposed a completed view")
-    cache:set_projects({bridge.ProjectPayload.new("main","project\0\255")})
-    cache:stage("c-header-v9","header\0key","graph\0\255",{})
-    cache:stage("ffi-conversion-v9","conversion","converted\0",{})
-    cache:stage("c-header-v8","header\0key","obsolete-header",{})
-    cache:stage("ffi-conversion-v8","conversion","obsolete-conversion",{})
-    publish(cache)
-    test.assert(cache:lookup("c-header-v9","header\0key") == "graph\0\255" and
-      cache:lookup("ffi-conversion-v9","conversion") == "converted\0",
-      "compiler payload lost binary contents")
-    test.assert(cache:lookup("c-header-v8","header\0key") == nil and
-      cache:lookup("ffi-conversion-v8","conversion") == nil,
-      "obsolete compiler artifacts aliased the combined namespace cache")
-    test.assert(cache:prepare(),"unchanged work revision was not reusable")
-    publish(cache)
-    local projects = cache:project_payloads()
-    test.assert(#projects == 1 and projects[1].payload == "project\0\255",
-      "warm publication discarded its persisted project graph")
-  end)
-end
-
-function test_workspace_cache_accepts_installed_compiler_artifact_namespaces(
-    _context: test.Context)
-  test_runtime.run(function ()
-    -- Read the real compiler protocol so a pin update cannot leave these
-    -- transport tables silently discarding a newly versioned artifact.
-    local kinds = lua.load([[
-return function()
-  local headers = require "c-parser.cdriver"
-  local conversions = require "titan-compiler.foreigncache"
-  return "c-header-v" .. headers.HEADER_CACHE_VERSION, conversions.KIND
-end
-]], "=workspace_cache.compiler_artifacts", nil)() as function (): (string, string)
-    local header_kind, conversion_kind = kinds()
-    local cache = caches.memory("installed-compiler-artifacts")
-    defer cache.store:close()
-    initialize_revision(cache)
-    cache:prepare()
-    cache:stage(header_kind, "shared-key", "header-graph", {})
-    cache:stage(conversion_kind, "shared-key", "conversion-graph", {})
-    publish(cache)
-    test.assert(cache:lookup(header_kind, "shared-key") == "header-graph" and
-                cache:lookup(conversion_kind, "shared-key") == "conversion-graph",
-                "workspace cache rejected the installed compiler's artifact namespaces")
-    local private_store = completion.open(cache.store)
-    defer private_store:close()
-    local generation = private_store:saved_generation()
-    local saved_header?, header_inputs? =
-      private_store:read_saved_cache(generation, header_kind, "shared-key")
-    local saved_conversion?, conversion_inputs? =
-      private_store:read_saved_cache(generation, conversion_kind, "shared-key")
-    local superseded? =
-      private_store:read_saved_cache(generation + 1, header_kind, "shared-key")
-    test.assert(saved_header == "header-graph" and saved_conversion == "conversion-graph" and
-                header_inputs ~= nil and conversion_inputs ~= nil and superseded == nil,
-                "private preparation lost committed compiler artifacts or their generation fence")
-  end)
-end
-
 function test_workspace_cache_reopens_and_rebuilds_incompatible_or_corrupt_files(
     _context: test.Context)
   test_runtime.run(function ()
     local root = new_root()
     defer cleanup(root)
-    local cache = caches.open(root,"context-one")
+    local cache = caches.open(root, "context-one")
     local filename = cache.path
-    test.assert(filename ~= ":memory:","writable workspace did not persist")
-    initialize_revision(cache)
-    cache:prepare()
-    cache:set_projects({bridge.ProjectPayload.new("main","saved")})
-    publish(cache)
+    test.assert(filename ~= ":memory:", "writable workspace did not persist")
+    publish_saved_view(cache)
     cache.store:close()
-    local reopened = caches.open(root,"context-one")
-    test.assert(#reopened:project_payloads() == 1 and reopened:prepare(),
-      "compatible restart lost the completed saved view")
+    local reopened = caches.open(root, "context-one")
+    test.assert(reopened:prepare(), "compatible restart lost the completed saved view")
     reopened.store:close()
-    local changed = caches.open(root,"context-two")
+    local changed = caches.open(root, "context-two")
     initialize_revision(changed)
-    test.assert(#changed:project_payloads() == 0,"configuration mismatch reused project graph")
+    test.assert(not changed:prepare(), "a configuration mismatch reused the saved view")
     changed.store:close()
-    fs.write_file(filename,"this is not a SQLite database\0")
-    local recovered = caches.open(root,"context-two")
+    fs.write_file(filename, "this is not a SQLite database\0")
+    local recovered = caches.open(root, "context-two")
     initialize_revision(recovered)
-    test.assert(recovered.path == filename and #recovered:project_payloads() == 0,
+    test.assert(recovered.path == filename and not recovered:prepare(),
       "corrupt disposable database did not rebuild")
     recovered.store:close()
     test.assert(fs.read_file(root .. "/.titan-ls/.gitignore") == "*\n",
@@ -305,63 +232,28 @@ function test_workspace_cache_reopens_and_rebuilds_incompatible_or_corrupt_files
   end)
 end
 
-function test_workspace_cache_unavailable_directory_uses_identical_memory_schema(
-    _context: test.Context)
+function test_workspace_cache_unavailable_directory_uses_a_memory_view(_context: test.Context)
   test_runtime.run(function ()
     local root = new_root()
     defer cleanup(root)
-    fs.write_file(root .. "/.titan-ls","occupied")
-    local cache = caches.open(root,"context")
+    fs.write_file(root .. "/.titan-ls", "occupied")
+    local cache = caches.open(root, "context")
     defer cache.store:close()
-    test.assert(cache.path == ":memory:","unavailable cache directory did not fall back")
-    initialize_revision(cache)
-    cache:prepare()
-    cache:set_projects({bridge.ProjectPayload.new("main","volatile")})
-    publish(cache)
-    test.assert(#cache:project_payloads() == 1,"memory fallback changed the cache API")
+    test.assert(cache.path == ":memory:", "unavailable cache directory did not fall back")
+    publish_saved_view(cache)
     test.assert(fs.read_file(root .. "/.titan-ls") == "occupied",
       "fallback replaced a non-cache workspace file")
   end)
 end
 
-function test_workspace_cache_native_context_change_rebuilds_before_hydration(
-    _context: test.Context)
-  test_runtime.run(function ()
-    local cache = caches.memory("stable-inventory")
-    initialize_revision(cache)
-    test.assert(cache:accept_native_context("first-world") and
-      cache:accept_native_context("first-world"),"compatible native world was rejected")
-    cache:prepare()
-    cache:set_projects({bridge.ProjectPayload.new("main","old-world-graph")})
-    publish(cache)
-    cache:stage("c-header-v9","new-world-header","freshly-validated",{})
-    test.assert(not cache:accept_native_context("second-world"),
-      "changed native context was allowed to hydrate old project rows")
-    cache = cache:rebuild()
-    defer cache.store:close()
-    initialize_revision(cache)
-    test.assert(cache:accept_native_context("second-world") and
-      #cache:project_payloads() == 0 and not cache:prepare(),
-      "native context rebuild retained an incompatible completed view")
-    test.assert(cache:lookup("c-header-v9","new-world-header") == "freshly-validated",
-      "native context rebuild lost freshly validated staged header work")
-  end)
-end
-
-function test_workspace_cache_configuration_context_commits_with_its_view(
-    _context: test.Context)
+function test_workspace_cache_configuration_context_commits_with_its_view(_context: test.Context)
   test_runtime.run(function ()
     local root = new_root()
     defer cleanup(root)
-    local cache = caches.open(root,"configuration-a")
-    initialize_revision(cache)
-    cache:accept_native_context("native-a")
+    local cache = caches.open(root, "configuration-a")
+    publish_saved_view(cache)
     cache:prepare()
-    cache:set_projects({bridge.ProjectPayload.new("main","checked-a")})
-    publish(cache)
-    cache:prepare()
-    cache:set_projects({bridge.ProjectPayload.new("main","checked-b")})
-    cache:stage_context(root,"configuration-b","native-b")
+    cache:stage_context(root, "configuration-b")
     do
       local access = cache.store:acquire()
       defer access:release()
@@ -369,69 +261,34 @@ function test_workspace_cache_configuration_context_commits_with_its_view(
       cache:publish(access.connection)
       access.connection:rollback()
       local rows = sql.rows(access.connection,
-        "SELECT value FROM main.cache_meta WHERE key=?",sqlite3.Blob.new("compatibility"))
-      test.assert(sql.bytes(rows[1],1) ==
-        identity.digest(fs.realpath(root) .. "\0configuration-a"),
+        "SELECT value FROM main.cache_meta WHERE key=?", sqlite3.Blob("compatibility"))
+      test.assert(sql.bytes(rows[1], 1) == identity.digest(fs.realpath(root) .. "\0configuration-a"),
         "rolled-back publication relabeled the saved view")
     end
-    test.assert(cache:accept_native_context("native-a") and
-      cache:project_payloads()[1].payload == "checked-a",
-      "rolled-back publication changed the native context or project graph")
     publish(cache)
     cache.store:close()
-    local reopened = caches.open(root,"configuration-b")
+    local reopened = caches.open(root, "configuration-b")
     defer reopened.store:close()
-    test.assert(reopened:accept_native_context("native-b") and
-      reopened:project_payloads()[1].payload == "checked-b" and reopened:prepare(),
-      "committed configuration transition did not survive a warm restart")
+    test.assert(reopened:prepare(), "committed configuration transition did not survive a warm restart")
   end)
 end
 
-function test_workspace_cache_relocated_database_rejects_the_previous_root(
-    _context: test.Context)
+function test_workspace_cache_relocated_database_rejects_the_previous_root(_context: test.Context)
   test_runtime.run(function ()
     local root = new_root()
     defer cleanup(root)
     local other_root = new_root()
     defer cleanup(other_root)
-    local cache = caches.open(root,"same-compiler-and-settings")
-    initialize_revision(cache)
-    cache:prepare()
-    cache:set_projects({bridge.ProjectPayload.new("main","original-root-graph")})
-    publish(cache)
+    local cache = caches.open(root, "same-compiler-and-settings")
+    publish_saved_view(cache)
     local filename = cache.path
     cache.store:close()
     fs.mkdir(other_root .. "/.titan-ls")
-    fs.write_file(other_root .. "/.titan-ls/index.sqlite3",fs.read_file(filename))
-    local relocated = caches.open(other_root,"same-compiler-and-settings")
+    fs.write_file(other_root .. "/.titan-ls/index.sqlite3", fs.read_file(filename))
+    local relocated = caches.open(other_root, "same-compiler-and-settings")
     defer relocated.store:close()
     initialize_revision(relocated)
-    test.assert(#relocated:project_payloads() == 0 and not relocated:prepare(),
-      "copied cache served graphs whose paths belong to another workspace")
-  end)
-end
-
-function test_workspace_cache_malformed_sqlite_payloads_are_misses(_context: test.Context)
-  test_runtime.run(function ()
-    local cache = caches.memory("malformed-payload-columns")
-    defer cache.store:close()
-    initialize_revision(cache)
-    cache:prepare()
-    cache:set_projects({bridge.ProjectPayload.new("main","checked-graph")})
-    cache:stage("c-header-v9","header","header-graph",{})
-    cache:stage("ffi-conversion-v9","conversion","converted-graph",{})
-    publish(cache)
-    do
-      local access = cache.store:acquire()
-      defer access:release()
-      sql.execute(access.connection,"UPDATE main.project_snapshots SET payload='invalid-text'")
-      sql.execute(access.connection,"UPDATE main.header_graphs SET payload='invalid-text'")
-      sql.execute(access.connection,"UPDATE main.ffi_conversion_snapshots SET payload='invalid-text'")
-    end
-    test.assert(#cache:project_payloads() == 0 and
-      cache:lookup("c-header-v9","header") == nil and
-      cache:lookup("ffi-conversion-v9","conversion") == nil,
-      "invalid SQLite payload types escaped the disposable cache boundary")
+    test.assert(not relocated:prepare(), "a copied cache served another workspace's view")
   end)
 end
 
@@ -439,540 +296,59 @@ function test_workspace_cache_missing_or_malformed_metadata_rebuilds(_context: t
   test_runtime.run(function ()
     local root = new_root()
     defer cleanup(root)
-    for scenario = 1, 2 do
-      local cache = caches.open(root,"metadata-recovery")
-      initialize_revision(cache)
-      cache:accept_native_context("native")
-      cache:prepare()
-      cache:set_projects({bridge.ProjectPayload.new("main","old-graph")})
-      publish(cache)
+    local damage = {
+      "UPDATE main.cache_meta SET value='invalid-text' WHERE key=CAST('compatibility' AS BLOB)",
+      "DELETE FROM main.cache_meta WHERE key=CAST('compatibility' AS BLOB)",
+    }
+    for index = 1, #damage do
+      local cache = caches.open(root, "metadata-recovery")
+      publish_saved_view(cache)
       do
         local access = cache.store:acquire()
         defer access:release()
-        if scenario == 1 then
-          sql.execute(access.connection,"UPDATE main.cache_meta SET value='invalid-text' WHERE key=?",
-            sqlite3.Blob.new("native_context"))
-        else
-          sql.execute(access.connection,"DELETE FROM main.cache_meta WHERE key=?",
-            sqlite3.Blob.new("compatibility"))
-        end
+        sql.execute(access.connection, damage[index])
       end
       cache.store:close()
-      local recovered = caches.open(root,"metadata-recovery")
+      local recovered = caches.open(root, "metadata-recovery")
       initialize_revision(recovered)
-      test.assert(recovered.path ~= ":memory:" and #recovered:project_payloads() == 0 and
-        recovered:accept_native_context("new-native"),
+      test.assert(recovered.path ~= ":memory:" and not recovered:prepare(),
         "malformed or missing compatibility metadata did not rebuild the file cache")
       recovered.store:close()
     end
   end)
 end
 
-function test_workspace_cache_sparse_publication_preserves_rows_and_rolls_back_pruning(
-    _context: test.Context)
-  test_runtime.run(function ()
-    local cache = caches.memory("sparse-publication")
-    defer cache.store:close()
-    initialize_revision(cache)
-    local names = {"main", "keep", "failed", "removed", "external", "dirty",
-      "unrepresentable", "malformed", "malformed_revision"}
-    local initial: {bridge.ProjectPayload} = {}
-    do
-      local access = cache.store:acquire()
-      defer access:release()
-      for index = 1, #names do
-        sql.execute(access.connection,
-          "INSERT INTO main.graph_modules VALUES(?,0,2,1) ON CONFLICT(name) DO NOTHING",
-          names[index])
-        initial[index] = bridge.ProjectPayload.new(names[index],"saved-" .. names[index])
-      end
-    end
-    cache:prepare()
-    cache:set_projects(initial)
-    publish(cache)
-    local previous_key = ""
-    do
-      local access = cache.store:acquire()
-      defer access:release()
-      local connection = access.connection
-      previous_key = sql.bytes(sql.rows(connection,
-        "SELECT value FROM main.cache_meta WHERE key=?",
-        sqlite3.Blob.new("published_revisions"))[1],1)
-      sql.execute(connection,
-        "UPDATE main.graph_modules SET revision=2 WHERE name IN ('main','unrepresentable')")
-      sql.execute(connection,"UPDATE main.graph_modules SET state=3 WHERE name='failed'")
-      sql.execute(connection,"UPDATE main.graph_modules SET state=0 WHERE name='dirty'")
-      sql.execute(connection,"UPDATE main.graph_modules SET provenance=1 WHERE name='external'")
-      sql.execute(connection,"DELETE FROM main.graph_modules WHERE name='removed'")
-      sql.execute(connection,"INSERT INTO main.graph_modules VALUES('missing',0,2,1)")
-      sql.execute(connection,
-        "UPDATE main.project_snapshots SET payload='invalid-text' WHERE module=CAST('malformed' AS BLOB)")
-      sql.execute(connection,
-        "UPDATE main.project_snapshots SET revision='invalid-text' WHERE module=CAST('malformed_revision' AS BLOB)")
-      sql.execute(connection,
-        "INSERT INTO main.project_snapshots VALUES('malformed-key',?,1)",
-        sqlite3.Blob.new("orphaned-text-key"))
-      sql.execute(connection,
-        "CREATE TRIGGER main.keep_payload_delete BEFORE DELETE ON project_snapshots " ..
-        "WHEN OLD.module=CAST('keep' AS BLOB) BEGIN SELECT RAISE(ABORT,'unchanged payload deleted'); END")
-      sql.execute(connection,
-        "CREATE TRIGGER main.keep_payload_update BEFORE UPDATE ON project_snapshots " ..
-        "WHEN OLD.module=CAST('keep' AS BLOB) BEGIN SELECT RAISE(ABORT,'unchanged payload updated'); END")
-      sql.execute(connection,
-        "CREATE TRIGGER main.fail_payload_publication BEFORE UPDATE ON cache_meta " ..
-        "WHEN NEW.key=CAST('published_revisions' AS BLOB) " ..
-        "BEGIN SELECT RAISE(ABORT,'forced payload publication failure'); END")
-    end
-    test.assert(not cache:prepare(),"changed work reused the whole completed view")
-    local selected = cache:projects_to_export()
-    test.assert(#selected == 5 and selected[1] == "main" and selected[2] == "malformed" and
-      selected[3] == "malformed_revision" and selected[4] == "missing" and
-      selected[5] == "unrepresentable",
-      "sparse selection included an unchanged/nonclean module or missed invalid payloads")
-    -- The omitted selected module represents a compiler encoding failure.
-    cache:set_projects({
-      bridge.ProjectPayload.new("main","new-main"),
-      bridge.ProjectPayload.new("malformed","repaired-payload"),
-      bridge.ProjectPayload.new("malformed_revision","repaired-revision"),
-      bridge.ProjectPayload.new("missing","new-missing"),
-    })
-    do
-      local access = cache.store:acquire()
-      defer access:release()
-      local connection = access.connection
-      connection:set_autocommit(false)
-      local rejected = false
-      do cache:publish(connection)
-      catch rejected = error is sqlite3.Error and (error as sqlite3.Error).code == 19 end
-      connection:rollback()
-      test.assert(rejected,"injected late publication failure did not reject the update")
-      test.assert(sql.scalar_integer(connection,"SELECT count(*) FROM main.project_snapshots") == 10,
-        "rolled-back publication retained its pruning or replacement rows")
-      test.assert(sql.bytes(sql.rows(connection,
-        "SELECT payload FROM main.project_snapshots WHERE module=CAST('main' AS BLOB)")[1],1) ==
-        "saved-main", "rollback retained a replacement payload")
-      test.assert(sql.bytes(sql.rows(connection,
-        "SELECT value FROM main.cache_meta WHERE key=?",
-        sqlite3.Blob.new("published_revisions"))[1],1) == previous_key,
-        "rollback changed the completed payload publication identity")
-      sql.execute(connection,"DROP TRIGGER main.fail_payload_publication")
-    end
-    publish(cache)
-    do
-      local access = cache.store:acquire()
-      defer access:release()
-      local connection = access.connection
-      test.assert(sql.scalar_integer(connection,"SELECT count(*) FROM main.project_snapshots") == 5,
-        "publication retained removed, failed, dirty, nonproject or unrepresentable payloads")
-      test.assert(sql.bytes(sql.rows(connection,
-        "SELECT payload FROM main.project_snapshots WHERE module=CAST('keep' AS BLOB)")[1],1) ==
-        "saved-keep", "sparse publication changed an unchanged payload")
-      test.assert(sql.bytes(sql.rows(connection,
-        "SELECT payload FROM main.project_snapshots WHERE module=CAST('main' AS BLOB)")[1],1) ==
-        "new-main", "sparse publication lost the changed payload")
-    end
-    local still_missing = cache:projects_to_export()
-    test.assert(#still_missing == 1 and still_missing[1] == "unrepresentable",
-      "an encoding failure retained its obsolete completed payload")
-  end)
-end
-
-function test_workspace_cache_recreated_module_invalidates_its_unpublished_predecessor(
-    _context: test.Context)
-  test_runtime.run(function ()
-    local cache = caches.memory("recreated-module")
-    defer cache.store:close()
-    do
-      local access = cache.store:acquire()
-      defer access:release()
-      features.initialize_schema(access.connection)
-      published_diagnostics.initialize_schema(access.connection)
-      local modules = graph.create<|integer|>(access.connection)
-      modules:observe_project("main",{graph.FileStamp.new("main.titan",1,0,3,"old")})
-      local token? = modules:begin_project_check("main")
-      test.assert(token ~= nil,"first incarnation did not become checkable")
-      modules:commit_project(token as graph.CheckToken,graph.Manifest.new("old","old"),{},1)
-    end
-    cache:prepare()
-    cache:set_projects({bridge.ProjectPayload.new("main","first-incarnation")})
-    publish(cache)
-    do
-      local access = cache.store:acquire()
-      defer access:release()
-      local modules = graph.create<|integer|>(access.connection)
-      modules:remove_module("main")
-      modules:observe_project("main",{graph.FileStamp.new("main.titan",1,0,3,"new")})
-      local token? = modules:begin_project_check("main")
-      test.assert(token ~= nil,"recreated incarnation did not become checkable")
-      modules:commit_project(token as graph.CheckToken,graph.Manifest.new("new","new"),{},2)
-    end
-    -- No cache/semantic publication separated deletion from recreation.
-    test.assert(not cache:prepare() and #cache:project_payloads() == 0,
-      "recreated module reused its predecessor's completed payload or semantic view")
-    local selected = cache:projects_to_export()
-    test.assert(#selected == 1 and selected[1] == "main",
-      "recreated module was omitted from sparse payload encoding")
-    cache:set_projects({bridge.ProjectPayload.new("main","second-incarnation")})
-    publish(cache)
-    test.assert(cache:project_payloads()[1].payload == "second-incarnation",
-      "recreated module did not replace its predecessor's opaque graph")
-  end)
-end
-
-function test_workspace_cache_rebuilds_the_previous_schema_before_graph_use(
-    _context: test.Context)
+function test_workspace_cache_rebuilds_the_previous_schema(_context: test.Context)
   test_runtime.run(function ()
     local root = new_root()
     defer cleanup(root)
-    local cache = caches.open(root,"same-context")
+    local cache = caches.open(root, "same-context")
     do
       local access = cache.store:acquire()
       defer access:release()
-      -- The actual v8 descriptor layout had no provider_witness column.
-      sql.execute(access.connection, "CREATE TABLE main.completion_descriptors(" ..
-        "module_name BLOB PRIMARY KEY NOT NULL,revision INTEGER NOT NULL,state INTEGER NOT NULL," ..
-        "provenance TEXT NOT NULL,main_file BLOB NOT NULL,payload BLOB,public_interface BLOB NOT NULL," ..
-        "source_interface BLOB,documentation BLOB)")
-      sql.execute(access.connection, "INSERT INTO main.completion_descriptors VALUES(?,0,2,'dynamic',?,NULL,?,NULL,NULL)",
-        sqlite3.Blob("stock.quantity"), sqlite3.Blob("/bin/stock.so"), sqlite3.Blob("old interface"))
-      sql.execute(access.connection,"PRAGMA main.user_version=8")
+      sql.execute(access.connection, "CREATE TABLE main.project_snapshots(module BLOB PRIMARY KEY)")
+      sql.execute(access.connection, "PRAGMA main.user_version=2")
     end
     cache.store:close()
-    local reopened = caches.open(root,"same-context")
+    local reopened = caches.open(root, "same-context")
     defer reopened.store:close()
-    initialize_revision(reopened)
-    test.assert(#reopened:project_payloads() == 0,"previous graph schema survived a cache reopen")
     local access = reopened.store:acquire()
     defer access:release()
-    test.assert(sql.scalar_integer(access.connection,"PRAGMA main.user_version") == 2,
-      "rebuild did not install workspace schema 2")
     test.assert(sql.scalar_integer(access.connection,
-      "SELECT count(*) FROM pragma_table_info('completion_descriptors') WHERE name='provider_witness'") == 1,
-      "v8 completion layout survived discard")
-    test.assert(sql.scalar_integer(access.connection,
-      "SELECT count(*) FROM main.completion_descriptors WHERE provenance='dynamic'") == 0,
-      "v8 descriptor survived discard")
-  end)
-end
-
-local function modified_at(path: string,seconds: integer)
-  local times = foreign utimbuf.new()
-  times.actime = seconds
-  times.modtime = seconds
-  test.assert(ffi.utime(path,times) == 0,"cannot set inventory test timestamp")
-end
-
-function test_workspace_inventory_reuses_unchanged_files_and_refreshes_touches(
-    _context: test.Context)
-  test_runtime.run(function ()
-    local root = new_root()
-    defer cleanup(root)
-    local source = root .. "/compiler.lua"
-    fs.write_file(source,"return 1\n")
-    modified_at(source,1700000000)
-    local cache = caches.open_for_inventory(root)
-    local first = cache:inventory_identity(source)
-    test.assert(cache:inventory_metrics().reads == 1 and cache:inventory_metrics().hashes == 1,
-      "first inventory did not read and hash its input")
-    cache = cache:validate_inventory(root,first)
-    initialize_revision(cache)
-    cache:prepare()
-    cache:set_projects({bridge.ProjectPayload.new("main","checked-project")})
-    publish(cache)
-    cache.store:close()
-
-    cache = caches.open_for_inventory(root)
-    local unchanged = cache:inventory_identity(source)
-    test.assert(unchanged == first and cache:inventory_metrics().reads == 0 and
-      cache:inventory_metrics().hashes == 0 and cache:inventory_metrics().reused == 1,
-      "restart reread or rehashed unchanged compiler input")
-    cache = cache:validate_inventory(root,unchanged)
-    test.assert(cache:can_reuse_publication(),"unchanged inventory lost its saved view")
-    cache.store:close()
-
-    modified_at(source,1700000001)
-    cache = caches.open_for_inventory(root)
-    local touched = cache:inventory_identity(source)
-    test.assert(touched == first and cache:inventory_metrics().reads == 1 and
-      cache:inventory_metrics().hashes == 1,"a timestamp-only touch changed compiler identity")
-    cache = cache:validate_inventory(root,touched)
-    test.assert(cache:can_reuse_publication() and
-      cache:project_payloads()[1].payload == "checked-project",
-      "a timestamp-only touch invalidated the saved graph")
-    cache.store:close()
-
-    cache = caches.open_for_inventory(root)
-    test.assert(cache:inventory_identity(source) == first and cache:inventory_metrics().reads == 0,
-      "restart failed to persist the refreshed compiler timestamp")
-    cache = cache:validate_inventory(root,first)
-    cache.store:close()
-
-    -- The explicit policy trusts an unchanged timestamp on the same physical
-    -- input. A later observed timestamp change causes content validation again.
-    fs.write_file(source,"return 2\n")
-    modified_at(source,1700000001)
-    cache = caches.open_for_inventory(root)
-    test.assert(cache:inventory_identity(source) == first and cache:inventory_metrics().reads == 0,
-      "unchanged timestamp unexpectedly caused an inventory content read")
-    cache.store:close()
-    modified_at(source,1700000002)
-    cache = caches.open_for_inventory(root)
-    local changed = cache:inventory_identity(source)
-    test.assert(changed ~= first and cache:inventory_metrics().reads == 1,
-      "changed compiler bytes with a changed timestamp were reused")
-    cache = cache:validate_inventory(root,changed)
-    defer cache.store:close()
-    initialize_revision(cache)
-    test.assert(not cache:can_reuse_publication() and #cache:project_payloads() == 0,
-      "changed inventory retained incompatible saved semantics")
-  end)
-end
-
-function test_workspace_inventory_replacement_does_not_trust_the_old_timestamp(
-    _context: test.Context)
-  test_runtime.run(function ()
-    local root = new_root()
-    defer cleanup(root)
-    local source = root .. "/provider"
-    local replacement = root .. "/replacement"
-    fs.write_file(source,"same bytes")
-    modified_at(source,1700000000)
-    local cache = caches.open_for_inventory(root)
-    local first = cache:inventory_identity(source)
-    cache = cache:validate_inventory(root,first)
-    cache.store:close()
-    fs.write_file(replacement,"same bytes")
-    modified_at(replacement,1700000000)
-    fs.rename(replacement,source)
-    cache = caches.open_for_inventory(root)
-    defer cache.store:close()
-    test.assert(cache:inventory_identity(source) ~= first and cache:inventory_metrics().reads == 1,
-      "replacement inherited the previous physical input's trusted timestamp")
-  end)
-end
-
-function test_workspace_cache_reads_only_matching_background_candidates(
-    _context: test.Context)
-  test_runtime.run(function ()
-    local cache = caches.memory("background")
-    defer cache.store:close()
-    initialize_revision(cache)
-    cache:prepare()
-    cache:set_projects({bridge.ProjectPayload.new("main","first")})
-    publish(cache)
-    local candidates = cache:project_candidates()
-    test.assert(#candidates == 1 and candidates[1].module_name == "main" and
-      cache:project_payload(candidates[1]).payload == "first","candidate lookup lost its payload")
-    cache:prepare()
-    cache:set_projects({bridge.ProjectPayload.new("main","second")})
-    test.assert(cache:can_reuse_publication(),"read-only readiness rejected the saved view")
-    publish(cache)
-    test.assert(cache:project_payload(candidates[1]).payload == "second",
-      "read-only readiness reset staged project publication")
-    do
-      local access = cache.store:acquire()
-      defer access:release()
-      headers.replace(access.connection, 0, "main", {
-        bridge.CHeaderDependency.new(bridge.CHeaderDependencyKind.file(),"header.h","hash",
-          bridge.HeaderObservation.new(5,6,"physical")),
-      } as const {bridge.CHeaderDependency})
-    end
-    local refreshed = cache:project_payload(candidates[1])
-    test.assert(refreshed.payload == "second" and
-      refreshed.header_inputs[1].observation.modified_seconds == 5,
-      "unchanged project BLOB did not carry current SQL header observations")
-    do
-      local access = cache.store:acquire()
-      defer access:release()
-      sql.execute(access.connection,"UPDATE main.graph_modules SET revision=2 WHERE name='main'")
-      sql.execute(access.connection,"INSERT INTO main.graph_modules VALUES('missing',0,2,1)")
-    end
-    test.assert(cache:project_payload(candidates[1]) == nil,
-      "background lookup returned a payload for an obsolete revision")
-    candidates = cache:project_candidates()
-    test.assert(#candidates == 2 and cache:project_payload(candidates[1]) == nil and
-      cache:project_payload(candidates[2]) == nil,
-      "missing or stale graphs were omitted from recovery candidates")
-  end)
-end
-
-function test_workspace_cache_refreshes_header_observations_without_rewriting_graphs(
-    _context: test.Context)
-  test_runtime.run(function ()
-    local root = new_root()
-    defer cleanup(root)
-    local cache = caches.open(root,"observations")
-    initialize_revision(cache)
-    local inputs = {
-      bridge.CHeaderDependency.new(bridge.CHeaderDependencyKind.file(),"header.h","hash",
-        bridge.HeaderObservation.new(1,2,"physical")),
-      bridge.CHeaderDependency.new(bridge.CHeaderDependencyKind.search(),"missing.h","missing",nil),
-      bridge.CHeaderDependency.new(bridge.CHeaderDependencyKind.origin(),"header.h","c-header-origin-v1;real=/header.h",nil),
-    }
-    cache:prepare()
-    cache:stage("c-header-v9","shared-key","header-graph",inputs)
-    cache:stage("ffi-conversion-v9","shared-key","conversion-graph",inputs)
-    publish(cache)
-    do
-      local access = cache.store:acquire()
-      defer access:release()
-      sql.execute(access.connection,"CREATE TRIGGER reject_header_rewrite BEFORE UPDATE OF payload " ..
-        "ON header_graphs BEGIN SELECT RAISE(ABORT,'header graph was rewritten'); END")
-      sql.execute(access.connection,"CREATE TRIGGER reject_conversion_rewrite BEFORE UPDATE OF payload " ..
-        "ON ffi_conversion_snapshots BEGIN SELECT RAISE(ABORT,'conversion graph was rewritten'); END")
-    end
-    inputs[1] = bridge.CHeaderDependency.new(bridge.CHeaderDependencyKind.file(),"header.h","hash",
-      bridge.HeaderObservation.new(3,4,"physical"))
-    test.assert(cache:refresh_inputs("c-header-v9","shared-key",inputs),
-      "existing artifacts rejected observation-only refresh")
-    local retained?,retained_inputs? = cache:lookup("ffi-conversion-v9","shared-key")
-    test.assert(retained == "conversion-graph" and retained_inputs[1].observation.modified_seconds == 1,
-      "staged refresh changed another artifact namespace")
-    test.assert(cache:refresh_inputs("ffi-conversion-v9","shared-key",inputs),
-      "conversion artifact rejected its own observation refresh")
-    local payload?,refreshed? = cache:lookup("c-header-v9","shared-key")
-    test.assert(payload == "header-graph" and refreshed[1].observation.modified_seconds == 3,
-      "staged observation lookup lost the immutable graph")
-    do
-      local access = cache.store:acquire()
-      defer access:release()
-      test.assert(sql.scalar_integer(access.connection,
-        "SELECT d.observed_seconds FROM main.header_inputs i " ..
-        "JOIN main.header_owners o ON o.id=i.owner_id " ..
-        "JOIN main.header_dependencies d ON d.id=i.dependency_id " ..
-        "WHERE o.scope=2 AND i.ordinal=1") == 1,
-        "compiler observation refresh wrote outside saved publication")
-    end
-    cache:prepare()
-    publish(cache)
-    cache.store:close()
-    cache = caches.open(root,"observations")
-    defer cache.store:close()
-    local header?,header_inputs? = cache:lookup("c-header-v9","shared-key")
-    local conversion?,conversion_inputs? = cache:lookup("ffi-conversion-v9","shared-key")
-    test.assert(header == "header-graph" and conversion == "conversion-graph" and
-      #header_inputs == 3 and #conversion_inputs == 3 and
-      header_inputs[1].observation.modified_seconds == 3 and
-      conversion_inputs[1].observation.modified_nanoseconds == 4 and
-      header_inputs[2].observation == nil,
-      "restart lost refreshed header/FFI observations or artifact namespaces")
-    case header_inputs[3].kind
-    when origin() then
-    else test.assert(false, "restart lost the declaring-header origin kind")
-    end
-    test.assert(header_inputs[3].identity == inputs[3].identity and
-      conversion_inputs[3].identity == inputs[3].identity,
-      "restart lost origin identities in the independent compiler artifact namespaces")
-  end)
-end
-
-function test_workspace_cache_rolls_back_shared_headers_and_retries_pending_publication(
-    _context: test.Context)
-  test_runtime.run(function ()
-    local cache = caches.memory("header-rollback")
-    defer cache.store:close()
-    initialize_revision(cache)
-    local original = {
-      bridge.CHeaderDependency.new(bridge.CHeaderDependencyKind.file(), "file.h", "digest",
-        bridge.HeaderObservation.new(1, 2, "physical")),
-    }
-    cache:prepare()
-    cache:stage("c-header-v9", "shared", "header-graph", original)
-    cache:stage("ffi-conversion-v9", "shared", "conversion-graph", original)
-    publish(cache)
-    cache:prepare()
-    local next = {
-      bridge.CHeaderDependency.new(bridge.CHeaderDependencyKind.file(), "file.h", "digest",
-        bridge.HeaderObservation.new(3, 4, "physical")),
-    }
-    test.assert(cache:refresh_inputs("c-header-v9", "shared", next),
-      "saved artifact rejected observation refresh")
-    do
-      local access = cache.store:acquire()
-      defer access:release()
-      local connection = access.connection
-      sql.execute(connection,
-        "CREATE TRIGGER main.reject_header_publication BEFORE UPDATE ON cache_meta " ..
-        "WHEN NEW.key=CAST('published_revisions' AS BLOB) " ..
-        "BEGIN SELECT RAISE(ABORT,'injected header publication failure'); END")
-      connection:set_autocommit(false)
-      local rejected = false
-      do cache:publish(connection)
-      catch rejected = error is sqlite3.Error and (error as sqlite3.Error).code == 19 end
-      connection:rollback()
-      test.assert(rejected and headers.read(connection, 2, "shared")[1].observation.modified_seconds == 1 and
-        headers.read(connection, 3, "shared")[1].observation.modified_seconds == 1 and
-        sql.scalar_integer(connection, "SELECT count(*) FROM main.header_dependencies") == 1,
-        "rejected publication retained new values or changed shared owner links")
-      sql.execute(connection, "DROP TRIGGER main.reject_header_publication")
-    end
-    publish(cache)
-    local payload?, inputs? = cache:lookup("c-header-v9", "shared")
-    local retained?, retained_inputs? = cache:lookup("ffi-conversion-v9", "shared")
-    test.assert(payload == "header-graph" and inputs[1].observation.modified_seconds == 3 and
-      retained == "conversion-graph" and retained_inputs[1].observation.modified_seconds == 1,
-      "retry lost staged headers or refreshed a different artifact")
-    test.assert(cache:refresh_inputs("ffi-conversion-v9", "shared", next),
-      "remaining artifact rejected refresh")
-    cache:prepare()
-    publish(cache)
-    local access = cache.store:acquire()
-    defer access:release()
-    test.assert(sql.scalar_integer(access.connection, "SELECT count(*) FROM main.header_dependencies") == 1 and
-      sql.scalar_integer(access.connection, "SELECT count(*) FROM main.header_inputs") == 2,
-      "accepted publication retained an orphaned observation or lost ordered membership")
-  end)
-end
-
-function test_workspace_cache_requires_present_valid_header_owners_for_reuse(
-    _context: test.Context)
-  test_runtime.run(function ()
-    local cache = caches.memory("header-owners")
-    defer cache.store:close()
-    initialize_revision(cache)
-    cache:prepare()
-    cache:set_projects({bridge.ProjectPayload.new("main", "project")})
-    cache:stage("c-header-v9", "same", "header", {})
-    cache:stage("ffi-conversion-v9", "same", "conversion", {})
-    publish(cache)
-    local candidate = cache:project_candidates()[1]
-    local payload?, inputs? = cache:lookup("c-header-v9", "same")
-    test.assert(payload == "header" and inputs ~= nil and #inputs == 0 and
-      cache:project_payload(candidate) ~= nil,
-      "valid empty header owners were treated as absent provenance")
-    do
-      local access = cache.store:acquire()
-      defer access:release()
-      headers.remove(access.connection, 2, "same")
-      headers.remove(access.connection, 0, "main")
-    end
-    test.assert(cache:lookup("c-header-v9", "same") == nil and
-      cache:project_payload(candidate) == nil and
-      cache:lookup("ffi-conversion-v9", "same") == "conversion",
-      "a missing header owner reused uncertified payloads or another namespace")
-    do
-      local access = cache.store:acquire()
-      defer access:release()
-      local current = {
-        bridge.CHeaderDependency.new(bridge.CHeaderDependencyKind.file(), "file.h", "digest", nil),
-      }
-      headers.replace(access.connection, 2, "same", current)
-      headers.replace(access.connection, 0, "main", current)
-      sql.execute(access.connection, "UPDATE main.header_inputs SET ordinal=2")
-    end
-    test.assert(cache:lookup("c-header-v9", "same") == nil and
-      cache:project_payload(candidate) == nil,
-      "a malformed ordered header closure reused its payload")
+      "SELECT count(*) FROM main.sqlite_master WHERE name='project_snapshots'") == 0,
+      "a previous cache schema survived a reopen")
+    test.assert(sql.scalar_integer(access.connection, "PRAGMA main.user_version") == 3,
+      "rebuild did not install the current workspace schema")
   end)
 end
 
 function test_workspace_cache_native_windows_root_directories(context: test.Context)
   if ffi.VSCODE_TITAN_WINDOWS == 0 then test.skip("native Windows cache directories") end
-  context:run("drive_root", function(_child: test.Context)
+  context:run("drive_root", function(_: test.Context)
     test.assert(caches.directory("C:/") == "C:/.titan-ls",
                 "drive-root cache changed its slash-separated location")
   end)
-  context:run("unc_root", function(_child: test.Context)
+  context:run("unc_root", function(_: test.Context)
     test.assert(caches.directory("//server/share") == "//server/share/.titan-ls",
                 "UNC cache location lost its share prefix")
   end)
@@ -1045,7 +421,7 @@ function test_workspace_cache_recovers_dropped_dts_origins_and_restores_definiti
   test_runtime.run(function ()
     local has_browser_sdk = false
     do
-      has_browser_sdk = fs.lstat(sdk .. "/lib/titan-browser/0.6/titan.a") ~= nil
+      has_browser_sdk = fs.lstat(sdk .. "/lib/titan-browser/0.7/titan.a") ~= nil
     catch
       if error is async.CancellationReason then raise end
       has_browser_sdk = false
@@ -1072,10 +448,9 @@ function test_workspace_cache_recovers_dropped_dts_origins_and_restores_definiti
       'local dom = import "dom"\nfunction go(): integer\n  dom.widget():spin(2.0)\n  return 1\nend\n')
 
     -- First load: generates dom.browser.titan, publishes semantic_dts_origins, navigates to dom.d.ts.
-    local svc1?, err1?, rest1? = project_loader.load(root)
+    local svc1?, err1? = project_loader.load(root)
     test.assert(svc1 ~= nil and err1 == nil,
       "initial browser project_loader.load failed")
-    if rest1 ~= nil then rest1:finish(svc1) end
     svc1:refresh()
     local snap1 = svc1:latest()
     local gen1, _ = publish_service_for_test(svc1, snap1)
@@ -1097,11 +472,10 @@ function test_workspace_cache_recovers_dropped_dts_origins_and_restores_definiti
     end
 
     -- Reopen: must detect missing semantic_dts_origins, refuse warm reuse, rebuild, and restore .d.ts navigation!
-    local svc2?, err2?, rest2? = project_loader.load(root)
+    local svc2?, err2? = project_loader.load(root)
     test.assert(svc2 ~= nil and err2 == nil,
       "reopened browser project_loader.load failed after DROP TABLE semantic_dts_origins")
     defer svc2:close()
-    if rest2 ~= nil then rest2:finish(svc2) end
     svc2:refresh()
     local snap2 = svc2:latest()
     local gen2, warm2 = publish_service_for_test(svc2, snap2)

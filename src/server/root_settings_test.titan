@@ -37,25 +37,27 @@ local function with_root(body: Body)
   end)
 end
 
+local function provider(name: string): string
+  if ffi.VSCODE_TITAN_WINDOWS ~= 0 then return "lib/titan/0.7/" .. name .. ".dll" end
+  return "lib/titan/0.7/" .. name .. ".so"
+end
+
+local function query_worker(): string
+  if ffi.VSCODE_TITAN_WINDOWS ~= 0 then return "libexec/titan/0.7/query.exe" end
+  return "libexec/titan/0.7/query"
+end
+
 -- An installed SDK prefix carries exactly the entries the router validates.
 -- Small stand-in files keep every assertion about layout, not archive content.
 local function make_prefix(base: string, name: string): string
   local prefix = base .. "/" .. name
-  local directories = {
-    "", "/share", "/share/lua", "/share/lua/5.5",
-    "/share/lua/5.5/titan-compiler", "/lib", "/lib/lua", "/lib/lua/5.5",
-    "/lib/titan", "/lib/titan/0.6",
-  }
+  local directories = {"", "/lib", "/lib/titan", "/lib/titan/0.7", "/libexec", "/libexec/titan",
+    "/libexec/titan/0.7"}
   for index = 1, #directories do fs.mkdir(prefix .. directories[index]) end
-  fs.write_file(prefix .. "/share/lua/5.5/titan-compiler/driver.lua",
-    "return {}\n")
-  fs.write_file(prefix .. "/" .. root_settings.provider_entry(), "archive\n")
-  fs.write_file(prefix .. "/" .. root_settings.support_entry(), "compiler support\n")
-  fs.write_file(prefix .. "/lib/titan/0.6/sdk-digests", "digests\n")
-  if ffi.VSCODE_TITAN_WINDOWS ~= 0 then
-    fs.mkdir(prefix .. "/bin")
-    fs.write_file(prefix .. "/bin/lua.exe", "interpreter\n")
-  end
+  fs.write_file(prefix .. "/lib/titan/0.7/target.tpk", "pack\n")
+  fs.write_file(prefix .. "/" .. provider("titan"), "runtime\n")
+  fs.write_file(prefix .. "/" .. provider("titan-compiler"), "compiler\n")
+  fs.write_file(prefix .. "/" .. query_worker(), "query\n")
   return prefix
 end
 
@@ -339,15 +341,14 @@ local function run_layout_validation(base: string)
   test.assert(missing ~= nil and failure == nil,
     "a complete SDK layout failed root settings")
 
-  fs.unlink(prefix .. "/" .. root_settings.provider_entry())
+  fs.unlink(prefix .. "/" .. provider("titan-compiler"))
   local rejected?, layout_failure? =
     root_settings.load(roots.canonical(base), trust)
   test.assert(rejected == nil and layout_failure ~= nil,
-    "a prefix without its provider archive was accepted")
+    "a prefix without its compiler provider was accepted")
   local layout_error = layout_failure as root_settings.Error
-  test.assert(strings.find(layout_error.message,
-    root_settings.provider_entry()) ~= nil,
-    "the layout failure did not name the missing archive")
+  test.assert(strings.find(layout_error.message, provider("titan-compiler"), 1, true) ~= nil,
+    "the layout failure did not name the missing provider")
   do
     local invalid = false
     local reason = layout_error.reason
@@ -358,15 +359,18 @@ local function run_layout_validation(base: string)
     test.assert(invalid,
       "a broken SDK layout was classified as an untrusted selection")
   end
+  fs.write_file(prefix .. "/" .. provider("titan-compiler"), "compiler\n")
 
-  fs.unlink(prefix .. "/share/lua/5.5/titan-compiler/driver.lua")
-  local invalid?, invalid_failure? = root_settings.load(
-    roots.canonical(base), trust)
-  test.assert(invalid == nil and invalid_failure ~= nil,
-    "a prefix without its compiler driver was accepted")
-  test.assert(strings.find((invalid_failure as root_settings.Error).message,
-    "titan-compiler/driver.lua") ~= nil,
-    "the layout failure did not name the missing driver")
+  local entries = {"lib/titan/0.7/target.tpk", query_worker()}
+  for index = 1, #entries do
+    fs.unlink(prefix .. "/" .. entries[index])
+    local invalid?, invalid_failure? = root_settings.load(roots.canonical(base), trust)
+    test.assert(invalid == nil and invalid_failure ~= nil,
+      "a prefix without " .. entries[index] .. " was accepted")
+    test.assert(strings.find((invalid_failure as root_settings.Error).message, entries[index], 1, true) ~= nil,
+      "the layout failure did not name " .. entries[index])
+    fs.write_file(prefix .. "/" .. entries[index], "restored\n")
+  end
 end
 
 function test_root_settings_validate_the_selected_sdk_layout(
@@ -378,7 +382,7 @@ local function run_browser_selection(base: string)
   local sdk = make_prefix(base, "selected")
   local directory = sdk .. "/lib/titan-browser"
   fs.mkdir(directory)
-  directory = directory .. "/0.6/"
+  directory = directory .. "/0.7/"
   fs.mkdir(directory)
   local config_file = base .. "/titan-config.lua"
   local trust = trusted_root(base)
@@ -394,7 +398,7 @@ local function run_browser_selection(base: string)
   local native_identity = root_settings.sdk_identity(sdk, nil, nil)
 
   fs.write_file(config_file, "compiler_root = \"selected\"\ntarget = \"browser\"\n")
-  local names = {"analysis-target", "absent-modules", "titan.a"}
+  local names = {"target.tpk", "titan.a"}
   for index = 1, #names do
     local settings?, failure? = root_settings.load(base, trust)
     test.assert(settings == nil and failure ~= nil)
@@ -413,14 +417,15 @@ local function run_browser_selection(base: string)
   test.assert(browser.target == "browser")
   test.assert(root_settings.fingerprint(browser) ~= root_settings.fingerprint(native))
   local browser_identity = root_settings.sdk_identity(sdk, nil, "browser")
-  fs.write_file(directory .. "absent-modules", "changed browser fixture\n")
+  fs.write_file(directory .. "titan.a", "changed browser fixture\n")
   test.assert(root_settings.sdk_identity(sdk, nil, "browser") ~= browser_identity)
   test.assert(root_settings.sdk_identity(sdk, nil, nil) == native_identity,
     "replacing a browser asset changed the native installation identity")
-  fs.unlink(sdk .. "/" .. root_settings.provider_entry())
+  -- The worker process itself runs on the native compiler provider.
+  fs.unlink(sdk .. "/" .. provider("titan-compiler"))
   local browser_only?, browser_only_failure? = root_settings.load(base, trust)
-  test.assert(browser_only ~= nil and browser_only_failure == nil)
-  test.assert(browser_only.target == "browser", "browser analysis required a native provider")
+  test.assert(browser_only == nil and browser_only_failure ~= nil,
+    "browser analysis accepted an SDK without the native compiler provider")
 end
 
 function test_root_settings_validate_and_observe_only_browser_assets(_: test.Context)
@@ -429,7 +434,7 @@ end
 
 local function run_identity(base: string)
   local first = make_prefix(base, "first")
-  local second = make_prefix(base, "second")
+  make_prefix(base, "second")
   fs.write_file(base .. "/titan-config.lua", "compiler_root = \"first\"\n")
   local root = roots.canonical(base)
   local trust = trusted_root(base)
@@ -441,14 +446,13 @@ local function run_identity(base: string)
   test.assert(#identity > 0, "the SDK identity was empty")
   test.assert(identity == root_settings.sdk_identity(actual.compiler_root, nil),
     "the SDK identity was not stable")
-  fs.write_file(first .. "/" .. root_settings.support_entry(), "reinstalled compiler support\n")
-  local after_support = root_settings.sdk_identity(actual.compiler_root, nil)
-  test.assert(after_support ~= identity,
-    "reinstalling the selected compiler support module did not change SDK identity")
-  fs.write_file(first .. "/" .. root_settings.provider_entry(),
-    "reinstalled archive\n")
-  test.assert(after_support ~= root_settings.sdk_identity(actual.compiler_root, nil),
-    "reinstalling the SDK did not change its identity")
+  fs.write_file(first .. "/" .. provider("titan-compiler"), "reinstalled compiler provider\n")
+  local after_compiler = root_settings.sdk_identity(actual.compiler_root, nil)
+  test.assert(after_compiler ~= identity,
+    "reinstalling the selected compiler provider did not change SDK identity")
+  fs.write_file(first .. "/lib/titan/0.7/target.tpk", "reinstalled target pack\n")
+  test.assert(after_compiler ~= root_settings.sdk_identity(actual.compiler_root, nil),
+    "reinstalling the target pack did not change the SDK identity")
   local before = root_settings.fingerprint(actual)
   fs.write_file(base .. "/titan-config.lua", "compiler_root = \"second\"\n")
   local replaced?, replaced_failure? = root_settings.load(root, trust)
@@ -464,26 +468,13 @@ function test_root_settings_observe_sdk_reinstallation(
   with_root(run_identity)
 end
 
-local function run_probe_prefixes(base: string)
-  local root = roots.canonical(base)
-  local plain = root_settings.probe_prefix(nil, root)
-  test.assert(plain == root .. "/.titan-ls",
-    "a root without an inherited prefix did not keep its own cache")
-  local shared = root_settings.probe_prefix("/shared/probes", root)
-  test.assert(strings.sub(shared, 1, #"/shared/probes/roots/") ==
-    "/shared/probes/roots/",
-    "an inherited probe prefix was not qualified per root")
-  local other = root_settings.probe_prefix("/shared/probes", root .. "/inner")
-  test.assert(shared ~= other,
-    "two roots shared one probe namespace below an inherited prefix")
-  test.assert(shared == root_settings.probe_prefix("/shared/probes", root),
-    "the per-root probe namespace was not stable")
-  local digest = strings.sub(shared, #"/shared/probes/roots/" + 1)
-  test.assert(#digest == 16, "the probe namespace did not use 16 hex digits")
-end
-
-function test_root_settings_isolate_probe_caches(_context: test.Context)
-  with_root(run_probe_prefixes)
+function test_root_settings_start_a_selected_sdk_worker_on_that_sdk(_context: test.Context)
+  local inherited = root_settings.worker_environment(nil)
+  test.assert(inherited["TITAN_ROOT"] == nil and inherited["TITAN_PATH_0_7"] == nil,
+    "a worker without compiler_root did not inherit the router's SDK")
+  local selected = root_settings.worker_environment("/sdk")
+  test.assert(selected["TITAN_ROOT"] == "/sdk" and selected["TITAN_PATH_0_7"] == "/sdk/lib/titan/0.7",
+    "a selected SDK's worker would link another installation's compiler")
 end
 
 local function run_compiler_root_discovery(base: string)

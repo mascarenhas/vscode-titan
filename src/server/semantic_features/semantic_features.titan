@@ -16,31 +16,7 @@ local roots = import "server.roots"
 
 local const YIELD_CADENCE = 1024
 
-local const FOLDABLE_TAGS: {string: boolean} = {
-  ["Ast.TopLevelMethod"] = true,
-  ["Ast.TopLevelStatic"] = true,
-  ["Ast.TopLevelFunc"] = true,
-  ["Ast.TopLevelForeignFunc"] = true,
-  ["Ast.TopLevelRecord"] = true,
-  ["Ast.TopLevelUnion"] = true,
-  ["Ast.TopLevelInterface"] = true,
-  ["Ast.ExpFunction"] = true,
-  ["Ast.StatBlock"] = true,
-  ["Ast.StatTry"] = true,
-  ["Ast.StatIf"] = true,
-  ["Ast.StatFor"] = true,
-  ["Ast.StatForIn"] = true,
-  ["Ast.StatWhile"] = true,
-  ["Ast.StatRepeat"] = true,
-  ["Ast.StatCase"] = true,
-}
-
 local const SCHEMA_STATEMENTS: const {string} = {
-  "CREATE TABLE IF NOT EXISTS main.semantic_hovers(" ..
-    "filename BLOB NOT NULL,byte_start INTEGER NOT NULL," ..
-    "inferred_tag BLOB,inferred_display BLOB,declared_tag BLOB,declared_display BLOB," ..
-    "original_tag BLOB,original_display BLOB,coerced_tag BLOB,coerced_display BLOB," ..
-    "PRIMARY KEY(filename,byte_start))",
   "CREATE TABLE IF NOT EXISTS main.semantic_folds(" ..
     "filename BLOB NOT NULL,start_line INTEGER NOT NULL,end_line INTEGER NOT NULL," ..
     "kind BLOB,PRIMARY KEY(filename,start_line,end_line))",
@@ -57,10 +33,8 @@ end
 
 record Hover
   const range: source_text.Span
-  const inferred_type: bridge.TypeInfo?
-  const declared_type: bridge.TypeInfo?
-  const original_type: bridge.TypeInfo?
-  const coerced_type: bridge.TypeInfo?
+  const type_info: bridge.TypeInfo?
+  const cast_type: string?
   const visibility: bridge.DeclarationVisibility
   const callable_signature: bridge.CallableSignature?
   const summary_markdown: string?
@@ -110,15 +84,6 @@ record Features
   local const dts_domain: dts_sync.NavigationDomain?
 end
 
-local record MaterializedHover
-  const filename: string
-  const byte_start: integer
-  const inferred_type: bridge.TypeInfo?
-  const declared_type: bridge.TypeInfo?
-  const original_type: bridge.TypeInfo?
-  const coerced_type: bridge.TypeInfo?
-end
-
 local record MaterializedFold
   const filename: string
   const range: lsp.FoldingRange
@@ -126,7 +91,6 @@ end
 
 record PreparedView
   local const index: indexer.Prepared
-  local const hovers: {MaterializedHover}
   local const folds: {MaterializedFold}
 end
 
@@ -490,20 +454,7 @@ local function prepare_internal(projects: {bridge.ProjectModule},
     end
   end
   local files = saved_files(extracted_projects, prepared)
-  local hovers: {MaterializedHover} = {}
   local folds: {MaterializedFold} = {}
-  -- Partition once during extraction, avoiding an AST scan for every token.
-  local module_occurrences: {string: {indexer.Occurrence}} = {}
-  for index = 1, #prepared.occurrences do
-    local item = prepared.occurrences[index]
-    local bucket? = module_occurrences[item.module_name]
-    if bucket == nil then
-      bucket = {}
-      module_occurrences[item.module_name] = bucket
-    end
-    bucket[#bucket + 1] = item
-    state:account()
-  end
   local project_snapshots: {string: bridge.ModuleSnapshot} = {}
   local seen_snapshots: {string: boolean} = {}
   for index = 1, #snapshots do
@@ -519,44 +470,18 @@ local function prepare_internal(projects: {bridge.ProjectModule},
     local project = extracted_projects[module_index]
     local snapshot? = project_snapshots[project.module_name]
     if snapshot ~= nil then
-      local nodes, by_id = hover_nodes(snapshot, files, state)
-      local occurrences? = module_occurrences[project.module_name]
-      if occurrences ~= nil then
-        for index = 1, #occurrences do
-          local occurrence = occurrences[index]
-          local saved = files[occurrence.filename]
-          hovers[#hovers + 1] = materialize_hover(occurrence, saved, nodes, by_id, state)
-          state:account()
-        end
-      end
-      for index = 1, #snapshot.nodes do
-        local node = snapshot.nodes[index]
-        local span? = node.source_span
-        if not node.synthetic and span ~= nil and FOLDABLE_TAGS[node.tag] then
-          local saved? = files[span.start.filename]
-          if saved ~= nil and saved.module_name == project.module_name then
-            local converted = saved:lsp_span_for_compiler_span(span)
-            local end_line = converted.finish.line - 1
-            if end_line > converted.start.line then
-              folds[#folds + 1] = MaterializedFold(span.start.filename,
-                lsp.FoldingRange {
-                  start_line = converted.start.line,
-                  end_line = end_line,
-                })
-            end
-          end
+      for index = 1, #snapshot.folds do
+        const fold = snapshot.folds[index]
+        const filename = fold.span.start.filename
+        const saved? = files[filename]
+        if saved ~= nil and saved.module_name == project.module_name then
+          saved:append_fold(filename, fold, folds, state)
         end
         state:account()
       end
-      -- Structural entries precede comments so equal spans retain structure.
-      for file_index = 1, #project.files do
-        local file = project.files[file_index]
-        local saved = files[file.filename]
-        saved:append_long_comment_folds(file.filename, folds, state)
-      end
     end
   end
-  return PreparedView(prepared, hovers, folds)
+  return PreparedView(prepared, folds)
 catch
   if error is indexer.Error then
     local failure: indexer.Error = error
@@ -585,9 +510,6 @@ end
 
 local function prune_module_features(connection: sqlite3.Connection, name: string)
   workspace_store.execute(connection,
-    "DELETE FROM main.semantic_hovers WHERE filename IN " ..
-    "(SELECT filename FROM main.semantic_files WHERE module_name=?)", indexer.blob(name))
-  workspace_store.execute(connection,
     "DELETE FROM main.semantic_folds WHERE filename IN " ..
     "(SELECT filename FROM main.semantic_files WHERE module_name=?)", indexer.blob(name))
 end
@@ -599,7 +521,6 @@ function PreparedView:publish(connection: sqlite3.Connection)
   -- replacement semantic_files rows after index publication.
   local plan? = self.index.plan
   if plan == nil or plan.rebuild_all then
-    workspace_store.execute(connection, "DELETE FROM main.semantic_hovers")
     workspace_store.execute(connection, "DELETE FROM main.semantic_folds")
   else
     for index = 1, #plan.replaced_modules do
@@ -610,23 +531,6 @@ function PreparedView:publish(connection: sqlite3.Connection)
     end
   end
   self.index:publish(connection)
-  local hover_batch = workspace_store.batch(connection,
-    "INSERT OR REPLACE INTO main.semantic_hovers VALUES ", 10)
-  for index = 1, #self.hovers do
-    local item = self.hovers[index]
-    hover_batch:append(
-      indexer.blob(item.filename),
-      item.byte_start,
-      indexer.type_tag(item.inferred_type),
-      indexer.type_display(item.inferred_type),
-      indexer.type_tag(item.declared_type),
-      indexer.type_display(item.declared_type),
-      indexer.type_tag(item.original_type),
-      indexer.type_display(item.original_type),
-      indexer.type_tag(item.coerced_type),
-      indexer.type_display(item.coerced_type))
-  end
-  hover_batch:flush()
   local fold_batch = workspace_store.batch(connection,
     "INSERT OR IGNORE INTO main.semantic_folds VALUES ", 4)
   for index = 1, #self.folds do

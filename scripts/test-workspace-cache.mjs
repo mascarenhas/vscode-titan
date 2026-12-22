@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { cp, mkdir, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import {
   FrameReader, collect, exitOf, frame, launch, makePhysicalTemporaryRoot,
-  printedLuaPaths, request, structuredLogRecords, waitForIndexing, withTimeout,
+  request, structuredLogRecords, waitForIndexing, withTimeout,
   writeSavedGeneration
 } from "./test-server-protocol.mjs";
 
@@ -54,39 +53,11 @@ async function withServer(label, body, environment = {}) {
   const child = launch(root, "trace", { TITAN_PREFIX: undefined, ...environment });
   const exit = exitOf(child);
   const stderr = collect(child.stderr);
-  let logTail = "";
-  let restorationLogError;
-  const restoration = new Promise((resolve,reject) => {
-    child.stderr.on("data", (chunk) => {
-      try {
-        logTail += chunk.toString("utf8");
-        const lines = logTail.split("\n");
-        logTail = lines.pop();
-        for (const line of lines) {
-          if (!line.startsWith("titan-language-server ")) continue;
-          const record = JSON.parse(line.slice("titan-language-server ".length));
-          if (record.event === "cache.startup.phase" && record.phase === "project_restoration") {
-            resolve(record);
-          }
-        }
-      } catch (cause) {
-        restorationLogError = cause;
-        reject(cause);
-      }
-    });
-  });
-  restoration.catch(() => undefined);
   const responses = new FrameReader(child.stdout);
   let closed = false;
   let nextId = 10;
   const session = {
     child, responses,
-    async restored() {
-      if (restorationLogError) throw restorationLogError;
-      const result = await withTimeout(restoration, "background manifest restoration", 30_000);
-      if (restorationLogError) throw restorationLogError;
-      return result;
-    },
     async query(method, params) {
       const response = await request(child, responses, nextId++, method, params, 30_000);
       assert.equal(response.error, undefined, JSON.stringify(response.error));
@@ -99,7 +70,6 @@ async function withServer(label, body, environment = {}) {
     child.stdin.write(frame({jsonrpc: "2.0", method: "initialized", params: {}}));
     const ready = await waitForIndexing(responses);
     const result = await body(session, ready);
-    await session.restored();
     const shutdown = await request(child, responses, 2, "shutdown", null, 30_000);
     assert.equal(shutdown.error, undefined);
     child.stdin.end(frame({jsonrpc: "2.0", method: "exit"}));
@@ -121,26 +91,6 @@ async function withServer(label, body, environment = {}) {
       await withTimeout(exit, "failed cache-test server exit", 5_000);
     }
   }
-}
-
-async function assertProbeRecords(prefix) {
-  const cacheRoot = path.join(prefix, "var", "cache", "titan-probes");
-  const namespaces = await readdir(cacheRoot, { withFileTypes: true });
-  let records = 0;
-  for (const namespace of namespaces) {
-    if (!namespace.isDirectory()) continue;
-    const files = await readdir(path.join(cacheRoot, namespace.name));
-    records += files.filter((filename) => filename.endsWith(".result")).length;
-  }
-  assert.ok(records > 0, `no C-probe records were written below ${prefix}`);
-}
-
-function assertProbePrefix(actual, expected) {
-  assert.equal(typeof actual, "string", "server.start did not report probe_cache_prefix");
-  // Titan's portable path spelling uses forward slashes on Windows. Native
-  // normalization equates those separators while preserving POSIX backslashes.
-  assert.equal(path.normalize(actual), path.normalize(expected),
-    "server selected an unexpected compiler probe cache prefix");
 }
 
 async function featureSnapshot(session) {
@@ -197,79 +147,67 @@ function initialRecords(records) {
   return {initial: records.slice(0, finish + 1), later: records.slice(finish + 1)};
 }
 
+// Every analysis pass names the dirty modules it hands to the compiler; clean
+// dependencies stay out of that list.
 function checkedModules(records) {
-  return [...new Set(records.filter((record) =>
-    record.event === "compiler.source_module.profile" &&
-    (record.parse_cpu_ms > 0 || record.check_cpu_ms > 0)
-  ).map((record) => record.module_name))].sort();
+  const passes = records.filter((record) => record.event === "analysis.start");
+  assert.equal(passes.some((record) => record.dirty_modules.truncated), false,
+    "analysis.start omitted dirty module names");
+  return [...new Set(passes.flatMap((record) => record.dirty_modules.sample))].sort();
 }
 
-function cacheStats(records) {
-  const stats = records.filter((record) => record.event === "compiler.cache.stats").at(-1);
-  assert.ok(stats, "compiler cache statistics were not recorded");
-  return stats;
+function headerQueries(records) {
+  return records.filter((record) => record.event === "compiler.c_query");
+}
+
+function queriedModules(records) {
+  return [...new Set(headerQueries(records).filter((record) => !record.cached)
+    .map((record) => record.module))].sort();
 }
 
 function assertWarmInitial(records) {
-  for (const event of ["compiler.analysis.start", "compiler.source_module.profile",
-    "cache.projects.encode"]) {
-    assert.equal(records.some((record) => record.event === event), false,
-      `unchanged restart performed ${event}`);
-  }
-  assert.equal(records.some((record) => record.event === "cache.projects.restore"), false,
-    "warm SQL readiness waited for project manifest restoration");
-  assert.equal(records.some((record) => record.event === "cache.projects.restoration_start"), false,
-    "project restoration started before the warm SQL view was ready");
-  const inventory = records.find((record) => record.event === "cache.inventory.validation");
-  assert.ok(inventory, "compiler inventory validation omitted its counters");
-  assert.equal(inventory.reads, 0, "warm compiler inventory reread unchanged content");
-  assert.equal(inventory.hashes, 0, "warm compiler inventory rehashed unchanged content");
+  assert.deepEqual(checkedModules(records), [], "unchanged restart analyzed a module");
+  assert.deepEqual(headerQueries(records), [], "unchanged restart queried a C header");
   const scans = records.filter((record) => record.event === "project.scan.complete");
-  assert.ok(scans.length > 0,"warm validation omitted source scan counters");
+  assert.ok(scans.length > 0, "warm validation omitted source scan counters");
   for (const scan of scans) {
-    for (const field of ["source_content_reads","source_content_hashes",
-      "external_content_reads","external_content_hashes"]) {
-      assert.equal(scan[field],0,`warm validation performed ${field}`);
+    for (const field of ["source_content_reads", "source_content_hashes",
+      "external_content_reads", "external_content_hashes"]) {
+      assert.equal(scan[field], 0, `warm validation performed ${field}`);
     }
   }
-  const stats = cacheStats(records);
-  assert.equal(stats.header_misses, 0,
-    "unchanged restart rebuilt a completed header graph");
-  assert.equal(stats.conversion_misses, 0,
-    "unchanged restart rebuilt an FFI conversion graph");
-  // titan.fs.Stat supplies precise mtimes but no change time. The compiler
-  // therefore validates bytes even when it can retain the parsed graphs.
-  assert.ok(stats.header_file_reads > 0,
-    "warm header validation trusted metadata without a change timestamp");
-  assert.ok(stats.header_file_hashes > 0,
-    "warm header validation did not fingerprint freshly read bytes");
-  assert.equal(records.some((record) =>
-    record.event === "compiler.c_header.phase" &&
-    (record.phase === "preprocessing" || record.phase === "c_parse" ||
-      (record.phase === "downstream_ffi_conversion" && record.outcome === "complete"))),
-  false, "unchanged restart preprocessed, parsed, or converted a header");
-  return stats;
 }
 
-async function luaModuleDirectory(searchPath, moduleName) {
-  const relative = moduleName.replaceAll(".", "/");
-  for (const template of searchPath.split(";")) {
-    if (!template.includes("?")) continue;
-    const candidate = path.resolve(root, template.replaceAll("?", relative));
-    try {
-      if ((await stat(candidate)).isFile()) return path.dirname(candidate);
-    } catch (error) {
-      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
-    }
+// A private SDK whose compiler provider is a real copy the test may change;
+// every other installed file stays a link to the session SDK.
+async function farmCompilerSdk(sdk, farm) {
+  async function link(relative) {
+    const target = path.join(farm, relative);
+    await mkdir(path.dirname(target), { recursive: true });
+    await symlink(path.join(sdk, relative), target);
   }
-  throw new Error(`cannot find compiler tree for ${moduleName} in ${searchPath}`);
+  const library = path.join("lib", "titan", "0.7");
+  const native = process.platform === "win32" ? "dll" : "so";
+  await mkdir(path.join(farm, library), { recursive: true });
+  for (const name of await readdir(path.join(sdk, library))) {
+    if (name === `titan-compiler.${native}`) continue;
+    // Windows loads DLL providers from real files only.
+    if (name.endsWith(".dll")) await copyFile(path.join(sdk, library, name), path.join(farm, library, name));
+    else await link(path.join(library, name));
+  }
+  for (const relative of [path.join("libexec", "titan"), path.join("share", "lua"), path.join("lib", "lua")]) {
+    await link(relative);
+  }
+  const compiler = path.join(farm, library, `titan-compiler.${native}`);
+  await copyFile(path.join(sdk, library, `titan-compiler.${native}`), compiler);
+  return compiler;
 }
 
 function assertCold(records) {
-  assert.ok(records.some((record) => record.event === "compiler.analysis.start"));
-  assert.ok(checkedModules(records).includes("consumer"));
-  assert.ok(records.filter((record) => record.event === "cache.projects.encode")
-    .reduce((total, record) => total + record.modules, 0) >= 2);
+  assert.deepEqual(checkedModules(records), ["consumer", "mathlib"],
+    "a cold cache did not analyze the whole project");
+  assert.ok(queriedModules(records).includes("consumer"),
+    "a cold cache did not query the imported C header");
 }
 
 try {
@@ -293,13 +231,11 @@ try {
 
   const cold = await withServer("cold", featureSnapshot);
   assertCold(cold.records);
-  assert.ok(cacheStats(cold.records).header_misses > 0);
-  assert.ok(cacheStats(cold.records).conversion_misses > 0);
   assert.ok((await stat(databaseFile)).size > 0);
-  const defaultProbePrefix = path.dirname(databaseFile);
-  assertProbePrefix(cold.records.find((record) => record.event === "server.start")
-    ?.probe_cache_prefix, defaultProbePrefix);
-  await assertProbeRecords(defaultProbePrefix);
+  // C-header query answers are memoized in process only; nothing but the
+  // database persists below .titan-ls.
+  assert.equal(cold.records.find((record) => record.event === "server.start")
+    ?.probe_cache_prefix, undefined);
 
   const warm = await withServer("warm-and-edit", async (session) => {
     assert.deepEqual(await featureSnapshot(session), cold.result);
@@ -307,25 +243,9 @@ try {
     assert.deepEqual(await featureSnapshot(session), cold.result);
   });
   const warmPhases = initialRecords(warm.records);
-  const warmInitialCache = assertWarmInitial(warmPhases.initial);
-  assert.ok(warmPhases.later.some((record) =>
-    record.event === "cache.projects.restore" && record.restored === 2),
-  "background restoration did not restore unchanged dependencies before the first edit");
+  assertWarmInitial(warmPhases.initial);
   assert.deepEqual(checkedModules(warmPhases.later), ["consumer"],
-    "first body edit reparsed or rechecked an unchanged dependency");
-  const firstEditEncodes = warmPhases.later.filter((record) =>
-    record.event === "cache.projects.encode");
-  assert.equal(firstEditEncodes.reduce((total, record) => total + record.modules, 0), 1,
-    "first body edit re-encoded unchanged project payloads");
-  assert.deepEqual(firstEditEncodes.flatMap((record) => record.module_names.sample),
-    ["consumer"], "first body edit encoded the wrong project payload");
-  assert.equal(firstEditEncodes.some((record) => record.module_names.truncated), false);
-  assert.ok(cacheStats(warmPhases.later).header_hits > 0);
-  assert.ok(cacheStats(warmPhases.later).conversion_hits > 0);
-  for (const field of ["header_file_reads","header_file_hashes"]) {
-    assert.ok(cacheStats(warm.records)[field] > warmInitialCache[field],
-      `restoration and importer editing skipped safe fresh validation: ${field}`);
-  }
+    "first body edit reanalyzed an unchanged dependency");
 
   await writeFile(headerFile, fixtureHeader("typedef long fixture_int;\n"));
   await utimes(headerFile, headerTimestamp, headerTimestamp);
@@ -336,33 +256,15 @@ try {
   assert.deepEqual(preservedHeader.result, cold.result);
   assert.ok(checkedModules(preservedHeader.records).includes("consumer"),
     "same-size header edit with a preserved mtime retained stale semantics");
-  assert.ok(cacheStats(preservedHeader.records).header_misses > 0,
-    "preserved-mtime header edit reused a stale preprocessor graph");
-  assert.ok(cacheStats(preservedHeader.records).conversion_misses > 0,
-    "preserved-mtime header type edit reused a stale FFI conversion");
-  // A third type has no earlier content-addressed conversion to reuse.
+  assert.ok(queriedModules(preservedHeader.records).includes("consumer"),
+    "preserved-mtime header edit reused a stale header answer");
   await writeFile(headerFile, fixtureHeader("typedef short fixture_int;\n"));
   await utimes(headerFile, headerTimestamp, new Date(headerTimestamp.getTime() + 1000));
-  const explicitProbePrefix = path.join(root, ".titan-ls", "explicit-probe-prefix");
-  // An inherited probe prefix is namespaced per root: roots never share probe
-  // results, which depend on each root's SDK headers and flags.
-  // The server hashes the registered path, not Node's native realpath spelling.
-  const registeredRoot = process.platform === "win32"
-    ? root.replaceAll("\\", "/").replace(/^[a-z]:/, (drive) => drive.toUpperCase())
-    : root;
-  const rootProbePrefix = path.join(explicitProbePrefix, "roots",
-    createHash("sha256").update(registeredRoot, "utf8").digest("hex").slice(0, 16));
-  const changedHeader = await withServer("changed-header", featureSnapshot,
-    { TITAN_PREFIX: explicitProbePrefix });
+  const changedHeader = await withServer("changed-header", featureSnapshot);
   assert.deepEqual(changedHeader.result, cold.result);
   assert.ok(checkedModules(changedHeader.records).includes("consumer"));
-  assert.ok(cacheStats(changedHeader.records).header_misses > 0,
-    "changed-mtime header edit reused a stale preprocessor graph");
-  assert.ok(cacheStats(changedHeader.records).conversion_misses > 0,
-    "header type edit reused a stale FFI conversion");
-  assertProbePrefix(changedHeader.records.find((record) => record.event === "server.start")
-    ?.probe_cache_prefix, rootProbePrefix);
-  await assertProbeRecords(rootProbePrefix);
+  assert.ok(queriedModules(changedHeader.records).includes("consumer"),
+    "changed-mtime header edit reused a stale header answer");
 
   await writeFile(inheritedHeaderFile, inheritedHeader(9));
   await utimes(inheritedHeaderFile, headerTimestamp,
@@ -371,8 +273,6 @@ try {
   assert.deepEqual(changedInheritedHeader.result, cold.result);
   assert.deepEqual(checkedModules(changedInheritedHeader.records), ["consumer", "mathlib"],
     "inherited C environment edit did not recheck its provider and consumer");
-  assert.ok(cacheStats(changedInheritedHeader.records).header_misses > 0);
-  assert.ok(cacheStats(changedInheritedHeader.records).conversion_misses > 0);
   const warmInheritedHeader = await withServer("warm-inherited-header", featureSnapshot);
   assert.deepEqual(warmInheritedHeader.result, cold.result);
   assertWarmInitial(initialRecords(warmInheritedHeader.records).initial);
@@ -422,7 +322,7 @@ try {
   const unchangedConfig = await withServer("unchanged-config", failedConsumerSnapshot);
   assert.deepEqual(unchangedConfig.result, changedConfig.result);
   assert.equal(unchangedConfig.records.some((record) =>
-    record.event === "compiler.analysis.start"), false,
+    record.event === "analysis.start"), false,
   "unchanged restart rechecked a published configuration failure");
   // Test the original B publication directly; the preceding restart must not
   // repair or replace its compatibility metadata before the A validation.
@@ -456,57 +356,10 @@ try {
   const shadow = await withServer("header-search-shadow", failedConsumerSnapshot);
   assert.ok(checkedModules(shadow.records).includes("consumer"),
     "new earlier include candidate did not invalidate the persisted header search");
-  assert.ok(cacheStats(shadow.records).header_misses > 0);
   await rm(shadowHeader);
   const unshadowed = await withServer("removed-header-shadow", featureSnapshot);
   assert.deepEqual(unshadowed.result, cold.result);
   assert.ok(checkedModules(unshadowed.records).includes("consumer"));
-
-  // Corrupt only an opaque compiler payload. SQLite, the dependency metadata,
-  // and the preceding semantic revision remain valid for bounded recovery.
-  for (const [label, damagedPayload] of [
-    ["corrupt-project-payload", Buffer.from("invalid compiler graph payload")],
-    ["text-project-payload", "invalid SQLite payload storage type"]
-  ]) {
-    const database = new DatabaseSync(databaseFile);
-    try {
-      assert.equal(database.prepare(
-        "UPDATE main.project_snapshots SET payload=? WHERE module=?"
-      ).run(damagedPayload, Buffer.from("consumer")).changes, 1);
-    } finally {
-      database.close();
-    }
-    const payload = await withServer(label, async (session, ready) => {
-      assert.deepEqual(await featureSnapshot(session), cold.result,
-        "valid SQL features were unavailable before corrupt graph recovery");
-      await session.restored();
-      await waitForIndexing(session.responses, "ready", 1, ready.epoch + 1);
-      return featureSnapshot(session);
-    });
-    assert.deepEqual(payload.result, cold.result);
-    assert.deepEqual(checkedModules(payload.records), ["consumer"]);
-    assert.ok(payload.records.some((record) => record.event === "cache.project.miss"));
-    assert.equal(payload.records.some((record) =>
-      record.event === "cache.memory_fallback"), false);
-  }
-
-  const artifacts = new DatabaseSync(databaseFile);
-  try {
-    for (const table of ["header_graphs", "ffi_conversion_snapshots"]) {
-      assert.ok(artifacts.prepare(`UPDATE main.${table} SET payload=?`).run(
-        "invalid SQLite payload storage type").changes > 0);
-    }
-  } finally {
-    artifacts.close();
-  }
-  await writeFile(consumerFile, consumer(4));
-  const artifactTypes = await withServer("text-header-and-ffi-payloads", featureSnapshot);
-  assert.deepEqual(artifactTypes.result, cold.result);
-  assert.deepEqual(checkedModules(artifactTypes.records), ["consumer"]);
-  assert.ok(cacheStats(artifactTypes.records).header_misses > 0);
-  assert.ok(cacheStats(artifactTypes.records).conversion_misses > 0);
-  assert.equal(artifactTypes.records.some((record) =>
-    record.event === "cache.memory_fallback"), false);
 
   await writeFile(databaseFile, "deliberately corrupt disposable cache\n");
   const corrupt = await withServer("corrupt-rebuild", featureSnapshot);
@@ -526,30 +379,21 @@ try {
   assert.equal(schema.records.some((record) =>
     record.event === "cache.memory_fallback"), false);
 
-  // Exercise the actual compiler-content inventory across process restarts.
-  // Both complete Lua trees are private copies; dependencies still resolve
-  // through the original complete source/native search paths.
-  const printedPaths = await printedLuaPaths(process.env);
-  const luaPath = /^package\.path=(.*)$/m.exec(printedPaths)?.[1];
-  const nativePath = /^package\.cpath=(.*)$/m.exec(printedPaths)?.[1];
-  assert.ok(luaPath && nativePath, "native server did not report complete Lua paths");
+  // Exercise the compiler identity across process restarts: the workspace
+  // cache follows the stat identity of the loaded titan-compiler provider.
+  // Trailing bytes after the shared object leave it loadable.
+  assert.ok(process.env.TITAN_ROOT, "the workspace-cache suite needs TITAN_ROOT");
   compilerRoot = await makePhysicalTemporaryRoot("vscode-titan-cache-compiler-");
-  for (const moduleName of ["titan-compiler.driver", "c-parser.cdriver"]) {
-    const source = await luaModuleDirectory(luaPath, moduleName);
-    await cp(source, path.join(compilerRoot, moduleName.split(".")[0]), {
-      recursive: true, force: false, errorOnExist: true
-    });
-  }
+  const copiedCompiler = await farmCompilerSdk(process.env.TITAN_ROOT, compilerRoot);
   const copiedEnvironment = {
-    TITAN_LS_LUA_PATH: `${compilerRoot}/?.lua;${compilerRoot}/?/init.lua;${luaPath}`,
-    TITAN_LS_LUA_CPATH: nativePath
+    TITAN_ROOT: compilerRoot,
+    TITAN_PATH_0_7: path.join(compilerRoot, "lib", "titan", "0.7")
   };
-  const copiedDriver = path.join(compilerRoot, "titan-compiler", "driver.lua");
-  const originalDriver = await readFile(copiedDriver);
-  const suffix = (version) => Buffer.from(`\n-- workspace cache compiler identity ${version}\n`);
-  await writeFile(copiedDriver, Buffer.concat([originalDriver, suffix("A")]));
-  await utimes(copiedDriver, headerTimestamp, headerTimestamp);
-  const compilerBefore = await stat(copiedDriver);
+  const originalCompiler = await readFile(copiedCompiler);
+  const suffix = (version) => Buffer.from(`workspace cache compiler identity ${version}`);
+  await writeFile(copiedCompiler, Buffer.concat([originalCompiler, suffix("A")]));
+  await utimes(copiedCompiler, headerTimestamp, headerTimestamp);
+  const compilerBefore = await stat(copiedCompiler);
   const compilerCold = await withServer("compiler-copy-cold", featureSnapshot,
     copiedEnvironment);
   assert.deepEqual(compilerCold.result, cold.result);
@@ -557,10 +401,10 @@ try {
   const compilerWarm = await withServer("compiler-copy-warm", featureSnapshot,
     copiedEnvironment);
   assert.deepEqual(compilerWarm.result, cold.result);
-  const compilerWarmCache = assertWarmInitial(initialRecords(compilerWarm.records).initial);
-  await writeFile(copiedDriver, Buffer.concat([originalDriver, suffix("B")]));
-  await utimes(copiedDriver, headerTimestamp, headerTimestamp);
-  const compilerAfter = await stat(copiedDriver);
+  assertWarmInitial(initialRecords(compilerWarm.records).initial);
+  await writeFile(copiedCompiler, Buffer.concat([originalCompiler, suffix("B")]));
+  await utimes(copiedCompiler, headerTimestamp, headerTimestamp);
+  const compilerAfter = await stat(copiedCompiler);
   assert.equal(compilerAfter.size, compilerBefore.size);
   assert.equal(compilerAfter.mtimeMs, compilerBefore.mtimeMs);
   const trustedCompiler = await withServer("trusted-compiler-mtime", featureSnapshot,
@@ -568,7 +412,7 @@ try {
   assertWarmInitial(initialRecords(trustedCompiler.records).initial);
   assert.deepEqual(checkedModules(trustedCompiler.records), [],
     "unchanged compiler timestamp triggered content validation");
-  await utimes(copiedDriver, headerTimestamp, new Date(headerTimestamp.getTime() + 1000));
+  await utimes(copiedCompiler, headerTimestamp, new Date(headerTimestamp.getTime() + 1000));
   const compilerChanged = await withServer("compiler-content-change", featureSnapshot,
     copiedEnvironment);
   assert.deepEqual(compilerChanged.result, cold.result);
@@ -616,20 +460,12 @@ try {
     cold_checked: checkedModules(cold.records),
     cold_indexing_cpu_ms: initialRecords(cold.records).initial.at(-1).cpu_ms,
     warm_indexing_cpu_ms: warmPhases.initial.at(-1).cpu_ms,
-    warm_restoration: warmPhases.later.filter((record) =>
-      record.event === "cache.projects.restore"),
     warm_startup_phases: warmPhases.initial.filter((record) =>
       record.event === "cache.startup.phase"),
-    warm_source_profiles: 0,
-    warm_reencoded_modules: 0,
-    warm_initial_cache: warmInitialCache,
     first_edit_checked: checkedModules(warmPhases.later),
-    first_edit_encoded: firstEditEncodes,
-    first_edit_cache: cacheStats(warmPhases.later),
-    preserved_mtime_header_cache: cacheStats(preservedHeader.records),
-    changed_header_cache: cacheStats(changedHeader.records),
+    preserved_mtime_header_queries: headerQueries(preservedHeader.records),
+    changed_header_queries: headerQueries(changedHeader.records),
     compiler_identity: {
-      warm_initial_cache: compilerWarmCache,
       changed_checked: checkedModules(compilerChanged.records),
       preserved_size: compilerAfter.size,
       preserved_mtime_ms: compilerAfter.mtimeMs
@@ -639,9 +475,7 @@ try {
       "unchanged-mtime source/compiler trust", "preserved-mtime header invalidation",
       "changed-mtime source/header/compiler invalidation",
       "ordered inherited C environment restart and header invalidation",
-      "SQL readiness before background restoration", "include-search shadowing", "corrupt project payload",
-      "invalid SQLite payload storage types",
-      "corrupt rebuild", "incompatible rebuild", "memory fallback"]
+      "include-search shadowing", "corrupt rebuild", "incompatible rebuild", "memory fallback"]
   };
   if (evidenceDirectory) {
     await writeFile(path.join(evidenceDirectory, "summary.json"),

@@ -216,9 +216,8 @@ async function testContextualBinaryCompletion() {
 
   function compile(output, imports, ...modules) {
     const invocation = titanCompilerCommand(prefix,
-      ["-q", "--tree", producer, "--output", output, ...modules]);
-    const env = { ...compilerDiscoveryEnvironment(), TITAN_ROOT: prefix, TITAN_PROBE_CACHE_DISABLE: "1" };
-    if (imports) env.TITAN_PATH_0_6 = imports;
+      ["-q", "--tree", producer, "--output", output, ...(imports ? ["--binary-root", imports] : []), ...modules]);
+    const env = { ...compilerDiscoveryEnvironment(), TITAN_ROOT: prefix };
     const result = spawnSync(invocation.command, invocation.args,
       { env, cwd: producer, encoding: "utf8", windowsHide: true, timeout: 120_000 });
     assert.ifError(result.error);
@@ -283,23 +282,25 @@ async function testContextualBinaryCompletion() {
       }
       const document = (file) => ({ uri: uri(file) });
       const pull = (file) => ask("textDocument/diagnostic", { textDocument: document(file) });
-      function assertCatalog(names, ordinary = [], forbidden = []) {
+      // `names` are the providers the project depends on, directly or through
+      // another library.
+      function assertCatalog(names, forbidden = []) {
         const database = new DatabaseSync(path.join(project, ".titan-ls", "index.sqlite3"), { readOnly: true });
         try {
-          const rows = database.prepare("SELECT module_name,provenance,main_file " +
+          const rows = database.prepare("SELECT module_name,provenance " +
             "FROM completion_descriptors WHERE CAST(module_name AS TEXT) LIKE 'stock.%' ORDER BY module_name").all();
           const actual = rows.map(({ module_name }) => Buffer.from(module_name).toString());
           if (names !== undefined) assert.deepEqual(actual, names);
           for (const name of forbidden) assert.ok(!actual.includes(name), `unexpected ${name} descriptor`);
-          for (const row of rows) {
-            assert.equal(row.provenance, extension === ".a" ? "static" : "dynamic");
-            assert.equal(path.normalize(Buffer.from(row.main_file).toString()), path.normalize(provider));
-          }
+          for (const row of rows) assert.equal(row.provenance, "binary");
           if (names !== undefined) {
-            const selected = database.prepare("SELECT name FROM external_records " +
+            const selected = database.prepare("SELECT name,main_path FROM external_records " +
               "WHERE CAST(name AS TEXT) LIKE 'stock.%' ORDER BY name").all();
-            assert.deepEqual(selected.map(({ name }) => Buffer.from(name).toString()), ordinary,
-              "unexpected ordinary stock provider selections");
+            assert.deepEqual(selected.map(({ name }) => Buffer.from(name).toString()), names,
+              "unexpected stock provider selections");
+            for (const { main_path } of selected) {
+              assert.equal(path.normalize(Buffer.from(main_path).toString()), path.normalize(provider));
+            }
           }
         } finally {
           database.close();
@@ -364,63 +365,63 @@ async function testContextualBinaryCompletion() {
         }
         if (phase === "replaced") {
           assert.match(JSON.stringify(secondDiagnostics.items), /count/);
-          assertCatalog(["stock.rate"], ["stock.rate"]);
+          assertCatalog(["stock.quantity", "stock.rate"]);
           await excludesMember(second, firstSource, "count");
           const updated = firstSource.replace("().count", "().amount");
           await writeFile(second, updated);
           assert.deepEqual((await pull(second)).items, []);
-          assertCatalog(["stock.quantity", "stock.rate"], ["stock.rate"]);
+          assertCatalog(["stock.quantity", "stock.rate"]);
           await member(second, updated, "amount");
           await excludesMember(second, firstSource, "count");
         } else if (phase === "removed") {
           assert.ok(firstDiagnostics.items.length > 0 && secondDiagnostics.items.length > 0);
-          assertCatalog(undefined, [], ["stock.quantity", "stock.sleeping"]);
+          assertCatalog(undefined, ["stock.quantity", "stock.sleeping"]);
           await excludesMember(second, firstSource.replace("().count", "().amount"), "amount");
         } else if (phase === "warm-touched") {
-          assertCatalog(["stock.quantity", "stock.rate"], ["stock.rate"]);
+          assertCatalog(["stock.quantity", "stock.rate"]);
           await member(second, touchedFacade, "count");
           await imports("stock.quantity", "stock.sleeping");
         } else if (phase === "mixed") {
-          assertCatalog(["stock.rate"], ["stock.rate"]);
+          assertCatalog(["stock.rate"]);
           await member(first, rated, "percent");
           await member(second, secondSource, "percent");
           await imports("stock.rate", "stock.quantity", "stock.sleeping");
         } else if (phase === "contextual-first" || phase === "ordinary-first") {
           const contextual = phase === "contextual-first" ? first : second;
           const ordinary = contextual === first ? second : first;
-          assertCatalog(["stock.quantity", "stock.rate"], ["stock.rate"]);
+          assertCatalog(["stock.quantity", "stock.rate"]);
           await member(contextual, firstSource, "count");
           await member(ordinary, rated, "percent");
           const updatedRate = rated.replace("Rate(25)", "Rate(26)");
           await writeFile(ordinary, updatedRate);
           assert.deepEqual((await pull(ordinary)).items, []);
-          assertCatalog(["stock.quantity", "stock.rate"], ["stock.rate"]);
+          assertCatalog(["stock.quantity", "stock.rate"]);
           await member(contextual, firstSource, "count");
           await member(ordinary, updatedRate, "percent");
           await imports("stock.quantity", "stock.sleeping");
           console.log(`${extension} ${phase}: contextual and ordinary members completed`);
 
           if (phase === "ordinary-first") {
-            // A failed attempt can capture quantity but cannot authorize it.
+            // A module with an error still depends on what it imports.
             await writeFile(second, firstSource.replace("().count", "().missing"));
             assert.match(JSON.stringify((await pull(second)).items), /missing/);
-            assertCatalog(["stock.rate"], ["stock.rate"]);
-            await imports("stock.rate", "stock.quantity", "stock.sleeping");
+            assertCatalog(["stock.quantity", "stock.rate"]);
+            await imports("stock.quantity", "stock.sleeping");
 
             await writeFile(second, firstSource);
             assert.deepEqual((await pull(second)).items, []);
-            assertCatalog(["stock.quantity", "stock.rate"], ["stock.rate"]);
+            assertCatalog(["stock.quantity", "stock.rate"]);
 
             // No DSO recapture on this refresh: the old SQL row must still
             // retire even though the DSO remains ordinarily selected.
             await writeFile(second, unrelatedSource);
             assert.deepEqual((await pull(second)).items, []);
-            assertCatalog(["stock.rate"], ["stock.rate"]);
+            assertCatalog(["stock.rate"]);
             await imports("stock.rate", "stock.quantity", "stock.sleeping");
 
             await writeFile(second, firstSource);
             assert.deepEqual((await pull(second)).items, []);
-            assertCatalog(["stock.quantity", "stock.rate"], ["stock.rate"]);
+            assertCatalog(["stock.quantity", "stock.rate"]);
 
             // Change only the file's timestamp. Each publisher must preserve
             // the already witnessed bytes, including after an unprovable live
@@ -434,24 +435,23 @@ async function testContextualBinaryCompletion() {
 
             await writeFile(unrelated, unrelatedSource.replace("return 1", "return 3"));
             assert.deepEqual((await pull(unrelated)).items, []);
-            assertCatalog(["stock.quantity", "stock.rate"], ["stock.rate"]);
+            assertCatalog(["stock.quantity", "stock.rate"]);
             await member(second, firstSource, "count");
 
             await writeFile(first, rated.replace("Rate(25)", "Rate(27)"));
             assert.deepEqual((await pull(first)).items, []);
-            assertCatalog(["stock.quantity", "stock.rate"], ["stock.rate"]);
+            assertCatalog(["stock.quantity", "stock.rate"]);
             await member(second, firstSource, "count");
 
             await writeFile(second, touchedFacade);
             assert.deepEqual((await pull(second)).items, []);
-            assertCatalog(["stock.quantity", "stock.rate"], ["stock.rate"]);
+            assertCatalog(["stock.quantity", "stock.rate"]);
             await member(second, touchedFacade, "count");
           } else if (extension === ".so") {
-            // The old image remains resident even though the analyzed path now
-            // points to a new provider. It cannot authenticate a saved row.
+            // A resident worker reads the provider that replaced the one it knows.
             await replaceProvider(replacement);
             await pull(contextual);
-            assertCatalog(["stock.rate"], ["stock.rate"]);
+            assertCatalog(["stock.quantity", "stock.rate"]);
             await excludesMember(contextual, firstSource, "count");
           }
         } else {
@@ -464,17 +464,17 @@ async function testContextualBinaryCompletion() {
             assert.deepEqual((await pull(unrelated)).items, []);
             assertCatalog(["stock.quantity", "stock.rate"]);
 
-            // A failed saved check must not keep the previous owner alive
-            // through its old exposer edge. The other owner shares the file.
+            // A module with an error still depends on what it imports. Without
+            // the import, its provider goes; the other shares the file.
             await writeFile(first, firstSource.replace("().count", "().missing"));
             assert.match(JSON.stringify((await pull(first)).items), /missing/);
-            assertCatalog(["stock.rate"]);
-            await imports("stock.rate", "stock.quantity", "stock.sleeping");
+            assertCatalog(["stock.quantity", "stock.rate"]);
             await member(second, secondSource, "percent");
 
             await writeFile(first, "function count(): integer return 1 end\n");
             assert.deepEqual((await pull(first)).items, []);
             assertCatalog(["stock.rate"]);
+            await imports("stock.rate", "stock.quantity", "stock.sleeping");
             await writeFile(first, firstSource);
             assert.deepEqual((await pull(first)).items, []);
             assertCatalog(["stock.quantity", "stock.rate"]);
@@ -484,7 +484,7 @@ async function testContextualBinaryCompletion() {
             await writeFile(first, measured);
             assert.deepEqual((await pull(first)).items, []);
             assert.deepEqual((await pull(second)).items, []);
-            assertCatalog(["stock.quantity", "stock.rate"], ["stock.quantity", "stock.rate"]);
+            assertCatalog(["stock.quantity", "stock.rate"]);
             await member(first, measured, "count");
           }
         }

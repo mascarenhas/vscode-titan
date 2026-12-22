@@ -1,13 +1,29 @@
 local async = import "async"
+local lua = import "lua"
+local lua_paths = import "server.lua_paths"
 
 type Body = function (): ()
+
+local type MessageOf = function (value): string?
+
+-- The test runner prints strings, and an error record says what went wrong in
+-- its `message` field.
+local message_of = lua.load([[
+  local failure = ...
+  if type(failure) ~= "userdata" then return nil end
+  local readable, message = pcall(function () return failure.message end)
+  if readable and type(message) == "string" then return message end
+  return nil
+]], "=test_runtime.message_of", nil) as MessageOf
 
 -- The repository builds server tests with --no-uv-bootstrap so each async
 -- case owns one complete Runtime session explicitly.
 function run(body: Body)
+  -- As the server does at startup, so the bindings generator can be loaded.
+  lua_paths.configure()
   local failed = false
   local failure: value = nil
-  local supervisor = async.run<|nil, value|>(function (): nil
+  const supervisor = async.run<|nil, value|>(function (): nil
     do
       body()
     catch
@@ -22,5 +38,8 @@ function run(body: Body)
     raise "async test supervisor ended " ..
       supervisor:status():as_string()
   end
-  if failed then raise failure end
+  if not failed then return end
+  const message? = message_of(failure)
+  if message ~= nil then raise message end
+  raise failure
 end

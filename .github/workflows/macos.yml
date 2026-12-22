@@ -26,9 +26,7 @@ jobs:
       CCACHE_DISABLE: "1"
       CI: "true"
       HOMEBREW_NO_AUTO_UPDATE: "1"
-      OPENSSL_MODE: bundled
       TITAN_JOBS: "3"
-      BUILD_PROFILE: validation
       TITAN_BUILD_PROFILE: validation
       LUA_RELEASE: v5.5.1-1
       LUAROCKS_VERSION: "3.13.0"
@@ -57,11 +55,24 @@ jobs:
           cache: npm
           cache-dependency-path: vscode-titan/package-lock.json
 
-      - name: Install native build tools
+      # The Titan source rock builds its LLVM and Clang query workers against
+      # Homebrew LLVM 23 and links the system-mode OpenSSL 3; the language
+      # server analyzes C headers with the same Clang.
+      - name: Install native build tools, LLVM 23, LLD and OpenSSL 3
         run: |
-          brew install make cmake readline pkgconf
+          brew install make cmake ninja readline pkgconf llvm lld openssl@3
+          llvm_prefix="$(brew --prefix llvm)"
+          ssl_prefix="$(brew --prefix openssl@3)"
           echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          echo "TITAN_CLANG=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
+          echo "TITAN_AR=$llvm_prefix/bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$ssl_prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
           echo "TMPDIR=$(mktemp -d /private/tmp/vscode-titan.XXXXXX)" >> "$GITHUB_ENV"
+          "$llvm_prefix/bin/clang" --version
+          "$llvm_prefix/bin/llvm-config" --version
 
       - name: Identify the LuaRocks Titan SDK cache
         id: compiler-identity
@@ -83,7 +94,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: vscode-titan/.titan-validation
-          key: titan-sdk-v13-macos-15-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-${{ env.OPENSSL_MODE }}-${{ env.LUA_RELEASE }}-${{ env.LUAROCKS_VERSION }}-${{ steps.compiler-identity.outputs.titan_rock_version }}-${{ steps.compiler-identity.outputs.titan_browser_rock_version }}-${{ steps.compiler-identity.outputs.toolchain }}-${{ hashFiles('vscode-titan/scripts/ci-titan-sdk.sh', 'vscode-titan/scripts/compiler-rocks.mjs') }}
+          key: titan-sdk-v14-macos-15-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-${{ env.LUA_RELEASE }}-${{ env.LUAROCKS_VERSION }}-${{ steps.compiler-identity.outputs.titan_rock_version }}-${{ steps.compiler-identity.outputs.titan_browser_rock_version }}-${{ steps.compiler-identity.outputs.toolchain }}-${{ hashFiles('vscode-titan/scripts/ci-titan-sdk.sh', 'vscode-titan/scripts/bundled-rocks.mjs') }}
 
       - name: Install the validation Titan and titan-browser SDK from LuaRocks
         if: steps.compiler-cache.outputs.cache-hit != 'true'
@@ -130,6 +141,4 @@ jobs:
 
       - name: Inspect packaged and standalone artifacts
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
-        env:
-          TITAN_LS_TEST_BROWSER_LIVE: "1"
         run: make -j1 inspect-vsix inspect-server plugin-validate install-server-test

@@ -5,7 +5,6 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   chmod,
   copyFile,
-  cp,
   lstat,
   mkdir,
   mkdtemp,
@@ -24,7 +23,8 @@ import { stripTypeScriptTypes } from "node:module";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { browserDirectory, semanticFiles, stageBrowserFixture } from "./browser-analysis-fixture.mjs";
+import { browserDirectory, fixtureFiles, stageBrowserFixture } from "./browser-analysis-fixture.mjs";
+import { sdkSelections } from "./stage-sdk.mjs";
 import {
   FrameReader,
   collect,
@@ -364,9 +364,11 @@ async function exists(filename) {
   }
 }
 
-// Keep the session SDK immutable. Copy only the files that must physically
-// belong to a selected SDK or that a test is going to change.
-const SDK_FARM_DIRECTORIES = ["share", "lib", "include", "src"];
+const NATIVE_PACK = path.join("lib", "titan", "0.7");
+const NATIVE_LIBRARY = process.platform === "win32" ? "dll" : "so";
+const COMPILER_PROVIDER = path.join(NATIVE_PACK, `titan-compiler.${NATIVE_LIBRARY}`);
+const STANDARD_PROVIDER = path.join(NATIVE_PACK, `titan.${NATIVE_LIBRARY}`);
+const TARGET_PACK = path.join(NATIVE_PACK, "target.tpk");
 
 async function farmDirectory(source, target) {
   await mkdir(target, { recursive: true });
@@ -374,37 +376,31 @@ async function farmDirectory(source, target) {
   for (const entry of entries) {
     const from = path.join(source, entry.name);
     const to = path.join(target, entry.name);
-    if (entry.isDirectory()) {
-      await farmDirectory(from, to);
-    } else if (entry.isFile()) {
-      await symlink(from, to);
-    }
+    if (entry.isDirectory()) await farmDirectory(from, to);
+    else if (entry.isFile()) await farmFile(from, to);
   }
 }
 
-async function farmSdk(source, target) {
-  await mkdir(target, { recursive: true });
-  for (const name of SDK_FARM_DIRECTORIES) {
-    const from = path.join(source, name);
-    const info = await stat(from).catch(() => undefined);
-    if (info === undefined) continue;
-    if (info.isDirectory()) {
-      await farmDirectory(from, path.join(target, name));
-    } else {
-      await symlink(from, path.join(target, name));
+// Windows maps DLL providers and starts the query worker from real files, and
+// not every Windows account can create links.
+async function farmFile(source, target) {
+  await mkdir(path.dirname(target), { recursive: true });
+  if (process.platform === "win32") await copyFile(source, target);
+  else await symlink(source, target);
+}
+
+// Keep the session SDK immutable. A farm holds the same run-time selection the
+// extension packages, linked to the session SDK; a test replaces the links it
+// is going to change with copies. A native farm omits the browser pack.
+async function farmSdk(source, target, { native = false } = {}) {
+  for (const selection of sdkSelections()) {
+    if (selection.optional &&
+        (native || !await exists(path.join(source, selection.relative)))) continue;
+    for (const member of selection.members) {
+      const relative = path.join(selection.relative, member);
+      if (member.endsWith("/")) await farmDirectory(path.join(source, relative), path.join(target, relative));
+      else await farmFile(path.join(source, relative), path.join(target, relative));
     }
-  }
-  if (process.platform === "win32") {
-    const bin = path.join(target, "bin");
-    await mkdir(bin);
-    for (const name of await readdir(path.join(source, "bin"))) {
-      if (name === "lua.exe" || name.endsWith(".dll")) {
-        await copyFile(path.join(source, "bin", name), path.join(bin, name));
-      }
-    }
-    const dll = path.join(target, "lib", "titan", "0.6", "titan.dll");
-    await assertFarmedFile(target, dll);
-    await replaceWithCopy(dll);
   }
 }
 
@@ -420,8 +416,8 @@ async function assertFarmedFile(farm, filename) {
   assert.ok(parent !== session && !parent.startsWith(session + path.sep),
     `refusing to write inside the session SDK: ${filename}`);
   const info = await lstat(filename);
-  assert.equal(info.isFile(), false,
-    `${filename} is a real file, not a farm symlink`);
+  assert.equal(info.isFile(), process.platform === "win32",
+    `${filename} is not the farm's own link or Windows copy`);
 }
 
 async function replaceWithCopy(filename) {
@@ -467,14 +463,6 @@ async function testIndependentRoots() {
       "a root without compiler_root reported a selected SDK");
     assert.notEqual(roots[0].workerPid, roots[1].workerPid,
       "two roots shared one worker process");
-    // Probe caches are raw-C-source keyed, so two roots must never share one.
-    const probeA = rootEntry(roots, rootA).probePrefix;
-    const probeB = rootEntry(roots, rootB).probePrefix;
-    assert.ok(typeof probeA === "string" && probeA.length > 0,
-      "a root reported no probe prefix");
-    assert.notEqual(probeA, probeB, "two roots shared one probe prefix");
-    assert.equal(probeA, serverPath(path.join(await realpath(rootA), ".titan-ls")),
-      "a root's probe prefix escaped its own root");
     assert.equal(serverPath(rootEntry(roots, rootA).titanRoot),
       serverPath(process.env.TITAN_ROOT ?? ""),
       "a default root did not inherit the server's own SDK");
@@ -769,78 +757,42 @@ async function testLazyDiscovery() {
   }
 }
 
+// The saved catalog names the modules the project owns or imports, and whether
+// the project or a compiled provider supplies each. Other SDK modules are
+// offered only when an import string is completed.
 function sdkDescriptor(root, module) {
-  const db = new DatabaseSync(path.join(root, ".titan-ls", "index.sqlite3"), {
-    readOnly: true
-  });
+  const db = new DatabaseSync(path.join(root, ".titan-ls", "index.sqlite3"), { readOnly: true });
   try {
-    const row = db.prepare(
-      "SELECT provenance, main_file FROM completion_descriptors WHERE module_name=?"
-    ).get(Buffer.from(module));
+    const row = db.prepare("SELECT provenance FROM completion_descriptors WHERE module_name=?")
+      .get(Buffer.from(module));
     assert.ok(row, `no saved descriptor for ${module}: ${root}`);
-    return { provenance: row.provenance, file: Buffer.from(row.main_file).toString("utf8") };
+    return row.provenance;
   } finally {
     db.close();
   }
 }
 
-function extractionRecords(session) {
-  const stderr = session.stderr().toString("utf8");
-  const complete = stderr.slice(0, stderr.lastIndexOf("\n") + 1);
-  return structuredLogRecords(Buffer.from(complete)).filter(
-    (record) => record.event === "compiler.selected_interfaces");
+// The provider file a saved project import resolved to.
+function importedProvider(root, module) {
+  const db = new DatabaseSync(path.join(root, ".titan-ls", "index.sqlite3"), { readOnly: true });
+  try {
+    const row = db.prepare("SELECT main_path FROM external_records WHERE name=?").get(Buffer.from(module));
+    assert.ok(row, `no saved external import of ${module}: ${root}`);
+    return Buffer.from(row.main_path).toString("utf8");
+  } finally {
+    db.close();
+  }
 }
 
-async function assertSelectedSdkUsesProvider(session, project, source, provider) {
-  await pullDiagnostics(session, uri(source));
-  const json = sdkDescriptor(project, "titan.json");
-  assert.ok(samePath(json.file, provider), `selected titan.json came from ${json.file}`);
-  const sibling = sdkDescriptor(project, "titan.math");
-  assert.ok(samePath(sibling.file, provider), `selected sibling came from ${sibling.file}`);
-  session.notify("textDocument/didOpen", {
-    textDocument: { uri: uri(source), languageId: "titan", version: 1, text: SDK_SOURCE }
-  });
-  for (const [symbol, occurrence] of [["encode", 1], ["tripled", 1]]) {
-    const items = await pollCompletion(session, source, endOfToken(SDK_SOURCE, symbol, occurrence),
-      `selected SDK completion of ${symbol}`);
-    assert.ok(items.some((item) => item.label === symbol));
+// Linux names the provider files a worker mapped; other platforms rely on the
+// worker's reported TITAN_ROOT.
+async function assertLoadedProviders(pid, sdk, label) {
+  if (process.platform !== "linux") return;
+  const maps = await readFile(`/proc/${pid}/maps`, "utf8");
+  for (const name of [STANDARD_PROVIDER, COMPILER_PROVIDER]) {
+    const provider = await realpath(path.join(sdk, name));
+    assert.ok(maps.includes(` ${provider}\n`), `${label} did not load ${provider}`);
   }
-  session.notify("textDocument/didClose", { textDocument: { uri: uri(source) } });
-  for (let iteration = 0; iteration < 2; iteration++) {
-    const rename = await session.result("textDocument/rename", {
-      textDocument: { uri: uri(source) },
-      position: positionOf(SDK_SOURCE, "tripled"),
-      newName: "scaled"
-    });
-    assert.ok(rename.documentChanges?.length > 0 || Object.keys(rename.changes ?? {}).length > 0);
-  }
-  const records = extractionRecords(session);
-  assert.equal(records.length, 1,
-    "indexing, private completion and rename did not share one selected DLL inventory");
-  const [record] = records;
-  assert.ok(samePath(record.provider_file, provider), `extracted ${record.provider_file}`);
-  assert.ok(Number.isFinite(record.wall_ms) && record.wall_ms >= 0);
-  const worker = rootEntry(await session.status(), project);
-  console.log(`multi-root: selected SDK worker ${worker.workerPid} read ${provider}` +
-    ` once in ${record.wall_ms} ms`);
-}
-
-async function observeCompilerSupport(sdk, marker) {
-  const parser = path.join(sdk, "share", "lua", "5.5", "titan-compiler", "parser.lua");
-  await assertFarmedFile(sdk, parser);
-  const source = await readFile(parser, "utf8");
-  await rm(parser);
-  await writeFile(parser, [
-    'local cwd = assert(require("lfs").currentdir())',
-    `if cwd ~= ${luaString(path.join(sdk, "bin"))} and cwd ~= ${luaString(serverPath(path.join(sdk, "bin")))} then`,
-    '  local _, origin = require "titan"',
-    '  if package.preload.titan ~= nil then origin = "embedded" end',
-    '  assert(type(origin) == "string", "compiler support was loaded before the probe")',
-    `  local marker <close> = assert(io.open(${luaString(marker)}, "ab"))`,
-    '  marker:write(cwd, "\\t", origin, "\\n")',
-    "end",
-    source
-  ].join("\n"));
 }
 
 async function testSecondSdk() {
@@ -852,26 +804,15 @@ async function testSecondSdk() {
   const defaultSource = await writeRoot(defaultRoot, ROOT_A_SOURCE);
   const sdkSource = await writeRoot(sdkRootDir, SDK_SOURCE,
     `include = { "./src" }\nsource_module_roots = { "./src" }\ncompiler_root = ${luaString(sdk)}\n`);
-  // A selected SDK reads interfaces from its archive; a broken dynamic
-  // provider proves the server never prefers loading native code from it. That
-  // provider is a Unix-only object: on Windows the provider itself is the
-  // loaded DLL, so there is no second provider to corrupt.
-  const providerName = process.platform === "win32" ? "titan.dll" : "titan.so";
-  const farmedProvider = path.join(sdk, "lib", "titan", "0.6", providerName);
-  const farmedParent = await lstat(path.dirname(farmedProvider));
+  const farmedParent = await lstat(path.join(sdk, NATIVE_PACK));
   assert.equal(farmedParent.isSymbolicLink(), false,
     "the SDK farm must not alias the session SDK");
-  if (process.platform !== "win32") {
-    await assertFarmedFile(sdk, farmedProvider);
-    await rm(farmedProvider, { force: true });
-    await writeFile(farmedProvider, "not a loadable provider object\n", "utf8");
+  // Real copies prove which installation's providers each worker maps.
+  for (const name of [STANDARD_PROVIDER, COMPILER_PROVIDER]) {
+    await assertFarmedFile(sdk, path.join(sdk, name));
+    await replaceWithCopy(path.join(sdk, name));
   }
-  const supportMarker = path.join(base, "compiler-support.txt");
-  await observeCompilerSupport(sdk, supportMarker);
-  const share = path.join(sdk, "share", "lua", "5.5");
-  const session = new Session(launch(defaultRoot, "trace", {
-    TITAN_LS_LUA_PATH: `${share}/?.lua;${share}/?/init.lua`
-  }));
+  const session = new Session(launch(defaultRoot, "trace"));
   try {
     await session.initialize({
       workspaceFolders: [
@@ -905,40 +846,13 @@ async function testSecondSdk() {
     // the standard library resolved with the selected SDK.
     await pollHover(session, sdkSource, SDK_SOURCE, "encoded", /string/,
       "the selected SDK standard library");
-    const supportRows = (await readFile(supportMarker, "utf8")).trimEnd()
-      .split("\n").map((line) => line.split("\t"));
-    const supportOrigin = (root) => supportRows.find(([from]) => samePath(from, root))?.[1];
-    assert.equal(supportOrigin(defaultRoot), "embedded");
-    const support = path.join(sdk, "lib", "lua", "5.5", providerName);
-    assert.ok(samePath(supportOrigin(sdkRootDir), support),
-      `selected worker's compiler support came from ${supportOrigin(sdkRootDir)}`);
+    await assertLoadedProviders(rootEntry(roots, defaultRoot).workerPid, sdkRoot(), "the default worker");
+    await assertLoadedProviders(rootEntry(roots, sdkRootDir).workerPid, sdk, "the selected worker");
+    assert.equal(sdkDescriptor(sdkRootDir, "titan.json"), "binary");
     assert.ok(await exists(path.join(sdkRootDir, ".titan-ls", "index.sqlite3")),
       "the selected root wrote no workspace cache below its own root");
     assert.equal(await exists(path.join(sdk, ".titan-ls")), false,
       "a worker wrote a cache inside the read-only SDK prefix");
-
-    if (process.platform === "win32") {
-      await assertSelectedSdkUsesProvider(session, sdkRootDir, sdkSource, farmedProvider);
-      const generation = rootEntry(await session.status(), sdkRootDir).generation;
-      // This DLL is a regular copy in a new farm, never the session SDK.
-      assert.ok((await lstat(farmedProvider)).isFile());
-      await writeFile(farmedProvider, "not a Windows PE image\n", "utf8");
-      session.notify("workspace/didChangeConfiguration", {});
-      const failure = await pollFailure(session, "textDocument/hover", {
-        textDocument: { uri: uri(sdkSource) },
-        position: positionOf(SDK_SOURCE, "encoded")
-      }, "the invalid selected DLL");
-      assert.equal(failure.code, -32803);
-      assert.ok(failure.message.includes(serverPath(farmedProvider)), failure.message);
-      assert.match(failure.message, /Cannot read selected Titan standard interfaces/);
-      assert.equal(rootEntry(await session.status(), defaultRoot).workerPid,
-        rootEntry(roots, defaultRoot).workerPid);
-      await copyFile(path.join(sdkRoot(), "lib", "titan", "0.6", "titan.dll"), farmedProvider);
-      session.notify("workspace/didChangeConfiguration", {});
-      await pollHover(session, sdkSource, SDK_SOURCE, "encoded", /string/,
-        "the repaired selected DLL");
-      assert.ok(rootEntry(await session.status(), sdkRootDir).generation > generation);
-    }
 
     // A configuration reload that leaves the effective selection alone must
     // not restart anything.
@@ -981,11 +895,10 @@ async function testSecondSdk() {
 
     // Reinstalling the selected SDK changes its identity, so the router stops
     // and restarts that root's worker on its own and no other root's worker.
-    const archive = path.join(secondSdk, "lib", "titan", "0.6", "sdk-digests");
-    await assertFarmedFile(secondSdk, archive);
+    const pack = path.join(secondSdk, TARGET_PACK);
+    await assertFarmedFile(secondSdk, pack);
     const beforeReinstall = rootEntry(await session.status(), sdkRootDir).generation;
-    await replaceWithCopy(archive);
-    await writeFile(archive, "reinstalled digests\n", "utf8");
+    await replaceWithCopy(pack);
     const restarted = await pollStatus(session, (entries) => {
       const entry = findRoot(entries, sdkRootDir);
       return entry !== undefined && entry.generation > beforeReinstall &&
@@ -1047,24 +960,30 @@ async function testSelectedProviderOverlap() {
   const base = await makeBase("sdk-overlap");
   const sdk = path.join(base, "selected sdk é");
   await farmSdk(sdkRoot(), sdk);
-  const native = process.platform === "win32" ? "titan.dll" : "titan.a";
-  const provider = path.join(sdk, "lib", "titan", "0.6", native);
-  const project = path.join(base, "overlap");
+  const native = path.basename(STANDARD_PROVIDER);
+  const provider = path.join(sdk, STANDARD_PROVIDER);
+  // The server records the file a link resolves to, so the selected SDK needs
+  // its own copy to be told apart from the session SDK.
+  await assertFarmedFile(sdk, provider);
+  await replaceWithCopy(provider);
+  const project = path.join(base, "overlap é");
   const projectSource = [
-    'local math = import "titan.math"',
-    'local private_math = import "titan.math.titan"',
+    'local paths = import "titan.path"',
+    'local private_paths = import "titan.path.titan"',
     'local json = import "titan.json"',
-    "function local_math(): integer",
-    "  return math.special_answer() + private_math.secret_value()",
+    "function local_answer(): integer",
+    "  return paths.special_answer() + private_paths.secret_value()",
     "end",
-    "function encoded(): string return json.encode(local_math()) end",
+    "function encoded(): string return json.encode(local_answer()) end",
     ""
   ].join("\n");
   const main = await writeRoot(project, projectSource,
     `${ROOT_CONFIG}compiler_root = ${luaString(sdk)}\n`);
-  const mathSource = path.join(project, "src", "titan", "math.titan");
-  await mkdir(path.dirname(mathSource), { recursive: true });
-  await writeFile(mathSource,
+  // titan.json does not use titan.path. Overriding a module that another
+  // imported provider was compiled against is a compiler error instead.
+  const pathSource = path.join(project, "src", "titan", "path.titan");
+  await mkdir(path.dirname(pathSource), { recursive: true });
+  await writeFile(pathSource,
     "function special_answer(): integer return 7 end\n" +
     "local function secret_value(): integer return 4 end\n", "utf8");
 
@@ -1094,179 +1013,88 @@ async function testSelectedProviderOverlap() {
       textDocument: { uri: uri(main) },
       position: positionOf(projectSource, "special_answer")
     });
-    assert.equal(definition?.uri, uri(mathSource));
+    assert.equal(definition?.uri, uri(pathSource));
     await pollHover(session, main, projectSource, "encode", /string/,
       "the selected SDK's ordinary disk fallback");
     await pullDiagnostics(session, uri(main));
-    const fallback = sdkDescriptor(project, "titan.json");
-    const fallbackFile = process.platform === "win32" ? provider :
-      path.join(path.dirname(provider), "titan.so");
-    assert.equal(fallback.provenance, "dynamic");
-    assert.ok(samePath(fallback.file, fallbackFile), `overlap fell back to ${fallback.file}`);
-    assert.equal(sdkDescriptor(project, "titan.math").provenance, "project");
+    const fallback = importedProvider(project, "titan.json");
+    assert.ok(samePath(fallback, provider), `overlap fell back to ${fallback}`);
+    assert.equal(sdkDescriptor(project, "titan.json"), "binary");
+    assert.equal(sdkDescriptor(project, "titan.path"), "project");
     await pollHover(session, overrideSource, SDK_SOURCE, "encoded", /string/,
       "an explicit different SDK binary search root");
     await pullDiagnostics(session, uri(overrideSource));
-    const explicit = sdkDescriptor(override, "titan.json");
-    assert.ok(samePath(explicit.file, customProvider), `explicit root fell back to ${explicit.file}`);
-    if (process.platform === "win32") {
-      assert.equal(extractionRecords(session).filter((record) => samePath(record.provider_file, provider)).length,
-        1, "the explicit binary root invoked the selected SDK's inventory query");
-    }
+    const explicit = importedProvider(override, "titan.json");
+    assert.ok(samePath(explicit, customProvider), `explicit root fell back to ${explicit}`);
     await session.shutdown();
   } finally {
     await session.abort();
   }
 }
 
-async function testSelectedProviderAliasRetarget() {
+// binary_modules_root may be a link that is later moved. Each state must take
+// titan.json from where the link leads now, or from the SDK when that place has
+// no provider, both in a running worker and in one that starts from saved facts.
+async function testProviderAliasRetarget() {
   const base = await makeBase("sdk-alias");
   const sdk = path.join(base, "sdk");
   await farmSdk(sdkRoot(), sdk);
-  const sdkProviders = path.join(sdk, "lib", "titan", "0.6");
-  const provider = path.join(sdkProviders, "titan.dll");
+  const fallback = path.join(sdk, STANDARD_PROVIDER);
+  await assertFarmedFile(sdk, fallback);
+  await replaceWithCopy(fallback);
+  const own = path.join(base, "own");
   const empty = path.join(base, "empty");
+  await mkdir(own);
   await mkdir(empty);
+  const ownProvider = path.join(own, path.basename(STANDARD_PROVIDER));
+  await copyFile(fallback, ownProvider);
   const project = path.join(base, "project");
   const alias = path.join(project, "providers");
   const config = `${ROOT_CONFIG}compiler_root = ${luaString(sdk)}\n` +
     'binary_modules_root = "./providers"\n';
   const source = await writeRoot(project, SDK_SOURCE, config);
-  await linkDirectory(sdkProviders, alias);
-  const session = new Session(launch(project, "debug"));
-  try {
-    await session.initialize({
-      workspaceFolders: [{ uri: uri(project), name: "selected SDK alias" }],
-      initializationOptions: { trustedRoots: [base] }
-    });
-    session.notify("initialized", {});
-    await pollHover(session, source, SDK_SOURCE, "encoded", /string/, "initial selected SDK alias");
-    const running = rootEntry(await session.status(), project);
-    assert.deepEqual((await pullDiagnostics(session, uri(source))).items, []);
-    assert.ok(samePath(sdkDescriptor(project, "titan.json").file, provider));
-
-    await rm(alias);
-    await linkDirectory(empty, alias);
-    const rejected = await pullDiagnostics(session, uri(source));
-    assert.match(JSON.stringify(rejected.items), /module 'titan\.json' not found/);
-
-    await rm(alias);
-    await linkDirectory(sdkProviders, alias);
-    assert.deepEqual((await pullDiagnostics(session, uri(source))).items, []);
-    assert.ok(samePath(sdkDescriptor(project, "titan.json").file, provider));
-    await rm(alias);
-    assert.match(JSON.stringify((await pullDiagnostics(session, uri(source))).items),
-      /module 'titan\.json' not found/, "removing the alias retained a saved import");
-    await linkDirectory(sdkProviders, alias);
-    assert.deepEqual((await pullDiagnostics(session, uri(source))).items, []);
-    const recovered = rootEntry(await session.status(), project);
-    assert.equal(recovered.workerPid, running.workerPid);
-    assert.equal(recovered.generation, running.generation);
-    assert.equal(await readFile(path.join(project, "titan-config.lua"), "utf8"), config);
-    assert.equal(extractionRecords(session).length, 1, "alias recovery reacquired the SDK snapshot");
-    await session.shutdown();
-  } finally {
-    await session.abort();
-  }
-}
-
-async function testSelectedProviderAliasCatalog() {
-  const base = await makeBase("sdk-alias-catalog");
-  const sdk = path.join(base, "sdk");
-  await farmSdk(sdkRoot(), sdk);
-  const selected = path.join(sdk, "lib", "titan", "0.6");
-  const provider = path.join(selected, "titan.dll");
-  const empty = path.join(base, "empty");
-  await mkdir(empty);
-  const project = path.join(base, "project");
-  const alias = path.join(project, "providers");
-  const settings = `${ROOT_CONFIG}compiler_root = ${luaString(sdk)}\n` +
-    'binary_modules_root = "./providers"\n';
-  const source = await writeRoot(project, ROOT_A_SOURCE, settings);
-  await writeFile(path.join(project, "src", "helper.titan"), "function helper(): integer return 42 end\n");
-  const overlay = 'local candidate = import ""\n';
-  const position = endOfToken(overlay, 'import "');
 
   async function retarget(next) {
     await rm(alias, { force: true });
     if (next !== null) await linkDirectory(next, alias);
   }
-  async function assertCatalog(session, enabled, label) {
-    // Pull explicitly goes through a saved refresh. The source and tracked
-    // configuration are untouched and no external importer can cause work.
+  async function assertProvider(session, next, label) {
     assert.deepEqual((await pullDiagnostics(session, uri(source))).items, [], label);
-    const db = new DatabaseSync(path.join(project, ".titan-ls", "index.sqlite3"), { readOnly: true });
-    try {
-      assert.equal(db.prepare("SELECT count(*) AS total FROM external_observations").get().total, 0,
-        `${label}: the fixture must not have external fingerprints`);
-      const rows = db.prepare(
-        "SELECT main_file FROM completion_descriptors WHERE provenance='embedded'"
-      ).all();
-      if (enabled) {
-        assert.ok([23, 26].includes(rows.length), `${label}: expected the full SDK catalog, got ${rows.length}`);
-        assert.ok(rows.every((row) => samePath(Buffer.from(row.main_file).toString("utf8"), provider)));
-      } else {
-        assert.equal(rows.length, 0, `${label}: stale saved SDK catalog`);
-      }
-    } finally {
-      db.close();
-    }
-    const items = await poll(`${label}: open-buffer catalog not published`, async () => {
-      const result = await session.result("textDocument/completion", {
-        textDocument: { uri: uri(source) }, position, context: { triggerKind: 1 }
-      });
-      const offered = result?.items ?? [];
-      return offered.some((item) => item.label === "helper") ? { accepted: offered } : { rejected: result };
-    });
-    assert.equal(items.some((item) => item.label === "titan.json"), enabled, label);
-    assert.equal(await readFile(path.join(project, "titan-config.lua"), "utf8"), settings, label);
+    const provider = importedProvider(project, "titan.json");
+    assert.ok(samePath(provider, next === own ? ownProvider : fallback), `${label}: titan.json came from ${provider}`);
+    await pollHover(session, source, SDK_SOURCE, "encoded", /string/, label);
+    assert.equal(await readFile(path.join(project, "titan-config.lua"), "utf8"), config, label);
   }
   async function withWorker(check) {
     const session = new Session(launch(project, "debug"));
     try {
       await session.initialize({
-        workspaceFolders: [{ uri: uri(project), name: "selected SDK catalog" }],
+        workspaceFolders: [{ uri: uri(project), name: "provider alias" }],
         initializationOptions: { trustedRoots: [base] }
       });
       session.notify("initialized", {});
-      const running = assertReady(await pollSettled(session, 1, "selected catalog worker"), project, "catalog root");
-      session.notify("textDocument/didOpen", {
-        textDocument: { uri: uri(source), languageId: "titan", version: 1, text: overlay }
-      });
-      await check(session, running);
+      await check(session, assertReady(await pollSettled(session, 1, "provider alias worker"), project, "alias root"));
       await session.shutdown();
-    } catch (error) {
-      throw new Error(`${error.message}\n${session.stderr().toString("utf8").slice(-15000)}`, { cause: error });
     } finally {
       await session.abort();
     }
   }
 
-  const states = [selected, empty, selected, null, selected];
-  await retarget(selected);
+  const states = [own, empty, own, null, own];
+  await retarget(states[0]);
   await withWorker(async (session, running) => {
-    for (let index = 0; index < states.length; index++) {
-      const next = states[index];
+    for (const [index, next] of states.entries()) {
       if (index > 0) await retarget(next);
-      await assertCatalog(session, next === selected, `live alias state ${index}`);
+      await assertProvider(session, next, `live alias state ${index}`);
       const current = rootEntry(await session.status(), project);
       assert.equal(current.workerPid, running.workerPid);
       assert.equal(current.generation, running.generation);
     }
-    assert.equal(extractionRecords(session).length, 1, "live alias changes reacquired the SDK snapshot");
   });
-
-  // Change the physical alias while stopped, leaving the previous selection
-  // and its descriptors in SQLite. Each new worker must reject those rows
-  // before answering requests; a successful preceding live refresh cannot
-  // conceal a bad warm identity.
-  for (let index = 1; index < states.length; index++) {
-    const next = states[index];
+  for (const [index, next] of states.entries()) {
+    if (index === 0) continue;
     await retarget(next);
-    await withWorker(async (session) => {
-      await assertCatalog(session, next === selected, `warm alias state ${index}`);
-      assert.equal(extractionRecords(session).length, next === selected ? 1 : 0);
-    });
+    await withWorker((session) => assertProvider(session, next, `warm alias state ${index}`));
   }
 }
 
@@ -1288,7 +1116,7 @@ const BROWSER_FALLBACK = "function platform_value(): integer return 5 end\n";
 
 async function installedBrowserSdkForTest() {
   const sdk = sdkRoot();
-  const present = await Promise.all(semanticFiles.map(async (name) => {
+  const present = await Promise.all(fixtureFiles.map(async (name) => {
     try {
       return (await stat(path.join(sdk, browserDirectory, name))).isFile();
     } catch (error) {
@@ -1302,54 +1130,46 @@ async function installedBrowserSdkForTest() {
   return null;
 }
 
-async function compilerTripwire(base, sdk) {
-  const lua = path.join(sdk, "bin", process.platform === "win32" ? "lua.exe" : "lua");
-  const marker = path.join(base, "native-compiler-was-invoked");
-  const script = path.join(base, "reject native compiler.lua");
-  const extension = process.platform === "win32" ? "dll" : "so";
-  const cpath = path.join(sdk, "lib/lua/5.5", `?.${extension}`);
-  await writeFile(script, [
-    `package.cpath = ${luaString(cpath)}`,
-    `local log <close> = assert(io.open(${luaString(marker)}, "ab"))`,
-    'assert(log:write(assert(require("lfs").currentdir()), "\\n"))',
-    "os.exit(93, true)"
+// The server asks `clang` only for its resource directory; the SDK's query
+// worker analyzes headers itself. The tripwire answers that one question and
+// records any other call as a compiler invocation.
+async function compilerTripwire(base) {
+  if (process.platform === "win32") return { environment: {}, verify: async () => {} };
+  const marker = path.join(base, "c-compiler-was-invoked");
+  const program = path.join(base, "reject-c-compiler");
+  const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+  await writeFile(program, [
+    "#!/bin/sh",
+    `if [ "$*" = -print-resource-dir ]; then exec ${quote(process.env.TITAN_CLANG || "clang")} "$@"; fi`,
+    `printf '%s\\n' "$*" >> ${quote(marker)}`,
+    "exit 93",
+    ""
   ].join("\n"));
-  const probe = spawnSync(lua, ["-E", script], { cwd: base, windowsHide: true, encoding: "utf8" });
+  await chmod(program, 0o755);
+  const probe = spawnSync(program, ["-c", "probe.c"], { cwd: base, encoding: "utf8" });
   assert.ifError(probe.error);
   assert.equal(probe.status, 93, probe.stderr);
-  assert.ok(samePath((await readFile(marker, "utf8")).trimEnd(), base));
+  assert.equal(await readFile(marker, "utf8"), "-c probe.c\n");
   await rm(marker);
-  const command = `${luaString(serverPath(lua))} -E ${luaString(serverPath(script))}`;
   return {
-    environment: { CC: command, CPP: command },
-    verify: async (...nativeRoots) => {
+    environment: { TITAN_CLANG: program },
+    verify: async () => {
       if (!await exists(marker)) return;
-      const calls = (await readFile(marker, "utf8")).trimEnd().split(/\r?\n/);
-      assert.ok(calls.every((from) => nativeRoots.some((root) => samePath(root, from))),
-        `browser protocol invoked the native C compiler from ${JSON.stringify(calls)}`);
-      await rm(marker);
+      assert.fail(`the server invoked a C compiler: ${await readFile(marker, "utf8")}`);
     }
   };
 }
 
-function assertBrowserContributors(project, fixture, name, full) {
-  const installed = sdkRoot();
-  const script = fileURLToPath(new URL("./browser-analysis-fixture.lua", import.meta.url));
-  const lua = path.join(installed, "bin", process.platform === "win32" ? "lua.exe" : "lua");
+// The files the compiler selected for one saved project module.
+function assertContributors(project, name, expected) {
   const db = new DatabaseSync(path.join(project, ".titan-ls", "index.sqlite3"), { readOnly: true });
   try {
-    const files = db.prepare("SELECT filename FROM completion_source_files WHERE module_name=? ORDER BY position")
-      .all(Buffer.from(name)).map(({ filename }) => Buffer.from(filename).toString("utf8"));
-    for (const prefix of full === null ? [fixture] : [fixture, full]) {
-      const resolved = spawnSync(lua, ["-E", script, "sources", installed,
-        path.join(project, "src"), name, prefix], { encoding: "utf8", windowsHide: true });
-      assert.ifError(resolved.error);
-      assert.equal(resolved.status, 0, resolved.stderr);
-      const expected = resolved.stdout.trimEnd().split(/\r?\n/);
-      assert.equal(files.length, expected.length, JSON.stringify({ files, expected }));
-      assert.ok(files.every((filename, index) => samePath(filename, expected[index])),
-        JSON.stringify({ files, expected }));
-    }
+    const files = db.prepare("SELECT path FROM project_sources WHERE module=? ORDER BY ordinal")
+      .all(Buffer.from(name)).map((row) => Buffer.from(row.path).toString("utf8"));
+    const wanted = expected.map((file) => path.join(project, "src", file));
+    assert.equal(files.length, wanted.length, JSON.stringify({ files, wanted }));
+    assert.ok(wanted.every((filename) => files.some((file) => samePath(file, filename))),
+      JSON.stringify({ files, wanted }));
   } finally {
     db.close();
   }
@@ -1358,13 +1178,11 @@ function assertBrowserContributors(project, fixture, name, full) {
 async function testBrowserTarget() {
   const base = await makeBase("browser-target");
   const full = await installedBrowserSdkForTest();
-  const tripwire = await compilerTripwire(base, sdkRoot());
+  const tripwire = await compilerTripwire(base);
   await stageBrowserFixture(base);
   const sdk = path.join(base, "sdk");
   const providers = path.join(base, "providers");
-  for (const folder of ["share/lua/5.5", "lib/lua/5.5"]) {
-    await cp(path.join(sdkRoot(), folder), path.join(sdk, folder), { recursive: true, dereference: true });
-  }
+  await farmSdk(sdkRoot(), sdk, { native: true });
   const native = path.join(base, "native");
   const browser = path.join(base, "browser");
   const nativeText = 'local net = import "net"\n' + BROWSER_FALLBACK;
@@ -1425,8 +1243,8 @@ async function testBrowserTarget() {
     await pollHover(session, nativeSource, nativeText, "platform_value", /integer/, "native root");
     await pollHover(session, nativeSource, nativeText, "net", /titan[.]net/, "native-only standard library");
     assert.deepEqual((await pullDiagnostics(session, uri(active))).items, []);
-    assertBrowserContributors(browser, sdk, "main", full);
-    assertBrowserContributors(browser, sdk, "pair", full);
+    assertContributors(browser, "main", ["main.browser.titan"]);
+    assertContributors(browser, "pair", ["pair/pair.browser.titan", "pair/z.browser.titan", "pair/a.titan"]);
     const inactive = await pullDiagnostics(session, uri(fallback));
     assert.ok(inactive.items.some((entry) => entry.code === "inactive-variant"));
     const nativeInactive = await pullDiagnostics(session, uri(nativeInactiveFile));
@@ -1439,9 +1257,8 @@ async function testBrowserTarget() {
       /module 'titan[.]browser' not found/);
     await rm(nativeUnsupported);
     assert.deepEqual((await pullDiagnostics(session, uri(nativeUnsupported))).items, []);
-    assert.ok(samePath(sdkDescriptor(browser, "titan.browser").file, library));
-    assert.ok(samePath(sdkDescriptor(browser, "titan.gc").file, library), "unused browser SDK sibling missing");
-    assert.ok(samePath(sdkDescriptor(browser, "browser_external").file, external));
+    assert.ok(samePath(importedProvider(browser, "titan.browser"), library));
+    assert.ok(samePath(importedProvider(browser, "browser_external"), external));
     const definition = await pollDefinition(session, active, positionOf(BROWSER_MAIN, "choose", 1),
       "browser saved definition");
     assert.equal(definition.uri ?? definition[0].uri, uri(active));
@@ -1464,7 +1281,7 @@ async function testBrowserTarget() {
     assert.ok(JSON.stringify(renamed).includes(uri(active)), "rename did not address the active variant");
     assert.ok(!JSON.stringify(renamed).includes(uri(fallback)), "rename edited the inactive variant");
     const staged = path.join(base, "staged-diagnostic.titan");
-    const missingNet = (items) => items.some((entry) => /requires native sockets/.test(entry.message));
+    const missingNet = (items) => items.some((entry) => /module 'titan[.]net' not found/.test(entry.message));
     await writeFile(staged, 'local missing = import "net"\n');
     const addAt = publications.length;
     await rename(staged, absent);
@@ -1508,7 +1325,7 @@ async function testBrowserTarget() {
       });
       return response.result === null ? { accepted: true } : { rejected: response };
     });
-    await tripwire.verify(native);
+    await tripwire.verify();
 
     const nativeAt = publications.length;
     const retiredBefore = retirementCount();
@@ -1532,7 +1349,7 @@ async function testBrowserTarget() {
       textDocument: request.textDocument, position: positionOf(dirty, "dirty_choice")
     }), null, "native worker reused browser private hover");
     assert.deepEqual((await pullDiagnostics(session, uri(fallback))).items, []);
-    await tripwire.verify(native, browser);
+    await tripwire.verify();
     const browserAt = publications.length;
     await writeFile(configFile, `${browserConfig}target = "browser"\n`);
     session.notify("workspace/didChangeConfiguration", {});
@@ -1548,25 +1365,25 @@ async function testBrowserTarget() {
     await pushed(fallback, browserAt, isInactive, "restored browser diagnostic");
     await pushed(active, browserAt, (items) => items.length === 0, "restored browser URI was cleared");
 
-    const descriptor = path.join(sdk, browserDirectory, "analysis-target");
+    const descriptor = path.join(sdk, browserDirectory, "target.tpk");
     const savedDescriptor = await readFile(descriptor);
     await rm(descriptor);
     session.notify("workspace/didChangeConfiguration", {});
     const refused = await pollStatus(session, (entries) =>
       rootEntry(entries, browser).state === "failed", "a missing selected browser descriptor was accepted");
     assert.equal(rootEntry(refused, browser).workerPid, null);
-    assert.match(rootEntry(refused, browser).failure, /analysis-target/);
+    assert.match(rootEntry(refused, browser).failure, /target[.]tpk/);
     await poll("selected browser SDK error was not attributed to the tracked configuration", async () => {
       const report = lastPublicationFor(session, uri(configFile));
       return report?.diagnostics.some((entry) => entry.code === "configuration" &&
-        entry.message.includes("analysis-target")) ? { accepted: report } : { rejected: report };
+        entry.message.includes("target.tpk")) ? { accepted: report } : { rejected: report };
     });
     await writeFile(descriptor, "not a browser descriptor\n");
     session.notify("workspace/didChangeConfiguration", {});
     const malformed = await pollFailure(session, "textDocument/hover", {
       textDocument: request.textDocument, position: positionOf(dirty, "dirty_choice")
     }, "malformed selected browser descriptor");
-    assert.match(malformed.message, /analysis-target/);
+    assert.match(malformed.message, /target pack/);
     assert.match(malformed.message, /titan-config[.]lua/);
     await pollHover(session, nativeSource, nativeText, "platform_value", /integer/, "native sibling during SDK failure");
     await writeFile(descriptor, savedDescriptor);
@@ -1584,27 +1401,24 @@ async function testBrowserTarget() {
   try {
     await initialize(warm);
     await pollHover(warm, active, BROWSER_MAIN, "binding", /BrowserHandle/, "warm browser target");
-    assert.ok(samePath(sdkDescriptor(browser, "titan.browser").file, library));
+    assert.ok(samePath(importedProvider(browser, "titan.browser"), library));
     await warm.shutdown();
     const records = structuredLogRecords(warm.stderr());
-    assert.ok(!records.some((record) => record.event === "compiler.attempt.start"),
+    assert.ok(!records.some((record) => record.event === "analysis.start"),
       "the unchanged restart checked source instead of reusing the saved projects");
   } finally {
     await warm.abort();
   }
-  await tripwire.verify(native);
+  await tripwire.verify();
 }
 
 async function testFreshProviderCompletion() {
   const base = await makeBase("browser-catalog");
-  const installed = sdkRoot();
   const full = await installedBrowserSdkForTest();
-  const tripwire = await compilerTripwire(base, installed);
+  const tripwire = await compilerTripwire(base);
   await stageBrowserFixture(base);
   const selectedSdk = path.join(base, "sdk");
-  for (const folder of ["share/lua/5.5", "lib/lua/5.5"]) {
-    await cp(path.join(installed, folder), path.join(selectedSdk, folder), { recursive: true, dereference: true });
-  }
+  await farmSdk(sdkRoot(), selectedSdk, { native: true });
   const targets = [
     ...(full === null ? [] : [{ name: "browser", sdk: full, module: "browser", member: "binding", other: "net" }]),
     { name: "explicit", sdk: selectedSdk, module: "browser", member: "binding", other: "net" },
@@ -1641,10 +1455,6 @@ async function testFreshProviderCompletion() {
         const standard = imports.filter((item) => item.label.startsWith("titan."));
         assert.equal(standard.length, name === "explicit" ? 2 : 24,
           `${name} did not publish its complete browser SDK inventory`);
-        const descriptor = sdkDescriptor(root, "titan.browser");
-        assert.equal(descriptor.provenance, "static");
-        const filename = await realpath(path.join(sdk, browserDirectory, "titan.a"));
-        assert.ok(samePath(descriptor.file, filename), descriptor.file);
       }
       const overlay = `local std = import "${module}"\nfunction answer() local value = std.${member} end\n`;
       session.notify("textDocument/didChange", {
@@ -1688,13 +1498,12 @@ async function testFreshProviderCompletion() {
         const imports = await pollCompletion(session, first, endOfToken(text, 'import "'), label);
         assert.deepEqual(imports.map(({ label }) => label).filter((name) => name.startsWith("titan.")).sort(),
           ["titan.browser", "titan.gc"]);
-        assert.equal(sdkDescriptor(empty, "titan.browser").provenance, "static");
       };
       await assertInventory();
       if (overlap) {
         await writeFile(shadow, shadowText);
         await pollHover(session, shadow, shadowText, "shadow", /string/, "archive source overlap");
-        assert.equal(sdkDescriptor(empty, "titan.browser").provenance, "project");
+        assert.equal(sdkDescriptor(empty, "titan.browser"), "project");
         assert.throws(() => sdkDescriptor(empty, "titan.gc"), /no saved descriptor/);
         await rm(shadow);
         await pullDiagnostics(session, uri(shadow));
@@ -1708,7 +1517,7 @@ async function testFreshProviderCompletion() {
       assert.ok(members.some(({ label }) => label === "binding"));
       await session.shutdown();
       const attempts = structuredLogRecords(session.stderr()).filter(
-        ({ event }) => event === "compiler.attempt.start");
+        ({ event }) => event === "analysis.start");
       assert.deepEqual(attempts.map(({ root_module }) => root_module), overlap ? ["titan.browser"] : []);
     } finally {
       await session.abort();
@@ -1716,151 +1525,7 @@ async function testFreshProviderCompletion() {
   };
   await checkEmpty("empty browser", true);
   await checkEmpty("warm empty browser", false);
-  await tripwire.verify(targets.find(({ name }) => name === "native").root);
-}
-
-function cachedBrowserForeign(root) {
-  const db = new DatabaseSync(path.join(root, ".titan-ls", "index.sqlite3"), { readOnly: true });
-  try {
-    const row = db.prepare("SELECT value FROM cache_meta WHERE key=?").get(Buffer.from("browser_foreign"));
-    return row && Buffer.from(row.value).toString("utf8");
-  } finally {
-    db.close();
-  }
-}
-
-function cachedBrowserForeignOwners(root) {
-  const db = new DatabaseSync(path.join(root, ".titan-ls", "index.sqlite3"), { readOnly: true });
-  try {
-    return db.prepare(
-      "SELECT CAST(key AS TEXT) AS name FROM cache_meta " +
-      "WHERE CAST(key AS TEXT) GLOB 'browser_foreign_owner:*' ORDER BY key"
-    ).all().map(({ name }) => name.slice("browser_foreign_owner:".length));
-  } finally {
-    db.close();
-  }
-}
-
-// Publish a physical launcher at the same configured WASI_SDK_PATH after the
-// worker has accepted a missing-wasi-sdk diagnostic. The launcher records each
-// invocation and delegates to the actual pinned wasi-sdk clang.
-async function delayedBrowserCompiler(base) {
-  const realSdk = process.env.WASI_SDK_PATH;
-  assert.ok(realSdk, "a live browser receipt requires the pinned wasi-sdk 34");
-  const wasiSdk = path.join(base, "delayed wasi-sdk");
-  const localBin = path.join(wasiSdk, "bin");
-  const realBin = path.resolve(realSdk, "bin");
-  const launcher = process.platform === "win32" ? "clang.exe" : "clang";
-  const trace = path.join(localBin, "calls");
-  await mkdir(localBin, { recursive: true });
-  await copyFile(path.resolve(realSdk, "VERSION"), path.join(wasiSdk, "VERSION"));
-  await symlink(path.resolve(realSdk, "share"), path.join(wasiSdk, "share"),
-    process.platform === "win32" ? "junction" : "dir");
-  const realClang = path.join(realBin, launcher);
-  return {
-    environment: { WASI_SDK_PATH: wasiSdk },
-    enable: async () => {
-      const program = path.join(localBin, launcher);
-      if (process.platform === "win32") {
-        const wrapperSource = path.join(localBin, "clang-wrapper.c");
-        const cWideArray = (value) =>
-          `{ ${[...Array.from({ length: value.length }, (_, i) => value.charCodeAt(i)), 0].join(", ")} }`;
-        await writeFile(wrapperSource, [
-          "#define WIN32_LEAN_AND_MEAN",
-          "#include <windows.h>",
-          "#include <stdio.h>",
-          "#include <stdlib.h>",
-          "#include <wchar.h>",
-          "static int append_char(wchar_t **buf, size_t *len, size_t *cap, wchar_t ch) {",
-          "  if (*len + 1 >= *cap) {",
-          "    size_t next = *cap ? (*cap * 2) : 256;",
-          "    wchar_t *grown = (wchar_t *)realloc(*buf, next * sizeof(wchar_t));",
-          "    if (!grown) return 0;",
-          "    *buf = grown; *cap = next;",
-          "  }",
-          "  (*buf)[(*len)++] = ch;",
-          "  (*buf)[*len] = L'\\0';",
-          "  return 1;",
-          "}",
-          "static int append_quoted(wchar_t **buf, size_t *len, size_t *cap, const wchar_t *arg) {",
-          "  int needs_quote = (*arg == L'\\0');",
-          "  for (const wchar_t *p = arg; *p && !needs_quote; ++p) {",
-          "    if (*p == L' ' || *p == L'\\t' || *p == L'\"') needs_quote = 1;",
-          "  }",
-          "  if (!needs_quote) {",
-          "    for (const wchar_t *p = arg; *p; ++p) {",
-          "      if (!append_char(buf, len, cap, *p)) return 0;",
-          "    }",
-          "    return 1;",
-          "  }",
-          "  if (!append_char(buf, len, cap, L'\"')) return 0;",
-          "  for (const wchar_t *p = arg; *p; ) {",
-          "    size_t bs = 0;",
-          "    while (*p == L'\\\\') { ++bs; ++p; }",
-          "    if (*p == L'\\0') {",
-          "      for (size_t i = 0; i < bs * 2; ++i) if (!append_char(buf, len, cap, L'\\\\')) return 0;",
-          "    } else if (*p == L'\"') {",
-          "      for (size_t i = 0; i < bs * 2 + 1; ++i) if (!append_char(buf, len, cap, L'\\\\')) return 0;",
-          "      if (!append_char(buf, len, cap, L'\"')) return 0;",
-          "      ++p;",
-          "    } else {",
-          "      for (size_t i = 0; i < bs; ++i) if (!append_char(buf, len, cap, L'\\\\')) return 0;",
-          "      if (!append_char(buf, len, cap, *p)) return 0;",
-          "      ++p;",
-          "    }",
-          "  }",
-          "  return append_char(buf, len, cap, L'\"');",
-          "}",
-          "int wmain(int argc, wchar_t **argv) {",
-          `  static const wchar_t trace_path[] = ${cWideArray(trace)};`,
-          `  static const wchar_t target[] = ${cWideArray(realClang)};`,
-          '  FILE *log = _wfopen(trace_path, L"ab");',
-          "  if (!log) return 99;",
-          '  fputs("clang\\n", log);',
-          "  fclose(log);",
-          "  wchar_t *cmdline = NULL;",
-          "  size_t len = 0, cap = 0;",
-          "  if (!append_quoted(&cmdline, &len, &cap, target)) return 98;",
-          "  for (int i = 1; i < argc; ++i) {",
-          "    if (!append_char(&cmdline, &len, &cap, L' ') ||",
-          "        !append_quoted(&cmdline, &len, &cap, argv[i])) return 98;",
-          "  }",
-          "  STARTUPINFOW si;",
-          "  PROCESS_INFORMATION pi;",
-          "  ZeroMemory(&si, sizeof(si));",
-          "  ZeroMemory(&pi, sizeof(pi));",
-          "  si.cb = sizeof(si);",
-          "  if (!CreateProcessW(target, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {",
-          "    free(cmdline);",
-          "    return 97;",
-          "  }",
-          "  free(cmdline);",
-          "  WaitForSingleObject(pi.hProcess, INFINITE);",
-          "  DWORD code = 96;",
-          "  GetExitCodeProcess(pi.hProcess, &code);",
-          "  CloseHandle(pi.hThread);",
-          "  CloseHandle(pi.hProcess);",
-          "  return (int)code;",
-          "}",
-          ""
-        ].join("\n"));
-        const cc = (process.env.TITAN_TEST_HOST_CC || process.env.CC || "clang.exe").replace(/^"|"$/g, "");
-        const compiled = spawnSync(cc, ["-O2", "-municode", wrapperSource, "-o", program], { encoding: "utf8", windowsHide: true });
-        assert.ifError(compiled.error);
-        assert.equal(compiled.status, 0, compiled.stderr);
-      } else {
-        const shQuote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
-        await writeFile(program, [
-          "#!/bin/sh",
-          `printf 'clang\\n' >> ${shQuote(trace)}`,
-          `exec ${shQuote(realClang)} "$@"`,
-          ""
-        ].join("\n"));
-        await chmod(program, 0o755);
-      }
-    },
-    calls: async () => (await exists(trace) ? (await readFile(trace, "utf8")).trimEnd().split(/\r?\n/).length : 0)
-  };
+  await tripwire.verify();
 }
 
 async function testPackagedBrowser() {
@@ -1869,16 +1534,14 @@ async function testPackagedBrowser() {
   assert.equal(await exists(path.join(sdk, "lib", "lua", "5.5", `titan.${nativeSuffix}`)), false,
     "the extracted default installation must not supply bare Titan on package.cpath");
   assert.deepEqual((await readdir(path.join(sdk, browserDirectory))).sort(),
-    ["absent-modules", "analysis-target", "titan.a"]);
+    ["build-profile", "include", "sysroot", "target.tpk", "titan.a"]);
   const filename = await realpath(path.join(sdk, browserDirectory, "titan.a"));
   const base = await makeBase("browser-packaged");
   const hostSdk = process.env.TITAN_TEST_HOST_SDK;
   assert.ok(hostSdk, "the package smoke needs the verified packaging SDK for a native-only selection");
   const partial = path.join(base, "native-only-sdk");
-  for (const folder of ["share/lua/5.5", "lib/lua/5.5"]) {
-    await cp(path.join(hostSdk, folder), path.join(partial, folder), { recursive: true, dereference: true });
-  }
-  const tripwire = await compilerTripwire(base, hostSdk);
+  await farmSdk(hostSdk, partial, { native: true });
+  const tripwire = await compilerTripwire(base);
   const other = path.join(base, "unusable-selection");
   const noTools = path.join(base, "no toolchain");
   await mkdir(noTools);
@@ -1912,13 +1575,23 @@ async function testPackagedBrowser() {
       const refused = rootEntry(roots, other);
       assert.equal(refused.state, "failed");
       assert.equal(refused.workerPid, null);
-      assert.match(refused.failure, /native-only-sdk.*analysis-target/);
+      assert.match(refused.failure, /native-only-sdk.*target[.]tpk/);
       await pollHover(session, source, pure, "binding", /BrowserHandle/, "default browser pack");
       await pollHover(session, source, pure, "use_full_pack", /string/, "module outside the protocol fixture");
       assert.deepEqual((await pullDiagnostics(session, uri(source))).items, []);
-      assert.ok(samePath(sdkDescriptor(base, "titan.browser").file, filename));
-      assert.ok(samePath(sdkDescriptor(base, "titan.gc").file, filename));
-      assert.ok(samePath(sdkDescriptor(base, "titan.json").file, filename));
+      assert.ok(samePath(importedProvider(base, "titan.browser"), filename));
+      assert.ok(samePath(importedProvider(base, "titan.json"), filename));
+      // The full pack also offers modules this project never imports.
+      const catalog = 'local dependency = import ""\n';
+      const catalogFile = path.join(base, "src", "catalog.browser.titan");
+      session.notify("textDocument/didOpen", {
+        textDocument: { uri: uri(catalogFile), languageId: "titan", version: 1, text: catalog }
+      });
+      const imports = await pollCompletion(session, catalogFile, endOfToken(catalog, 'import "'),
+        "packaged browser import catalog");
+      assert.ok(imports.some((item) => item.label === "titan.gc"), "an unimported packaged module was absent");
+      assert.ok(!imports.some((item) => item.label === "titan.net"), "native networking leaked into browser imports");
+      session.notify("textDocument/didClose", { textDocument: { uri: uri(catalogFile) } });
       const definition = await session.result("textDocument/definition", {
         textDocument: { uri: uri(source) }, position: positionOf(pure, "binding")
       });
@@ -1932,213 +1605,87 @@ async function testPackagedBrowser() {
       await session.abort();
     }
   };
-  const offline = { ...tripwire.environment, WASI_SDK_PATH: noTools, PATH: noTools };
-  await exercise(offline, async () => assert.equal(cachedBrowserForeign(base), undefined));
+  // Pure browser analysis needs no toolchain at all.
+  const missingClang = path.join(noTools, "clang");
+  await exercise({ TITAN_CLANG: missingClang, WASI_SDK_PATH: noTools, PATH: noTools }, async () => {});
+
+  // Browser C imports read the pack's own target, headers and sysroot through
+  // the packaged query worker; the host Clang supplies only its builtin
+  // headers, and wasi-sdk is not needed.
   await writeFile(header, headerSource);
   await writeFile(foreign, foreignSource);
-  const missing = /needs wasi-sdk 34/;
-  const assertOffline = async () => exercise(offline, async (session) => {
-    const report = await pullDiagnostics(session, uri(foreign));
-    assert.match(JSON.stringify(report.items), missing);
-    await poll("missing wasi-sdk 34 was not published for the affected file", async () => {
-      const publication = lastPublicationFor(session, uri(foreign));
-      return publication?.diagnostics.some((entry) => missing.test(entry.message))
-        ? { accepted: publication } : { rejected: publication };
-    });
-    assert.equal(cachedBrowserForeign(base), "browser-foreign-unavailable");
-  });
-  await assertOffline();
-  const pureSource = "function now_pure(): integer return 1 end\n";
-  await exercise(offline, async (session) => {
-    await writeFile(foreign, pureSource);
+  const host = { ...tripwire.environment, WASI_SDK_PATH: undefined, BINARYEN_ROOT: undefined, WASM_OPT: undefined };
+  const assertForeign = async (session) => {
     assert.deepEqual((await pullDiagnostics(session, uri(foreign))).items, []);
-    assert.equal(cachedBrowserForeign(base), undefined, "a pure edit left an unavailable compiler owner");
+    await pollHover(session, foreign, foreignSource, "narrow", /test_browser_long/,
+      "Wasm C typedef in the checked function signature");
+  };
+  await exercise(host, assertForeign);
+  const warm = await exercise(host, assertForeign);
+  assert.ok(!warm.some(({ event }) => event === "analysis.start"),
+    "compatible FFI facts were not preserved on restart");
+  await writeFile(header, headerSource.replace("test_browser_long", "replacement_browser_long"));
+  await exercise(host, async (session) => {
+    const report = await pullDiagnostics(session, uri(foreign));
+    assert.match(JSON.stringify(report.items), /test_browser_long/);
+    assert.ok(report.items.some((entry) => entry.severity === 1), JSON.stringify(report.items));
   });
-  if (process.env.TITAN_LS_TEST_BROWSER_LIVE === "1") {
-    assert.ok(process.env.WASI_SDK_PATH, "a live browser receipt requires the pinned wasi-sdk 34");
-    await writeFile(foreign, foreignSource);
-    const live = { ...tripwire.environment, CCC_OVERRIDE_OPTIONS: "#ambient-override-must-be-unset" };
-    if (process.platform === "win32") {
-      const inheritedPath = Object.entries(process.env).find(([key]) => key.toUpperCase() === "PATH")?.[1] ?? "";
-      const withoutEnv = [];
-      for (const entry of inheritedPath.split(";")) {
-        const trimmed = entry.replace(/^"(.*)"$/, "$1");
-        if (!trimmed) continue;
-        const hasEnv = await Promise.all(["env.exe", "env.com", "env.bat", "env.cmd"]
-          .map((name) => exists(path.join(trimmed, name))));
-        if (!hasEnv.some(Boolean)) withoutEnv.push(entry);
-      }
-      live.PATH = withoutEnv.join(";");
-    }
-    const assertLive = async () => exercise(live, async (session) => {
-      assert.deepEqual((await pullDiagnostics(session, uri(foreign))).items, []);
-      await pollHover(session, foreign, foreignSource, "narrow", /test_browser_long/,
-        "Wasm C typedef in the checked function signature");
-      assert.match(cachedBrowserForeign(base), /^browser-foreign:sha256:/);
-    });
-    await assertLive();
-    await assertLive();
-    await assertOffline();
-    await assertLive();
-    await writeFile(header, headerSource.replace("test_browser_long", "replacement_browser_long"));
-    await exercise(live, async (session) => {
-      const report = await pullDiagnostics(session, uri(foreign));
-      assert.match(JSON.stringify(report.items), /foreign type 'test_browser_long' is not declared/);
-    });
-    await writeFile(header, headerSource);
-    await assertLive();
-
-    // The same worker must not let the next attempt's live fingerprint
-    // certify an earlier unavailable diagnostic for an unchanged source.
-    const delayed = await delayedBrowserCompiler(base);
-    const environment = { ...live, ...delayed.environment };
-    const second = path.join(base, "src", "second.browser.titan");
-    await exercise(environment, async (session) => {
-      assert.match(JSON.stringify((await pullDiagnostics(session, uri(foreign))).items), missing);
-      assert.equal(cachedBrowserForeign(base), "browser-foreign-unavailable");
-      assert.equal(await delayed.calls(), 0);
-      await delayed.enable();
-      await writeFile(second, foreignSource);
-      assert.deepEqual((await pullDiagnostics(session, uri(second))).items, []);
-      assert.deepEqual((await pullDiagnostics(session, uri(foreign))).items, []);
-      assert.match(cachedBrowserForeign(base), /^browser-foreign:sha256:/);
-      assert.ok(await delayed.calls() > 0, "no call reached the real wasi-sdk compiler");
-    });
-    const warm = await exercise(environment, async (session) => {
-      assert.deepEqual((await pullDiagnostics(session, uri(second))).items, []);
-      assert.deepEqual((await pullDiagnostics(session, uri(foreign))).items, []);
-    });
-    assert.ok(!warm.some(({ event }) => event === "compiler.attempt.start"),
-      "compatible FFI facts were not preserved on restart");
-    await exercise(environment, async (session) => {
-      const retained = cachedBrowserForeign(base);
-      await writeFile(second, pureSource);
-      assert.deepEqual((await pullDiagnostics(session, uri(second))).items, []);
-      assert.equal(cachedBrowserForeign(base), retained, "a pure edit dropped the remaining foreign owner");
-      assert.deepEqual((await pullDiagnostics(session, uri(foreign))).items, []);
-      await writeFile(foreign, pureSource);
-      assert.deepEqual((await pullDiagnostics(session, uri(foreign))).items, []);
-      assert.equal(cachedBrowserForeign(base), undefined, "the last foreign owner survived a pure replacement");
-    });
-    const before = await delayed.calls();
-    const pureWarm = await exercise(environment, async (session) => {
-      assert.deepEqual((await pullDiagnostics(session, uri(foreign))).items, []);
-      assert.deepEqual((await pullDiagnostics(session, uri(second))).items, []);
-      assert.equal(cachedBrowserForeign(base), undefined);
-    });
-    assert.equal(await delayed.calls(), before, "pure warm startup invoked wasi-sdk");
-    assert.ok(!pureWarm.some(({ event }) => event === "compiler.attempt.start"),
-      "pure warm startup rechecked saved source");
-
-    // A failed external check has no replacement manifest. The importer
-    // still carries a recovery edge, but that edge is not an FFI owner.
-    const external = path.join(base, "ext", "external.titan");
-    const importer = path.join(base, "src", "uses_external.browser.titan");
-    await mkdir(path.dirname(external));
-    await writeFile(path.join(base, "titan-config.lua"),
-      config.replace('source_module_roots = { "./src" }', 'source_module_roots = { "./src", "./ext" }'));
-    await writeFile(external, 'foreign import "stdint.h"\nfunction answer(): integer return 1 end\n');
-    await writeFile(importer, 'local dep = import "external"\nfunction answer(): integer return dep.answer() end\n');
-    const externalError = async (session) => {
-      await pullDiagnostics(session, uri(importer));
-      const db = new DatabaseSync(path.join(base, ".titan-ls", "index.sqlite3"), { readOnly: true });
-      try {
-        assert.equal(db.prepare("SELECT state FROM graph_modules WHERE name='uses_external'").get().state, 3);
-        assert.ok(db.prepare("SELECT 1 FROM graph_imports WHERE importer='uses_external' AND imported='external'").get(),
-          "the failed importer must keep the recovery edge");
-      } finally {
-        db.close();
-      }
-    };
-    await exercise(environment, async (session) => {
-      assert.deepEqual((await pullDiagnostics(session, uri(importer))).items, []);
-      assert.deepEqual(cachedBrowserForeignOwners(base), ["external", "uses_external"]);
-      await writeFile(external, 'function answer(): integer return "not_an_integer" end\n');
-      await externalError(session);
-      assert.deepEqual(cachedBrowserForeignOwners(base), []);
-      assert.equal(cachedBrowserForeign(base), undefined);
-    });
-    const beforeExternalWarm = await delayed.calls();
-    const externalWarm = await exercise(environment, externalError);
-    assert.equal(await delayed.calls(), beforeExternalWarm, "pure failed external warm startup invoked wasi-sdk");
-    assert.ok(!externalWarm.some(({ event }) => event === "compiler.attempt.start"),
-      "the unchanged failed external rechecked saved source");
-  }
+  await writeFile(header, headerSource);
+  await exercise(host, assertForeign);
   await tripwire.verify();
 }
 
 async function testRootScopedSdkErrors() {
   const base = await makeBase("sdk-errors");
-  const marker = path.join(base, "driver-loaded");
-  const incompatible = path.join(base, "incompatible");
-  await farmSdk(sdkRoot(), incompatible);
-  const driver = path.join(incompatible, "share/lua/5.5/titan-compiler/driver.lua");
-  await assertFarmedFile(incompatible, driver);
-  await replaceWithCopy(driver);
-  const source = await readFile(driver, "utf8");
-  await writeFile(driver,
-    source.replace(/LANGUAGE_SERVER_API_VERSION\s*=\s*1/,
-      "LANGUAGE_SERVER_API_VERSION = 2"), "utf8");
+  // A malformed target pack is present, so its worker starts and reports it.
+  const malformed = path.join(base, "malformed");
+  await farmSdk(sdkRoot(), malformed);
+  const pack = path.join(malformed, TARGET_PACK);
+  await assertFarmedFile(malformed, pack);
+  const packBytes = await readFile(pack);
+  await rm(pack);
+  await writeFile(pack, packBytes.subarray(0, 64));
 
-  const untrusted = path.join(base, "untrusted");
-  await farmSdk(sdkRoot(), untrusted);
-  const untrustedDriver = path.join(untrusted, "share/lua/5.5/titan-compiler/driver.lua");
-  await assertFarmedFile(untrusted, untrustedDriver);
-  await replaceWithCopy(untrustedDriver);
-  await writeFile(untrustedDriver, [
-    `local handle = io.open(${JSON.stringify(marker)}, "w")`,
-    "if handle then handle:write(\"loaded\\n\"); handle:close() end",
-    "return { LANGUAGE_SERVER_API_VERSION = 1 }",
-    ""
-  ].join("\n"), "utf8");
+  // A provider the loader cannot map ends that worker before it initializes.
+  const unloadable = path.join(base, "unloadable");
+  await farmSdk(sdkRoot(), unloadable);
+  const provider = path.join(unloadable, COMPILER_PROVIDER);
+  await assertFarmedFile(unloadable, provider);
+  await rm(provider);
+  await writeFile(provider, "not a loadable provider object\n", "utf8");
 
-  // A driver that agrees on the language-server API but not on the compiler
-  // ABI must fail its own root just as clearly.
-  const incompatibleAbi = path.join(base, "incompatible-abi");
-  await farmSdk(sdkRoot(), incompatibleAbi);
-  const abiDriver = path.join(incompatibleAbi,
-    "share/lua/5.5/titan-compiler/driver.lua");
-  await assertFarmedFile(incompatibleAbi, abiDriver);
-  await replaceWithCopy(abiDriver);
-  const abiSource = await readFile(abiDriver, "utf8");
-  assert.match(abiSource, /driver\.TITAN_ABI_VERSION = version\.TITAN_ABI_VERSION/,
-    "the farmed driver no longer declares its ABI version");
-  await writeFile(abiDriver, abiSource.replace(
-    "driver.TITAN_ABI_VERSION = version.TITAN_ABI_VERSION",
-    'driver.TITAN_ABI_VERSION = "3"'), "utf8");
-
-  const incompatibleRoot = path.join(base, "incompatible-root");
-  const abiRoot = path.join(base, "abi-root");
+  const malformedRoot = path.join(base, "malformed-root");
+  const unloadableRoot = path.join(base, "unloadable-root");
   const missingRoot = path.join(base, "missing-root");
   const untrustedRoot = path.join(base, "untrusted-root");
   const brokenOverrideRoot = path.join(base, "broken-override-root");
-  const incompatibleSource = await writeRoot(incompatibleRoot, ROOT_A_SOURCE,
-    `include = { "./src" }\nsource_module_roots = { "./src" }\ncompiler_root = ${luaString(incompatible)}\n`);
-  const abiRootSource = await writeRoot(abiRoot, ROOT_A_SOURCE,
-    `include = { "./src" }\nsource_module_roots = { "./src" }\ncompiler_root = ${luaString(incompatibleAbi)}\n`);
+  const malformedSource = await writeRoot(malformedRoot, ROOT_A_SOURCE,
+    `include = { "./src" }\nsource_module_roots = { "./src" }\ncompiler_root = ${luaString(malformed)}\n`);
+  const unloadableSource = await writeRoot(unloadableRoot, ROOT_A_SOURCE,
+    `include = { "./src" }\nsource_module_roots = { "./src" }\ncompiler_root = ${luaString(unloadable)}\n`);
   const missingSource = await writeRoot(missingRoot, ROOT_A_SOURCE,
     `include = { "./src" }\nsource_module_roots = { "./src" }\ncompiler_root = ${luaString(path.join(base, "absent-sdk"))}\n`);
   const untrustedSource = await writeRoot(untrustedRoot, ROOT_A_SOURCE,
-    `include = { "./src" }\nsource_module_roots = { "./src" }\ncompiler_root = ${luaString(untrusted)}\n`);
+    `include = { "./src" }\nsource_module_roots = { "./src" }\ncompiler_root = ${luaString(unloadable)}\n`);
   // An untrusted root whose override cannot even be read must still never load
   // the SDK: there is no selection to trust and none to fall back to.
   const brokenOverrideSource = await writeRoot(brokenOverrideRoot, ROOT_A_SOURCE,
-    `include = { "./src" }\nsource_module_roots = { "./src" }\ncompiler_root = ${luaString(untrusted)}\n`);
+    `include = { "./src" }\nsource_module_roots = { "./src" }\ncompiler_root = ${luaString(unloadable)}\n`);
   await writeFile(path.join(brokenOverrideRoot, "titan-config.local.lua"),
-    `compiler_root = ${luaString(untrusted)}\ninclude = { "./src" }\n`, "utf8");
+    `compiler_root = ${luaString(unloadable)}\ninclude = { "./src" }\n`, "utf8");
 
-  const session = new Session(launch(incompatibleRoot, "error"));
+  const session = new Session(launch(malformedRoot, "error"));
   try {
     await session.initialize({
       workspaceFolders: [
-        { uri: uri(incompatibleRoot), name: "incompatible" },
-        { uri: uri(abiRoot), name: "abi" },
+        { uri: uri(malformedRoot), name: "malformed" },
+        { uri: uri(unloadableRoot), name: "unloadable" },
         { uri: uri(missingRoot), name: "missing" },
         { uri: uri(untrustedRoot), name: "untrusted" },
         { uri: uri(brokenOverrideRoot), name: "broken-override" }
       ],
-      // Only the incompatible, ABI and missing roots are trusted.
-      initializationOptions: { trustedRoots: [incompatibleRoot, abiRoot, missingRoot] }
+      // Only the malformed, unloadable and missing roots are trusted.
+      initializationOptions: { trustedRoots: [malformedRoot, unloadableRoot, missingRoot] }
     });
     session.notify("initialized", {});
 
@@ -2152,14 +1699,14 @@ async function testRootScopedSdkErrors() {
       "an unreadable override on an untrusted root did not name the file");
     assert.equal(brokenOverrideEntry.workerPid, null,
       "an untrusted root with an unreadable override started a worker");
-    const incompatibleEntry = rootEntry(roots, incompatibleRoot);
-    assert.equal(incompatibleEntry.compilerRoot,
-      serverPath(await realpath(incompatible)));
+    assert.equal(rootEntry(roots, malformedRoot).compilerRoot,
+      serverPath(await realpath(malformed)));
     const untrustedEntry = rootEntry(roots, untrustedRoot);
     assert.equal(untrustedEntry.compilerRoot, null,
       "an untrusted root still reported a selected SDK");
     assert.match(untrustedEntry.failure ?? "", /trustedRoots/,
       "the untrusted failure did not name the trust option");
+    assert.equal(untrustedEntry.workerPid, null, "an untrusted compiler_root started a worker");
     const untrustedConfig = path.join(untrustedRoot, "titan-config.lua");
     await poll("the trust refusal diagnostic", async () => {
       const found = session.responses.diagnosticPublications.filter(
@@ -2170,8 +1717,6 @@ async function testRootScopedSdkErrors() {
         ? { accepted: found }
         : { rejected: found };
     });
-    assert.equal(await exists(marker), false,
-      "an untrusted compiler_root loaded its driver");
     const missingEntry = rootEntry(roots, missingRoot);
     assert.equal(missingEntry.state, "failed");
     assert.match(missingEntry.failure ?? "", /absent-sdk/,
@@ -2183,8 +1728,8 @@ async function testRootScopedSdkErrors() {
     });
     assert.equal(untrustedFailure.code, -32803);
     assert.match(untrustedFailure.message, /trustedRoots/);
-    assert.equal(await exists(marker), false,
-      "a request through an untrusted root loaded its driver");
+    assert.equal(rootEntry(await session.status(), untrustedRoot).workerPid, null,
+      "a request through an untrusted root started a worker");
 
     const missingFailure = await session.failure("textDocument/hover", {
       textDocument: { uri: uri(missingSource) },
@@ -2193,33 +1738,29 @@ async function testRootScopedSdkErrors() {
     assert.equal(missingFailure.code, -32803);
     assert.match(missingFailure.message, /absent-sdk/);
 
-    // A selected SDK loads in the worker, so its incompatibility surfaces
+    // A selected SDK loads in the worker, so a malformed target pack surfaces
     // after that worker's first indexing attempt.
-    const incompatibleFailure = await pollFailure(session, "textDocument/hover", {
-      textDocument: { uri: uri(incompatibleSource) },
+    const malformedFailure = await pollFailure(session, "textDocument/hover", {
+      textDocument: { uri: uri(malformedSource) },
       position: positionOf(ROOT_A_SOURCE, "doubled")
-    }, "the incompatible selected SDK");
-    assert.equal(incompatibleFailure.code, -32803);
-    assert.match(
-      incompatibleFailure.message,
-      /language-server API|LANGUAGE_SERVER_API_VERSION/,
-      incompatibleFailure.message
-    );
-    const abiFailure = await pollFailure(session, "textDocument/hover", {
-      textDocument: { uri: uri(abiRootSource) },
+    }, "the malformed selected target pack");
+    assert.equal(malformedFailure.code, -32803);
+    assert.match(malformedFailure.message, /target pack/, malformedFailure.message);
+    const unloadableFailure = await pollFailure(session, "textDocument/hover", {
+      textDocument: { uri: uri(unloadableSource) },
       position: positionOf(ROOT_A_SOURCE, "doubled")
-    }, "the incompatible compiler ABI");
-    assert.equal(abiFailure.code, -32803);
-    assert.match(abiFailure.message, /compiler ABI|TITAN_ABI_VERSION/,
-      abiFailure.message);
+    }, "the unloadable selected compiler provider");
+    assert.equal(unloadableFailure.code, -32803);
+    assert.match(unloadableFailure.message, /exited (with code|on signal)/, unloadableFailure.message);
+    const unloadableEntry = rootEntry(await session.status(), unloadableRoot);
+    assert.equal(unloadableEntry.state, "failed");
+    assert.equal(unloadableEntry.workerPid, null);
     const brokenOverrideFailure = await session.failure("textDocument/hover", {
       textDocument: { uri: uri(brokenOverrideSource) },
       position: positionOf(ROOT_A_SOURCE, "doubled")
     });
     assert.equal(brokenOverrideFailure.code, -32803);
     assert.match(brokenOverrideFailure.message, /titan-config\.local\.lua/);
-    assert.equal(await exists(marker), false,
-      "an unreadable override on an untrusted root loaded its driver");
     await session.shutdown();
   } finally {
     await session.abort();
@@ -3095,9 +2636,9 @@ async function testShutdownDuringRestart() {
   const base = await makeBase("stop-cancel");
   const sdk = path.join(base, "sdk");
   await farmSdk(sdkRoot(), sdk);
-  const digests = path.join(sdk, "lib", "titan", "0.6", "sdk-digests");
-  await assertFarmedFile(sdk, digests);
-  await replaceWithCopy(digests);
+  const pack = path.join(sdk, TARGET_PACK);
+  await assertFarmedFile(sdk, pack);
+  await replaceWithCopy(pack);
   const root = path.join(base, "slice");
   await writeRoot(root, ROOT_A_SOURCE,
     `include = { "./src" }\nsource_module_roots = { "./src" }\ncompiler_root = ${luaString(sdk)}\n`);
@@ -3119,7 +2660,7 @@ async function testShutdownDuringRestart() {
       pids.add(rootEntry(started, root).workerPid);
       // A reinstall makes housekeeping restart this root on its next sweep; the
       // shutdown below lands in that restart for at least one delay.
-      await writeFile(digests, `reinstalled digests ${attempt}\n`, "utf8");
+      await replaceWithCopy(pack);
       if (delays[attempt] > 0) {
         await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
       }
@@ -3706,15 +3247,11 @@ async function testReplacementHoldsOldDiagnostics() {
     assert.equal(replaying.generation, replacing.generation);
     await session.shutdown();
     const records = structuredLogRecords(session.stderr().subarray(logsStart));
-    assert.ok(records.some((record) =>
-      record.event === "cache.projects.restore" && record.restored >= 1),
-    "the replacement did not restore any reusable project module");
-    assert.ok(records.some((record) =>
-      record.event === "compiler.source_module.profile" && record.module_name === "main"),
-    "the replacement did not check the changed file");
-    assert.ok(!records.some((record) =>
-      record.event === "compiler.source_module.profile" && record.module_name === "stable"),
-    "the replacement rechecked the unchanged cache fixture module");
+    const analyzed = records.filter((record) => record.event === "analysis.start")
+      .flatMap((record) => record.dirty_modules.sample);
+    assert.ok(analyzed.includes("main"), "the replacement did not check the changed file");
+    assert.ok(!analyzed.includes("stable"),
+      "the replacement rechecked the unchanged cache fixture module");
   } finally {
     await session.abort();
   }
@@ -4052,7 +3589,7 @@ async function testConfigurationDiagnosticLocations() {
   const cleared = (file, start) => waitNotification(session, publications, start, (publication) =>
     publication.uri === uri(file) && publication.diagnostics.length === 0, `${file} diagnostic clearing`);
   const targetError = /^target must be "native" or "browser"$/;
-  const sdkError = /^compiler_root '.*' is not an installed Titan SDK: missing lib\/lua\/5[.]5\/titan[.](so|dll)$/;
+  const sdkError = /^compiler_root '.*' is not an installed Titan SDK: missing lib\/titan\/0[.]7\/target[.]tpk$/;
   try {
     const roots = [targetWithSdk, targetWithoutSdk, untrusted];
     await session.initialize({
@@ -4076,11 +3613,9 @@ async function testConfigurationDiagnosticLocations() {
     await cleared(localConfig, switched);
     await refusal(tracked(untrusted), targetError, 6, switched);
 
-    // A valid browser selector does not own a missing base SDK support module.
+    // A valid browser selector does not own a missing native target pack.
     const brokenSdk = path.join(base, "broken-sdk");
-    const driverFile = path.join(brokenSdk, "share", "lua", "5.5", "titan-compiler", "driver.lua");
-    await mkdir(path.dirname(driverFile), { recursive: true });
-    await writeFile(driverFile, "return {}\n");
+    await mkdir(path.join(brokenSdk, NATIVE_PACK), { recursive: true });
     const brokenSelection = `compiler_root = ${luaString(brokenSdk)}`;
     const trustedOverride = path.join(targetWithoutSdk, "titan-config.local.lua");
     const broken = publications.length;
@@ -4493,8 +4028,7 @@ const groups = [
   ["sdk", async () => {
     await testSecondSdk();
     await testSelectedProviderOverlap();
-    if (process.platform === "win32") await testSelectedProviderAliasRetarget();
-    if (process.platform === "win32") await testSelectedProviderAliasCatalog();
+    await testProviderAliasRetarget();
   }, "second SDK"],
   ["sdk-errors", testRootScopedSdkErrors, "root-scoped SDK errors"],
   ["target-diagnostics", testConfigurationDiagnosticLocations, "configuration diagnostic selector locations"],
@@ -4538,6 +4072,7 @@ async function main() {
       `unknown group ${only}; known groups: ${[...groups, packagedBrowser].map(([name]) => name).join(", ")}`);
   }
   const symlinks = await symlinksUsable();
+  const failures = [];
   for (const [name, run, label] of selected) {
     if (only !== undefined && only !== name) continue;
     if (!symlinks && SYMLINK_GROUPS.has(name)) {
@@ -4545,9 +4080,16 @@ async function main() {
         "(this account has no usable symbolic links)");
       continue;
     }
-    await run();
-    console.log(`multi-root: ${label} passed`);
+    // Report every failing group in one run: a hosted runner is slow to ask again.
+    try {
+      await run();
+      console.log(`multi-root: ${label} passed`);
+    } catch (error) {
+      console.error(`multi-root: ${label} failed`, error);
+      failures.push(name);
+    }
   }
+  assert.deepEqual(failures, [], "multi-root groups failed");
 }
 
 try {

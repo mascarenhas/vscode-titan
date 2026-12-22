@@ -1,0 +1,152 @@
+-- Completion in one edited module, which is checked but never saved.
+
+--- Candidates at one caret. Byte offsets are zero-based in the edited text.
+record Completion
+  const quality: string
+  const import_context: boolean
+  const replace_start: integer
+  const replace_finish: integer
+  const candidates: {completion_types.Candidate}
+  -- The C headers the module read for these candidates.
+  const headers: {CHeaderDependency}
+end
+
+local function candidate_kind(kind: analysis.CandidateKind): integer
+  case kind
+  when local_var() then return 6
+  when module_var() then return 6
+  when parameter() then return 6
+  when func() then return 3
+  when method() then return 2
+  when static_func() then return 3
+  when field() then return 5
+  when record_type() then return 22
+  when union_type() then return 13
+  when interface_type() then return 8
+  when variant() then return 20
+  when type_alias() then return 25
+  when module_name() then return 9
+  when foreign_decl() then return 6
+  when keyword() then return 14
+  else return 1
+  end
+end
+
+local function context_name(context: analysis.Context): (string, string)
+  case context
+  when lexical() then return "term", "lexical"
+  when type_name() then return "type", "type"
+  when dot() then return "term", "dot"
+  when colon() then return "term", "colon"
+  when foreign() then return "foreign", "foreign"
+  when import_name() then return "module", "import"
+  else return "term", "lexical"
+  end
+end
+
+local function quality_name(quality: analysis.Quality): string
+  case quality
+  when complete() then return "complete"
+  when partial() then return "partial"
+  when unresolved() then return "unresolved"
+  else return "partial"
+  end
+end
+
+local function server_candidates(candidates: const {analysis.Candidate},
+                                 calls: CallPresenter?): {completion_types.Candidate}
+  const result: {completion_types.Candidate} = {}
+  for index = 1, #candidates do
+    const item = candidates[index]
+    const domain, access = context_name(item.context)
+    const text?, _? = document_text(item.documentation)
+    local signature: string? = nil
+    local snippet: string? = nil
+    if calls then signature, snippet = calls:present(item) end
+    result[index] = completion_types.Candidate {
+      label = item.name,
+      lookup_domain = domain,
+      lookup_key = item.lookup_key,
+      kind = candidate_kind(item.kind),
+      detail = signature or item.detail,
+      type_key = "",
+      scope_id = 0,
+      scope_depth = item.scope_depth,
+      declaration_order = item.order,
+      available = true,
+      visibility = "public",
+      owner_key = item.owner_key,
+      access_mode = access,
+      call_snippet = snippet,
+      documentation = text,
+    }
+  end
+  return result
+end
+
+local function follows_ffi(bytes: string, first: integer): boolean
+  return first > 4 and strings.sub(bytes, first - 4, first - 1) == "ffi." and
+    (first == 5 or not word_byte(strings.byte(bytes, first - 5)))
+end
+
+local function converted_completion(result: analysis.Completion, calls: CallPresenter?,
+                                    headers: {CHeaderDependency}): Completion
+  local import_context = false
+  case result.context when import_name() then import_context = true else end
+  local quality = quality_name(result.quality)
+  if calls and calls.truncated then quality = "partial" end
+  return Completion(quality, import_context, result.replacement.first - 1,
+    result.replacement.limit - 1, server_candidates(result.candidates, calls), headers)
+end
+
+local function Compiler:observe(projects: {ProjectModule}, active: ProjectModule, file: source.SourceFile,
+                                prepared: analysis.Prepared, caret_byte: integer): (checker.Observation?, CallPresenter?)
+  const hole? = prepared.hole
+  if hole == nil then return nil, nil end
+  const edited? = self:open_edited(projects, active, prepared.file)
+  if edited == nil then return nil, nil end
+  const imports, unresolved = self:imports(edited.edges, {})
+  if #unresolved > 0 then return nil, nil end
+  const first = prepared.replacement.first
+  local catalog: cmodel.Answer? = nil
+  local truncated = false
+  local c_type = false
+  case prepared.context when foreign() then c_type = true else end
+  if c_type or follows_ffi(file.bytes, first) then
+    catalog, truncated = self:c_catalog(edited, strings.sub(file.bytes, first, caret_byte), c_type, hole)
+  end
+  case checker.observe(edited.tree, imports, self.pack.spec, hole, Running(), self.options.foreign_config,
+                       catalog, self:owners(edited.edges))
+  when ok(observation) then
+    local declarations: const {cmodel.Declaration} = {}
+    if catalog then declarations = catalog.declarations end
+    return observation, CallPresenter(edited, Catalogs(self.modules, {}, {}, {}), declarations, truncated, {})
+  when failed() then return nil, nil
+  else raise BridgeError(COMPILER_MODULE, "compiler request was cancelled")
+  end
+end
+
+--- Complete at `caret_byte` (zero-based) in one file of the edited module
+-- `active`; `projects` supplies the sources of the published project. Nil
+-- means the caret cannot be completed.
+function Compiler:complete(projects: {ProjectModule}, active: ProjectModule, filename: string,
+                           caret_byte: integer): Completion?
+  const permit = compiler_scheduler.acquire()
+  defer permit:release()
+  self.queries:begin()
+  const path = canonical(filename)
+  local text = ""
+  for index = 1, #active.files do
+    if canonical(active.files[index].filename) == path then text = active.files[index].contents end
+  end
+  const file = source.SourceFile(filename, path, text, 1)
+  const request = analysis.CompletionRequest(analysis.snapshot(1, {}, {}), {analysis.Overlay.replace(file)},
+    analysis.Point(path, 1, caret_byte + 1))
+  case analysis.prepare(request)
+  when ok(prepared) then
+    const observation?, calls? = self:observe(projects, active, file, prepared, caret_byte)
+    return converted_completion(prepared:finish(observation), calls, {...self.queries:headers(active.module_name)})
+  when failed() then return nil
+  else raise BridgeError(COMPILER_MODULE, "compiler request was cancelled")
+  end
+end

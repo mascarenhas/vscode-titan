@@ -6,22 +6,11 @@ if [[ $# -ne 1 ]]; then
   exit 2
 fi
 
+# The server executable embeds Lua and the Titan runtime, exports the Lua C API
+# for the providers it loads (titan.so, titan-compiler.so), and links no other
+# language or runtime library: libuv, llhttp, SQLite and OpenSSL belong to the
+# SDK's providers, not to the executable.
 server=$1
-repository_root=$(CDPATH= cd "$(dirname "$0")/.." && pwd -P)
-titan_prefix=$(node "$repository_root/scripts/titan-sdk.mjs" --print-prefix)
-if [[ ! -d "$titan_prefix/include" ]]; then
-  echo "selected Titan SDK include tree is missing: $titan_prefix/include" >&2
-  exit 1
-fi
-bundled_openssl=0
-if [[ -L "$titan_prefix/include/openssl" ||
-      ( -e "$titan_prefix/include/openssl" && ! -d "$titan_prefix/include/openssl" ) ]]; then
-  echo "selected Titan SDK OpenSSL headers must be a regular directory" >&2
-  exit 1
-fi
-if [[ -d "$titan_prefix/include/openssl" ]]; then
-  bundled_openssl=1
-fi
 if [[ ! -x "$server" ]]; then
   echo "server is missing or not executable: $server" >&2
   exit 1
@@ -52,11 +41,6 @@ case "$(uname -s)" in
       echo "server has an unresolved dynamic dependency" >&2
       exit 1
     fi
-    runtime_dependencies=$dependencies
-    if [[ "$bundled_openssl" == 0 ]]; then
-      runtime_dependencies=$(grep -Ev '^[[:space:]]*lib(ssl|crypto)[.]so[.](3|4)[[:space:]]' \
-        <<<"$dependencies" || true)
-    fi
     required_glibc=$(
       objdump -T "$server" |
         sed -n 's/.*(GLIBC_\([0-9][0-9.]*\)).*/\1/p' |
@@ -82,7 +66,7 @@ case "$(uname -s)" in
         exit 1
       fi
     fi
-    if grep -Eiq 'lib(lua|uv|ssl|crypto|lpeg|pcre)' <<<"$runtime_dependencies"; then
+    if grep -Eiq 'lib(lua|titan|uv|llhttp|sqlite|ssl|crypto|lpeg|pcre)' <<<"$dependencies"; then
       echo "server has an unexpected dynamic language/runtime dependency" >&2
       exit 1
     fi
@@ -108,16 +92,11 @@ case "$(uname -s)" in
     fi
     dependencies=$(otool -L "$server")
     printf '%s\n' "$dependencies"
-    runtime_dependencies=$dependencies
-    if [[ "$bundled_openssl" == 0 ]]; then
-      runtime_dependencies=$(grep -Ev '^[[:space:]]+([^[:space:]]*/)?lib(ssl|crypto)[.](3|4)[.]dylib[[:space:]]+[(]' \
-        <<<"$dependencies" || true)
-    fi
-    if grep -Eiq 'lib(lua|uv|ssl|crypto|lpeg|pcre)' <<<"$runtime_dependencies"; then
+    if grep -Eiq 'lib(lua|titan|uv|llhttp|sqlite|ssl|crypto|lpeg|pcre)' <<<"$dependencies"; then
       echo "server has an unexpected dynamic language/runtime dependency" >&2
       exit 1
     fi
-    if [[ "$bundled_openssl" == 1 ]] && grep -Eiq '^[[:space:]]+(/opt/homebrew|/usr/local)/' <<<"$runtime_dependencies"; then
+    if grep -Eiq '^[[:space:]]+(/opt/homebrew|/usr/local)/' <<<"$dependencies"; then
       echo "server has a non-system Homebrew dynamic dependency" >&2
       exit 1
     fi

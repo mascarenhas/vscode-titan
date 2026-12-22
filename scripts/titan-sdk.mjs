@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const titanLibrarySeries = "0.6";
+export const titanLibrarySeries = "0.7";
 
 export function titanReleaseSeries(release) {
   if (typeof release !== "string") return undefined;
@@ -38,9 +38,9 @@ export function compilerDiscoveryEnvironment(environment = process.env) {
     !/^(LUA_(PATH|CPATH|INIT)(_[0-9_]+)?|TITAN_(PREFIX|ROOT|PATH(_[0-9_]+)?|SOURCE_PATH))$/i.test(name)));
 }
 
-// The installation's own compiler entry, run directly with native arguments.
-// Windows ships bin/titanc.exe; Unix deploys the extensionless titanc script.
-// Either entry resolves its installation root and compiler script itself.
+// The installation's own native compiler launcher, run directly with native
+// arguments (bin/titanc.exe on Windows, bin/titanc elsewhere). It resolves its
+// installation root itself.
 export function titanCompilerCommand(prefix, args = [], platform = process.platform) {
   const paths = platform === "win32" ? path.win32 : path.posix;
   return {
@@ -73,23 +73,15 @@ export function resolveTitanSdk({ prefix, environment = process.env, platform = 
   const queryOptions = {
     env, encoding: "utf8", shell: false, windowsHide: true, timeout: 10000
   };
-  let queryFlag = "--print-root";
-  let result = run(invocation.command, [...invocation.args, queryFlag], queryOptions);
-  // Titan 0.6's release predates the installation-root option rename. Retry
-  // only that CLI rejection, preserving real discovery and startup failures.
-  if (!result.error && result.status !== 0 &&
-      /(?:^|\r?\n)Error: unknown option '--print-root'(?:\r?\n|$)/.test(result.stderr ?? "")) {
-    queryFlag = "--print-prefix";
-    result = run(invocation.command, [...invocation.args, queryFlag], queryOptions);
-  }
+  const result = run(invocation.command, [...invocation.args, "--print-root"], queryOptions);
   if (result.error || result.status !== 0) {
     const reason = result.error?.message ?? result.stderr?.trim() ?? `exit status ${result.status}`;
-    throw new Error(`cannot discover the Titan SDK with titanc ${queryFlag}: ${reason}. ` +
-      "Install a compiler supporting --print-root or set TITAN_PREFIX");
+    throw new Error(`cannot discover the Titan SDK with titanc --print-root: ${reason}. ` +
+      `Install a Titan ${titanLibrarySeries} SDK or set TITAN_PREFIX`);
   }
   const discovered = (result.stdout ?? "").replace(/\r?\n$/, "");
   if (!discovered || /[\0\r\n]/.test(discovered) || !paths.isAbsolute(discovered)) {
-    throw new Error(`titanc ${queryFlag} did not return one absolute installation prefix`);
+    throw new Error("titanc --print-root did not return one absolute installation prefix");
   }
   // Extended Windows paths preserve literal components, including `..`.
   return platform === "win32" && discovered.startsWith("\\\\?\\") ? discovered : paths.normalize(discovered);
@@ -97,8 +89,8 @@ export function resolveTitanSdk({ prefix, environment = process.env, platform = 
 
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    if (process.argv.length !== 3 || process.argv[2] !== "--print-prefix") {
-      throw new Error("usage: titan-sdk.mjs --print-prefix");
+    if (process.argv.length !== 3 || process.argv[2] !== "--print-root") {
+      throw new Error("usage: titan-sdk.mjs --print-root");
     }
     console.log(resolveTitanSdk());
   } catch (error) {

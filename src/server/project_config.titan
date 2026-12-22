@@ -76,7 +76,6 @@ record ProjectConfig
   const extra_ffi_cppflags: string?
   const compiler_root: string?
   const compiler_root_file: string?
-  const use_selected_inventory: boolean?
   -- Nil selects the compiler's native host label, not the label "native".
   const target: string?
 end
@@ -93,7 +92,6 @@ function ProjectConfig:copy(): ProjectConfig
     extra_ffi_cppflags = self.extra_ffi_cppflags,
     compiler_root = self.compiler_root,
     compiler_root_file = self.compiler_root_file,
-    use_selected_inventory = self.use_selected_inventory,
     target = self.target,
   }
 end
@@ -115,9 +113,6 @@ function ProjectConfig:semantic_identity(): string
     local group = groups[group_index]
     output:write(#group .. ":")
     for index = 1, #group do output:write(#group[index] .. ":" .. group[index]) end
-  end
-  if self.use_selected_inventory ~= nil then
-    output:write(self.use_selected_inventory == true and "selected inventory" or "ordinary lookup")
   end
   if self.target ~= nil then output:write(#self.target .. ":" .. self.target) end
   return content_identity.digest(output:drain())
@@ -152,19 +147,6 @@ local function resolve_config_path(config_file: string, base: string,
     return fail<|string|>(config_file, field .. ": " .. failure.message)
   end
   return resolved
-end
-
---- Resolve a directory alias without changing the lexical configuration path.
-function physical_directory(path: string): string?
-  local metadata? = fs.stat(path)
-  if metadata == nil or metadata.kind ~= "directory" then return nil end
-  return source_text.normalize_absolute_path(fs.realpath(path))
-catch
-  if error is async.OperationError then
-    local failure = error as async.OperationError
-    if failure.name == "ENOENT" or failure.name == "ENOTDIR" then return nil end
-  end
-  raise
 end
 
 local function optional_path(config_file: string, base: string,
@@ -275,7 +257,6 @@ local function normalize_environment(config_file: string?,
                                      compiler_root_file: string?,
                                      project_root: string,
                                      default_binary_root: string,
-                                     selected_inventory_directory: string?,
                                      environment: Environment):
     ProjectConfig
   -- Invalid defaults still belong to the expected configuration pathname,
@@ -327,11 +308,6 @@ local function normalize_environment(config_file: string?,
   local binary_root = optional_path(
     error_path, project_root, raw_binary_root,
     "binary_modules_root", default_binary_root)
-  local use_selected_inventory: boolean? = nil
-  if selected_inventory_directory ~= nil then
-    use_selected_inventory = binary_root == selected_inventory_directory or
-      physical_directory(binary_root) == selected_inventory_directory
-  end
   local include_dirs = normalize_paths(
     error_path, project_root, raw_include_dirs,
     "extra_ffi_include_dirs", {})
@@ -354,7 +330,6 @@ local function normalize_environment(config_file: string?,
     extra_ffi_cppflags = cppflags,
     compiler_root = compiler_root,
     compiler_root_file = compiler_root_file,
-    use_selected_inventory = use_selected_inventory,
     target = normalize_target(error_path, raw_target),
   }
 end
@@ -417,9 +392,7 @@ local function evaluate_local(config_file: string, observe: boolean?):
 end
 
 local function load_or_raise(project_root: string,
-                             installed_binary_modules_root: string,
-                             selected_inventory_directory: string?):
-    ProjectConfig
+                             installed_binary_modules_root: string): ProjectConfig
   local root = absolute_project_root(project_root)
   local default_binary_root = resolve_config_path(
     root, root, installed_binary_modules_root,
@@ -442,8 +415,7 @@ local function load_or_raise(project_root: string,
     compiler_root_file = local_file
   end
   return normalize_environment(
-    actual_config_file, compiler_root_file, root, default_binary_root,
-    selected_inventory_directory, environment)
+    actual_config_file, compiler_root_file, root, default_binary_root, environment)
 end
 
 --- Compiler SDK and analysis target selection, read before a worker exists.
@@ -535,11 +507,8 @@ end
 -- testable.
 --- Evaluate optional titan-config.lua assignments and normalize paths against the project root.
 function load(project_root: string,
-              installed_binary_modules_root: string,
-              selected_inventory_directory: string?):
-    (ProjectConfig?, Error?)
-  return load_or_raise(project_root, installed_binary_modules_root,
-    selected_inventory_directory), nil
+              installed_binary_modules_root: string): (ProjectConfig?, Error?)
+  return load_or_raise(project_root, installed_binary_modules_root), nil
 catch
   if error is async.CancellationReason then raise end
   if error is Error then return nil, error as Error end

@@ -65,25 +65,11 @@ jobs:
           - target: linux-x64
             runs-on: ubuntu-24.04
             os: Linux
-            openssl_mode: system
-            titan_jobs: "2"
-            max_glibc: "2.39"
-          - target: linux-arm64
-            runs-on: ubuntu-24.04-arm
-            os: Linux
-            openssl_mode: system
             titan_jobs: "2"
             max_glibc: "2.39"
           - target: darwin-arm64
             runs-on: macos-15
             os: macOS
-            openssl_mode: bundled
-            titan_jobs: "3"
-            max_glibc: ""
-          - target: darwin-x64
-            runs-on: macos-15-intel
-            os: macOS
-            openssl_mode: bundled
             titan_jobs: "3"
             max_glibc: ""
     defaults:
@@ -94,10 +80,8 @@ jobs:
       CCACHE_DISABLE: "1"
       CI: "true"
       HOMEBREW_NO_AUTO_UPDATE: "1"
-      OPENSSL_MODE: ${{ matrix.openssl_mode }}
       TITAN_MAX_GLIBC_VERSION: ${{ matrix.max_glibc }}
       TITAN_JOBS: ${{ matrix.titan_jobs }}
-      BUILD_PROFILE: production
       TITAN_BUILD_PROFILE: production
       TITAN_ROCK_VERSION: ${{ needs.validate-version.outputs.titan_rock_version }}
       TITAN_BROWSER_ROCK_VERSION: ${{ needs.validate-version.outputs.titan_browser_rock_version }}
@@ -149,12 +133,40 @@ jobs:
             pkg-config \
             unzip
 
-      - name: Install macOS native build tools
+      # The Titan source rock builds its LLVM and Clang query workers against
+      # LLVM 23; the packaged query worker uses the host's LLVM/Clang 23.
+      - name: Install Linux LLVM/Clang 23 and LLD
+        if: matrix.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends gnupg lsb-release ninja-build zlib1g-dev
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-23 lld-23 llvm-23 llvm-23-dev libclang-23-dev libclang-cpp23-dev libclang-rt-23-dev
+          for tool in clang clang++ ld.lld llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-dwarfdump llvm-config; do
+            sudo ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"
+          done
+          clang --version
+
+      - name: Install macOS native build tools, LLVM 23, LLD and OpenSSL 3
         if: matrix.os == 'macOS'
         run: |
-          brew install make cmake readline pkgconf
+          brew install make cmake ninja readline pkgconf llvm lld openssl@3
+          llvm_prefix="$(brew --prefix llvm)"
+          ssl_prefix="$(brew --prefix openssl@3)"
           echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          echo "TITAN_CLANG=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
+          echo "TITAN_AR=$llvm_prefix/bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$ssl_prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
           echo "TMPDIR=$(mktemp -d /private/tmp/vscode-titan.XXXXXX)" >> "$GITHUB_ENV"
+          "$llvm_prefix/bin/clang" --version
 
       - name: Identify the LuaRocks Titan SDK cache
         id: compiler-identity
@@ -176,7 +188,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: vscode-titan/.titan-production
-          key: titan-sdk-v13-${{ matrix.runs-on }}-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-${{ env.OPENSSL_MODE }}-${{ env.LUA_RELEASE }}-${{ env.LUAROCKS_VERSION }}-${{ steps.compiler-identity.outputs.titan_rock_version }}-${{ steps.compiler-identity.outputs.titan_browser_rock_version }}-${{ steps.compiler-identity.outputs.toolchain }}-${{ hashFiles('vscode-titan/scripts/ci-titan-sdk.sh', 'vscode-titan/scripts/compiler-rocks.mjs') }}
+          key: titan-sdk-v14-${{ matrix.runs-on }}-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-${{ env.LUA_RELEASE }}-${{ env.LUAROCKS_VERSION }}-${{ steps.compiler-identity.outputs.titan_rock_version }}-${{ steps.compiler-identity.outputs.titan_browser_rock_version }}-${{ steps.compiler-identity.outputs.toolchain }}-${{ hashFiles('vscode-titan/scripts/ci-titan-sdk.sh', 'vscode-titan/scripts/bundled-rocks.mjs') }}
 
       - name: Install the production Titan and titan-browser SDK from LuaRocks
         if: steps.compiler-cache.outputs.cache-hit != 'true'
@@ -201,7 +213,6 @@ jobs:
 
       - name: Inspect packaged VSIX and standalone server
         env:
-          TITAN_LS_TEST_BROWSER_LIVE: "1"
           VSIX_TARGET: ${{ matrix.target }}
         run: |
           make -j1 inspect-vsix inspect-server plugin-validate install-server-test \
@@ -228,9 +239,7 @@ jobs:
     env:
       CCACHE_DISABLE: "1"
       CI: "true"
-      OPENSSL_MODE: bundled
       TITAN_JOBS: "4"
-      BUILD_PROFILE: production
       TITAN_BUILD_PROFILE: production
       TITAN_ROCK_VERSION: ${{ needs.validate-version.outputs.titan_rock_version }}
       TITAN_BROWSER_ROCK_VERSION: ${{ needs.validate-version.outputs.titan_browser_rock_version }}
@@ -274,16 +283,17 @@ jobs:
           location: C:/titan-msys2
           path-type: inherit
           cache: true
+          update: true
           install: >-
-            git make perl curl tar unzip jq
+            git make diffutils perl curl tar unzip zip jq
             mingw-w64-clang-x86_64-clang
-            mingw-w64-clang-x86_64-clang-tools-extra
+            mingw-w64-clang-x86_64-lld
             mingw-w64-clang-x86_64-llvm
             mingw-w64-clang-x86_64-make
             mingw-w64-clang-x86_64-cmake
             mingw-w64-clang-x86_64-ninja
             mingw-w64-clang-x86_64-openssl
-            mingw-w64-clang-x86_64-python
+            mingw-w64-clang-x86_64-pkgconf
 
       - name: Stage the checkout on local NTFS
         shell: msys2 {0}
@@ -328,7 +338,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: C:/titan-sdk-production
-          key: titan-sdk-v13-windows-2025-vs2026-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-${{ env.OPENSSL_MODE }}-${{ env.LUA_RELEASE }}-${{ env.LUAROCKS_VERSION }}-${{ steps.compiler-identity.outputs.titan_rock_version }}-${{ steps.compiler-identity.outputs.titan_browser_rock_version }}-${{ steps.compiler-identity.outputs.toolchain }}-${{ hashFiles('scripts/ci-titan-sdk.sh', 'scripts/compiler-rocks.mjs') }}
+          key: titan-sdk-v14-windows-2025-vs2026-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-${{ env.LUA_RELEASE }}-${{ env.LUAROCKS_VERSION }}-${{ steps.compiler-identity.outputs.titan_rock_version }}-${{ steps.compiler-identity.outputs.titan_browser_rock_version }}-${{ steps.compiler-identity.outputs.toolchain }}-${{ hashFiles('scripts/ci-titan-sdk.sh', 'scripts/bundled-rocks.mjs') }}
 
       - name: Install the production Titan and titan-browser SDK from LuaRocks
         if: steps.compiler-cache.outputs.cache-hit != 'true'
@@ -350,12 +360,8 @@ jobs:
         run: npm ci
 
       - name: Build and inspect the production Windows VSIX
-        env:
-          TITAN_LS_TEST_BROWSER_LIVE: "1"
         run: |
-          $tools = @('--clang', "$env:CLANG64_BIN/clang.exe", '--ar', "$env:CLANG64_BIN/llvm-ar.exe",
-            '--ranlib', "$env:CLANG64_BIN/llvm-ranlib.exe", '--build-profile', 'production')
-          node scripts/build-windows.mjs package @tools
+          node scripts/build-windows.mjs package --clang "$env:CLANG64_BIN/clang.exe"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node scripts/validate-plugin.mjs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -379,7 +385,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download all 5 platform VSIX artifacts
+      - name: Download all 3 platform VSIX artifacts
         uses: actions/download-artifact@v8
         with:
           pattern: vsix-*
@@ -392,8 +398,6 @@ jobs:
           cd release-assets
           expected=(
             titan-darwin-arm64.vsix
-            titan-darwin-x64.vsix
-            titan-linux-arm64.vsix
             titan-linux-x64.vsix
             titan-win32-x64.vsix
           )
@@ -430,8 +434,6 @@ jobs:
           tag="$RELEASE_TAG"
           files=(
             release-assets/titan-darwin-arm64.vsix
-            release-assets/titan-darwin-x64.vsix
-            release-assets/titan-linux-arm64.vsix
             release-assets/titan-linux-x64.vsix
             release-assets/titan-win32-x64.vsix
             release-assets/SHA256SUMS

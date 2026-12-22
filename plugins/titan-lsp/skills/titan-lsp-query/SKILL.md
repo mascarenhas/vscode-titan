@@ -11,19 +11,22 @@ Use the deterministic client at
 performs one query, shuts the server down, and writes one JSON object to stdout.
 Server and client diagnostics remain on stderr.
 
-The standalone server defaults to `./?.lua` and `./?.so`; the skill does not
-carry compiler modules. Unless matching modules are deliberately present in
-the project root, pass complete Lua 5.5 module trees from the same Titan build
-in the query process environment, for example:
+The server loads the Titan compiler and standard library from an installed
+Titan `0.7` SDK, and its TypeScript bindings generator from that SDK's Lua
+trees; the skill carries neither. Name the SDK in the query process
+environment, for example:
 
 ```sh
+export TITAN_ROOT='/opt/titan'
+export TITAN_PATH_0_7='/opt/titan/lib/titan/0.7'
 export TITAN_LS_LUA_PATH='/opt/titan/share/lua/5.5/?.lua;/opt/titan/share/lua/5.5/?/init.lua'
 export TITAN_LS_LUA_CPATH='/opt/titan/lib/lua/5.5/?.so'
 ```
 
-Use the actual compatible installation prefix; do not append `;;` or rely on
-ambient `LUA_PATH` and `LUA_CPATH` expansion. Keep these variables in the
-environment used for every query command.
+Use the actual installation prefix; do not append `;;` or rely on ambient
+`LUA_PATH` and `LUA_CPATH` expansion. Keep these variables in the
+environment used for every query command. C imports also need LLVM/Clang 23 on
+`PATH` or in `TITAN_CLANG`.
 
 Run it with an absolute project root and a project `.titan` file:
 
@@ -52,10 +55,9 @@ Titan V1 semantics always come from disk. Ask the user to save relevant files
 before querying. Treat a returned rename edit as a preview; apply it only in a
 separate, explicitly authorized source-editing step.
 
-One server executable serves every SDK: a root's `compiler_root` selects the
-prefix its worker loads, and an SDK whose compiler needs a support function this
-server build lacks fails that root with a clear error, fixed by a server built
-from a matching SDK. Loading a selected SDK executes its code, so export
+One server executable serves every Titan `0.7` SDK: a root's `compiler_root`
+selects the prefix whose providers its worker loads, and an incomplete SDK
+fails that root with a clear error. Loading a selected SDK executes its code, so export
 `TITAN_LS_TRUSTED_ROOTS` (an OS path list) when the queried slice sets
 `compiler_root`: this client sends no `initializationOptions`, and an untrusted
 selection is refused rather than replaced by another SDK.
@@ -65,15 +67,7 @@ each query; never reuse positions computed against an earlier revision of the
 file. Foreign type metadata can contribute hover information, but FFI definition
 navigation remains outside V1's scope.
 
-A warm workspace can serve saved SQL facts before background compiler-manifest
-restoration finishes. Query readiness does not measure complete restoration;
-use the repository's startup benchmark for cold/warm analysis regressions.
-
-The native server defaults its C probe prefix to `<workspace>/.titan-ls`, the
-SQLite directory. A nonempty inherited `TITAN_PREFIX` overrides only the probe
-prefix, and then a router session gives each root its own
-`<TITAN_PREFIX>/roots/<digest>` namespace, because probe results depend on that
-root's SDK headers and flags. The VS Code extension uses the same default; it
-does not supply a workspace-storage prefix. Preserve an explicit override when
-reproducing a query, and use a fresh override only for a deliberately isolated
+The server keeps each root's SQLite index under `<workspace>/.titan-ls` and
+memoizes C-header query answers only in memory; `TITAN_PREFIX` has no effect on
+it. Use a fresh copy of the workspace only for a deliberately isolated
 measurement.
