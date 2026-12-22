@@ -167,7 +167,7 @@ NODE
 
 identify() {
   local profile prefix source_dir wasi_root binaryen_root identity temp_dir
-  local resolved titan_version titan_rock_version titan_browser_rock_version workspace_root
+  local resolved titan_version titan_rock_version titan_browser_rock_version workspace_root exe=""
 
   profile=${TITAN_BUILD_PROFILE:-validation}
   if [[ "$profile" != validation && "$profile" != production ]]; then
@@ -185,6 +185,7 @@ identify() {
     source_dir="C:/titan-src"
     wasi_root="C:/titan-wasi-sdk"
     binaryen_root="C:/titan-binaryen"
+    exe=.exe
     GITHUB_ENV=$(cygpath -u "$GITHUB_ENV")
     GITHUB_OUTPUT=$(cygpath -u "$GITHUB_OUTPUT")
   else
@@ -206,7 +207,8 @@ identify() {
     "TITAN_PREFIX=$prefix" \
     "TITAN_SDK_SOURCES=$source_dir" \
     "WASI_SDK_PATH=$wasi_root" \
-    "BINARYEN_ROOT=$binaryen_root" >> "$GITHUB_ENV"
+    "BINARYEN_ROOT=$binaryen_root" \
+    "WASM_OPT=$binaryen_root/bin/wasm-opt$exe" >> "$GITHUB_ENV"
 
   printf '%s\n' \
     "titan_version=$titan_version" \
@@ -529,8 +531,8 @@ verify_sdk() {
     exe=.exe
     suffix=dll
     local ssl_dll crypto_dll
-    ssl_dll=$(llvm-dlltool --identify-strict -I "$prefix_shell/lib/libssl.dll.a" | tr -d '\r')
-    crypto_dll=$(llvm-dlltool --identify-strict -I "$prefix_shell/lib/libcrypto.dll.a" | tr -d '\r')
+    ssl_dll=$(llvm-dlltool --identify-strict -I "$library/lib/libssl.dll.a" | tr -d '\r')
+    crypto_dll=$(llvm-dlltool --identify-strict -I "$library/lib/libcrypto.dll.a" | tr -d '\r')
     case "$ssl_dll:$crypto_dll" in
       libssl-4-x64.dll:libcrypto-4-x64.dll|libssl-3-x64.dll:libcrypto-3-x64.dll) ;;
       *) echo "unexpected Windows OpenSSL DLL pair: $ssl_dll / $crypto_dll" >&2; exit 1 ;;

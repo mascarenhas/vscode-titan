@@ -123,11 +123,11 @@ test("Windows package inspection requires the installed titan rock's notices", a
     ["extension.vsixmanifest", '<Identity TargetPlatform="win32-x64"/>'],
     ...packageImages.map((name) => [`extension/${name}`, ""])
   ]));
-  const dlltoolRun = (_cmd, args) => ({
-    status: 0,
-    stdout: `${args[2].endsWith("libssl.dll.a") ? "libssl-4-x64.dll" : "libcrypto-4-x64.dll"}\n`,
-    stderr: ""
-  });
+  const dlltoolRun = (_cmd, args) => {
+    const family = path.basename(args[2], ".dll.a");
+    assert.equal(args[2], path.join(sdk, "lib", "titan", "0.7", "lib", `${family}.dll.a`));
+    return { status: 0, stdout: `${family}-4-x64.dll\n`, stderr: "" };
+  };
   await assert.rejects(
     inspectPackage(vsix, sdk, path.join(root, "llvm-readobj.exe"), root, { dlltoolRun }),
     /cannot find the installed titan rock/

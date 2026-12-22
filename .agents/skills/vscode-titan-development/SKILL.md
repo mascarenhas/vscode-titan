@@ -191,7 +191,7 @@ and browser semantics on every run. Key the SDK cache on resolved LuaRocks
 versions, profile, OpenSSL mode, browser tool digests, platform toolchain, and
 absolute prefix. Select the SDK with `TITAN_PREFIX`. PR/push CI builds
 disposable packages for inspection and uploads no VSIX or server artifacts;
-`.github/workflows/release.yml` builds and publishes 5-platform `production`
+`.github/workflows/release.yml` builds and publishes 3-platform `production`
 VSIXs plus `SHA256SUMS` on `v*` tags.
 Unix native tests compile once and run in two shards. Maintain the module
 inventory in `scripts/run-server-tests.mjs` when adding a test owner, and

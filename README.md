@@ -3,7 +3,7 @@
 This repository provides the VS Code extension and the standalone stdio
 language server for the
 [Titan programming language](https://github.com/mascarenhas/titan). The server
-is written in Titan (~29,600 lines) and speaks standard `Content-Length`-framed
+is written in Titan (~30,000 lines) and speaks standard `Content-Length`-framed
 JSON-RPC over stdio. A bundled, skills-only Codex plugin queries the same
 executable; see [Codex Plugin and Query Client](docs/codex.md).
 
@@ -21,10 +21,10 @@ bundle; on macOS the bundled standard-library provider also uses Homebrew's
 
 Download the prebuilt platform VSIX (and `SHA256SUMS`) for your system from the
 [latest GitHub Release](https://github.com/mascarenhas/vscode-titan/releases/latest)
-(version `0.2.0` bundles Titan `0.7.0` and ships `titan-linux-x64.vsix`, `titan-linux-arm64.vsix`,
-`titan-darwin-arm64.vsix`, `titan-darwin-x64.vsix`, `titan-win32-x64.vsix`, and
-`SHA256SUMS`), verify its checksum, install it, and open any trusted workspace
-folder containing `.titan` files:
+(version `0.2.0` bundles Titan `0.7.0` and ships `titan-linux-x64.vsix`,
+`titan-darwin-arm64.vsix`, `titan-win32-x64.vsix`, and `SHA256SUMS`), verify its
+checksum, install it, and open any trusted workspace folder containing `.titan`
+files:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
@@ -130,8 +130,8 @@ packaging, linkage checks, and plugin validation—with `make verify` (or
 Pull requests and pushes to `main` run native, Extension Host, and packaging
 checks on GitHub-hosted Linux x64, Apple Silicon macOS, and Windows x64,
 provisioning `titan` and `titan-browser` from LuaRocks. Version tags (`v*`)
-build and publish `production` VSIXs for all five platforms (`linux-x64`,
-`linux-arm64`, `darwin-arm64`, `darwin-x64`, and `win32-x64`) plus `SHA256SUMS`
+build and publish `production` VSIXs for all three platforms (`linux-x64`,
+`darwin-arm64`, and `win32-x64`) plus `SHA256SUMS`
 via [`.github/workflows/release.yml`](.github/workflows/release.yml). See
 [Continuous integration](docs/native-build.md#continuous-integration) for each
 platform's verification commands.

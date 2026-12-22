@@ -42,17 +42,18 @@ local function diagnostic_kind(stage: diagnostic.Stage): DiagnosticKind
   end
 end
 
-local function convert_issue(issue: diagnostic.Issue, files: SavedFiles, root: string): Diagnostic
+-- `owner` is the module the problem stops. A project file answers for itself.
+local function convert_issue(issue: diagnostic.Issue, files: SavedFiles, owner: string): Diagnostic
   case issue.reason
   when located(item) then
     const file = item.span.file
     return Diagnostic(diagnostic_kind(issue.stage), item.message,
-      files:location(file, item.span.first), files.modules[file.canonical_path] or root)
+      files:location(file, item.span.first), files.modules[file.canonical_path] or owner)
   when external(path, _, message) then
     local text = message
     if path then text = path .. ": " .. message end
-    return Diagnostic(diagnostic_kind(issue.stage), text, nil, root)
-  else return Diagnostic(DiagnosticKind.compiler(), "unrecognized compiler diagnostic", nil, root)
+    return Diagnostic(diagnostic_kind(issue.stage), text, nil, owner)
+  else return Diagnostic(DiagnosticKind.compiler(), "unrecognized compiler diagnostic", nil, owner)
   end
 end
 
@@ -241,7 +242,8 @@ end
 
 -- Drop every entry this project no longer supports. An importer whose own
 -- bytes are unchanged keeps its entry: the project graph marks it dirty when
--- an interface it uses changed.
+-- an interface it uses changed. An external that failed is tried again, since
+-- the cause can lie outside its own files.
 local function Compiler:expire(projects: {string: ProjectModule}, recheck: {string})
   for index = 1, #recheck do self.modules[recheck[index]] = nil end
   const expired: {string} = {}
@@ -249,22 +251,21 @@ local function Compiler:expire(projects: {string: ProjectModule}, recheck: {stri
     const project? = projects[name]
     if project then
       if not entry:current(project) then expired[#expired + 1] = name end
-    elseif entry.location == nil then expired[#expired + 1] = name end
+    elseif entry.location == nil or entry:public_view() == nil then expired[#expired + 1] = name end
   end
   for index = 1, #expired do self.modules[expired[index]] = nil end
 end
 
 -- Check `recheck`, and whatever the `report` modules need that is not here,
--- then convert the reported modules and every external one.
+-- then convert the reported modules and the externals they depend on.
 local function Compiler:run(project_modules: {ProjectModule}, recheck: {string}, report: {string},
                             progress_listener: ProgressListener?): Analysis
   const permit = compiler_scheduler.acquire()
   defer permit:release()
-  const root = report[1]
   const overlays, files, projects = project_files(project_modules)
   self.queries:begin()
-  if self:externals_moved() then self:forget() end
   self:expire(projects, recheck)
+  if self:externals_moved() then self:forget() end
   const counts: {string: integer} = {}
   local total = 0
   for index = 1, #report do
@@ -275,38 +276,49 @@ local function Compiler:run(project_modules: {ProjectModule}, recheck: {string},
     end
   end
   const checking = Checking(self, projects, overlays as const {analysis.Overlay},
-    Progress(progress_listener, counts, total, 0), {}, {})
+    Progress(progress_listener, counts, total, 0), {}, {}, {})
   -- One resolver job reads each provider once, so a cold start uses it alone.
   if #recheck > 1 and #recheck == #project_modules then checking:load(recheck) end
   const modules: {ModuleSnapshot} = {}
-  const issues = checking.issues
+  const diagnostics: {Diagnostic} = {}
+  const attribute = function (issues: const {diagnostic.Issue}, owner: string)
+    for index = 1, #issues do diagnostics[#diagnostics + 1] = convert_issue(issues[index], files, owner) end
+  end
   const catalogs = Catalogs(self.modules, {}, {}, {})
   for index = 1, #report do
     const project? = projects[report[index]]
     if project then
       checking:project(project)
-      const entry = self.modules[project.module_name]
+      const name = project.module_name
+      const entry = self.modules[name]
       if entry.module then
         modules[#modules + 1] = project_snapshot(entry, entry.module, files, catalogs)
-        for issue = 1, #entry.module.result.issues do issues[#issues + 1] = entry.module.result.issues[issue] end
+        attribute(entry.module.result.issues, name)
       else modules[#modules + 1] = failed_snapshot(project) end
+      const imported = checking:imported({name}, false)
+      for import_index = 1, #imported do
+        if not projects[imported[import_index]] then attribute(checking:external_issues(imported[import_index]), name) end
+      end
     end
   end
+  for index = 1, #checking.problems do
+    diagnostics[#diagnostics + 1] = convert_issue(checking.problems[index].issue, files, checking.problems[index].owner)
+  end
   const observations: {BinaryProviderObservation} = {}
-  for name, entry in iteration.pairs(self.modules) do
-    if entry.location then
+  const reached = checking:imported(report, true)
+  for index = 1, #reached do
+    const name = reached[index]
+    const entry? = self.modules[name]
+    if entry and entry.location then
       if entry.module then
         const names = source_names(entry.module.syntax, files)
         modules[#modules + 1] = source_snapshot(entry, entry.module, Provenance.external_source(names[1], names), files)
-        for issue = 1, #entry.module.result.issues do issues[#issues + 1] = entry.module.result.issues[issue] end
       elseif entry.provider then
         modules[#modules + 1], observations[#observations + 1] = self:provider_snapshot(name, entry, entry.provider)
       end
     end
   end
-  const diagnostics: {Diagnostic} = {}
-  for index = 1, #issues do diagnostics[index] = convert_issue(issues[index], files, root) end
-  return Analysis(root, diagnostics, modules, observations)
+  return Analysis(report[1], diagnostics, modules, observations)
 end
 
 --- Check the dirty modules of a saved project. The others supply sources to

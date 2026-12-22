@@ -16,14 +16,13 @@ bundled standard-library provider also links Homebrew's `openssl@3`.
 
 Download the prebuilt VSIX for your platform and `SHA256SUMS` from the
 [latest GitHub Release](https://github.com/mascarenhas/vscode-titan/releases/latest)
-(starting with `0.1.0`):
+(Titan `0.7` has no Linux arm64 or Intel Mac version, so `0.1.3` is the last
+release for those):
 
 | Platform | VSIX asset |
 | --- | --- |
 | Linux x64 | `titan-linux-x64.vsix` |
-| Linux arm64 | `titan-linux-arm64.vsix` |
 | macOS Apple Silicon | `titan-darwin-arm64.vsix` |
-| macOS Intel | `titan-darwin-x64.vsix` |
 | Windows x64 | `titan-win32-x64.vsix` |
 
 Verify the downloaded file against `SHA256SUMS` and install it from the command
@@ -41,9 +40,8 @@ make package
 make install-vsix
 ```
 
-Packages are target-specific (`linux-x64`, `linux-arm64`, `darwin-arm64`,
-`darwin-x64`, and `win32-x64`; local Linux `linux-armhf` builds are also
-supported by `Makefile`; see [Windows](#windows) and
+Packages are target-specific (`linux-x64`, `darwin-arm64`, and `win32-x64`; see
+[Windows](#windows) and
 [Windows builds](native-build.md#experimental-windows-build)).
 Packaging inputs, glibc baselines, and bundled-library notices are covered in
 [concurrent builds and packaging](native-build.md#concurrent-builds-and-packaging).

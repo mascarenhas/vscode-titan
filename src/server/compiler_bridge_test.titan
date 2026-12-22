@@ -461,6 +461,119 @@ function test_compiler_bridge_follows_an_external_source(_: test.Context)
   end)
 end
 
+local function owned_by(analysis: bridge.Analysis, owner: string): integer
+  local count = 0
+  for index = 1, #analysis.diagnostics do
+    if analysis.diagnostics[index].owner_module == owner then count = count + 1 end
+  end
+  return count
+end
+
+function test_compiler_bridge_blames_a_broken_external_on_its_importers(_: test.Context)
+  with_compiler(function (root: string, compiler: bridge.Compiler)
+    fs.mkdir(root .. "/project")
+    fs.mkdir(root .. "/vendor")
+    const external = root .. "/vendor/broken.titan"
+    const configure = function ()
+      -- A configuration change forgets every checked module, as a cold start does.
+      compiler:configure(bridge.CompilerConfiguration())
+      compiler:configure(bridge.CompilerConfiguration({root .. "/project", root .. "/vendor"}, nil, nil, nil))
+    end
+    const clean = module("a_clean", root .. "/project/a_clean.titan", "function one(): integer return 1 end\n")
+    const importing = "local broken = import \"broken\"\nfunction two(): integer return broken.value() end\n"
+    const direct = module("m_app", root .. "/project/m_app.titan", importing)
+    const other = module("n_app", root .. "/project/n_app.titan", importing)
+    const indirect = module("z_app", root .. "/project/z_app.titan",
+      "local app = import \"m_app\"\nfunction three(): integer return app.two() end\n")
+    const faults = {"function value(): integer return \"wrong\" end\n", "function value(\n"}
+    for fault = 1, #faults do
+      fs.write_file(external, faults[fault])
+      configure()
+      const projects = {clean, direct, other, indirect}
+      const cold = compiler:analyze_incremental(projects, {"a_clean", "m_app", "n_app", "z_app"}, nil)
+      test.assert(owned_by(cold, "a_clean") == 0 and analyzed(cold, "a_clean").manifest ~= nil,
+        "a cold start blamed a broken external on a module that does not import it")
+      test.assert(owned_by(cold, "m_app") == 2 and owned_by(cold, "n_app") == 2,
+        "an importer lost its own problem or the external's")
+      test.assert(owned_by(cold, "z_app") == 1, "an indirect importer repeated the external's problem")
+
+      const repaired = module("m_app", root .. "/project/m_app.titan", "function two(): integer return 2 end\n")
+      const without = compiler:analyze_incremental({clean, repaired, other, indirect}, {"m_app"}, nil)
+      test.assert(#without.diagnostics == 0 and analyzed(without, "m_app").manifest ~= nil,
+        "a module stayed broken after it dropped the import")
+      test.assert(without:find_module("broken") == nil, "an analysis reported an external it does not reach")
+      const edited = module("a_clean", root .. "/project/a_clean.titan", "function one(): integer return 11 end\n")
+      const sibling = compiler:analyze_incremental({edited, repaired, other, indirect}, {"a_clean"}, nil)
+      test.assert(#sibling.diagnostics == 0 and #sibling.modules == 1,
+        "an unrelated edit inherited the external's problem")
+    end
+  end)
+end
+
+function test_compiler_bridge_counts_a_syntax_error_once(_: test.Context)
+  with_compiler(function (root: string, compiler: bridge.Compiler)
+    const broken = module("broken", root .. "/broken.titan", "function one(\n")
+    const importer = module("importer", root .. "/importer.titan", "local broken = import \"broken\"\n")
+    fs.write_file(root .. "/broken.titan", "function one(\n")
+    fs.write_file(root .. "/importer.titan", "local broken = import \"broken\"\n")
+    const analysis = compiler:analyze_incremental({importer, broken}, {"importer", "broken"}, nil)
+    test.assert(owned_by(analysis, "broken") == 1 and owned_by(analysis, "importer") == 1,
+      "a cold start repeated or misplaced a syntax error")
+  end)
+end
+
+function test_compiler_bridge_watches_the_headers_of_a_refused_question(_: test.Context)
+  with_compiler(function (root: string, compiler: bridge.Compiler)
+    const app = module("app", root .. "/app.titan",
+      "foreign import \"outer.h\"\nfunction value(): integer return ffi.inner_value() end\n")
+    const watched = function (): {string: string}
+      const analysis = compiler:analyze_incremental({app}, {"app"}, nil)
+      test.assert(#analysis.diagnostics == 1, "a broken header was not reported once")
+      const found: {string: string} = {}
+      const headers = analyzed(analysis, "app").c_header_dependencies
+      for index = 1, #headers do found[headers[index].path] = headers[index].kind:name() end
+      return found
+    end
+    const outer, inner = root .. "/outer.h", root .. "/inner.h"
+    test.assert(watched()[outer] == "search", "nothing waits for a missing header to appear")
+    fs.write_file(outer, "/* inner */\n#  include \"inner.h\"\n#include <stdio.h>\n")
+    fs.write_file(inner, "int inner_value(void) int;\n")
+    const both = watched()
+    test.assert(both[outer] == "file" and both[inner] == "file",
+      "a header that Clang rejects, or one that includes it, is not watched")
+    fs.write_file(inner, "int inner_value(void);\n")
+    test.assert(#compiler:analyze_incremental({app}, {"app"}, nil).diagnostics == 0,
+      "a repaired header was still rejected")
+  end)
+end
+
+function test_compiler_bridge_rechecks_an_external_after_its_header_changes(_: test.Context)
+  with_compiler(function (root: string, compiler: bridge.Compiler)
+    fs.mkdir(root .. "/project")
+    fs.mkdir(root .. "/vendor")
+    const header = root .. "/vendor/vendor.h"
+    compiler:configure(bridge.CompilerConfiguration({root .. "/project", root .. "/vendor"}, nil, nil, nil))
+    fs.write_file(root .. "/vendor/native.titan",
+      "foreign import \"vendor.h\"\nfunction get(): integer return ffi.vendor_get() end\n")
+    const app = module("app", root .. "/project/app.titan",
+      "local native = import \"native\"\nfunction value(): integer return native.get() end\n")
+    const check = function (): bridge.Analysis return compiler:analyze_incremental({app}, {"app"}, nil) end
+    fs.write_file(header, "int vendor_get(void);\n")
+    const first = check()
+    test.assert(#first.diagnostics == 0 and #analyzed(first, "native").c_header_dependencies > 0,
+      "an external source did not report the header it reads")
+    -- The .titan file stays as it was.
+    fs.write_file(header, "const char *vendor_get(void);\n")
+    const changed = check()
+    test.assert(owned_by(changed, "app") == 2 and analyzed(changed, "app").manifest == nil,
+      "an external source kept what its header declared before")
+    fs.unlink(header)
+    test.assert(owned_by(check(), "app") > 0, "an external source survived the loss of its header")
+    fs.write_file(header, "int vendor_get(void);\n")
+    test.assert(#check().diagnostics == 0, "an external source stayed broken after its header came back")
+  end)
+end
+
 function test_compiler_bridge_checks_an_edit_without_saving_it(_: test.Context)
   with_compiler(function (root: string, compiler: bridge.Compiler)
     local path = root .. "/app.titan"

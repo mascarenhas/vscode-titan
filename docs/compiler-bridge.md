@@ -41,12 +41,14 @@ The router starts each worker with `TITAN_ROOT` set to the selected SDK and `TIT
 
 `Compiler.modules` maps each module name to a `ModuleEntry`: its syntax and check result, or the compiled provider elected for it. An analysis rechecks the dirty modules and reuses the rest.
 
-1. `Compiler:externals_moved` locates every module outside the project again. If one would now come from other files, or its files changed, the whole table is dropped.
-2. `Compiler:expire` drops the dirty modules, modules whose bytes differ and modules that left the project.
+1. `Compiler:expire` drops the dirty modules, modules whose bytes differ, modules that left the project and external modules that failed last time.
+2. `Compiler:externals_moved` locates every module outside the project again. If one would now come from other files, or its files or the C headers it reads changed, the whole table is dropped.
 3. `Checking:project` parses a module, brings its imports into the table, and calls `checker.check` with their interfaces.
 4. An import the table lacks and the project does not declare sends the importer through `resolver.resolve`, which elects sources and providers for everything it reaches.
 
 A cold start goes straight to the resolver with every project module, so each provider is read once.
+
+An analysis reports the modules it checked and the external modules they reach through imports. An error inside an external source is reported once for each project module that imports it, directly or through other externals. A project module that gets there only through another project module reports that import instead. A module that doesn't reach the broken one is unaffected.
 
 A module's check sees only its dependencies' interfaces. The project graph decides which importers become dirty when an interface changes, as [Chapter 4](sqlite-backend-storage.md) describes; the bridge does not repeat that decision.
 
@@ -116,6 +118,8 @@ Every bridge entry point takes the permit and releases it with `defer`.
 `Queries` implements the compiler's `cmodel.Queries` interface over the SDK's Clang worker. It remembers each answer under the full C environment and the questions asked: headers in order, defines, include roots and the module. An answer also lists the files Clang looked for. `observed_headers` records each one, as a `file` dependency with a digest of its bytes or as a `search` dependency that must stay absent.
 
 A remembered answer is used only while every recorded dependency still has the same identity. Header bytes are always hashed again. An edit can keep both size and modification time, and `fs.Stat` reports no change time that would reveal it. `HeaderValidation` hashes each header at most once per pass.
+
+Clang names no files when it refuses a question, for example because a header is missing or has a syntax error. `Queries:watched` then follows the `#include` lines from the module's own headers through the header text, so that repairing any of them rechecks the module. It doesn't evaluate `#if`, and it doesn't look in the system's include directories.
 
 Each query emits a `compiler.c_query` debug event with the module, the number of questions, whether the answer was remembered, and `wall_ms`.
 

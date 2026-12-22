@@ -197,11 +197,10 @@ version tag pushes (`v*`, asserting the tag matches `package.json` and
 `package-lock.json`) and manual dispatch (`workflow_dispatch`). It resolves one
 `titan`/`titan-browser` pair for all targets, provisions a separate
 `production` Titan SDK on each platform, builds and inspects VSIXs across all
-five targets (`linux-x64` on `ubuntu-24.04` and `linux-arm64` on
-`ubuntu-24.04-arm`, both with `TITAN_MAX_GLIBC_VERSION=2.39`, `darwin-arm64` on
-`macos-15`, `darwin-x64` on `macos-15-intel`, and `win32-x64` on
+three hosts Titan `0.7` supports (`linux-x64` on `ubuntu-24.04` with
+`TITAN_MAX_GLIBC_VERSION=2.39`, `darwin-arm64` on `macos-15`, and `win32-x64` on
 `windows-2025-vs2026`), and runs a final `publish` job (`permissions: contents:
-write`) that verifies the exact 5-VSIX inventory, generates `SHA256SUMS`,
+write`) that verifies the exact 3-VSIX inventory, generates `SHA256SUMS`,
 uploads the bundle artifact, and creates or updates the GitHub Release on tag
 pushes.
 

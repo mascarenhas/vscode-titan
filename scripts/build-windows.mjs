@@ -31,7 +31,7 @@ export async function resolveWindowsRuntimeDlls(sdk, {
   assert(dlltool, "llvm-dlltool executable path is required to identify Windows OpenSSL DLLs");
   const identified = [];
   for (const family of ["libssl", "libcrypto"]) {
-    const archive = path.join(sdk, "lib", `${family}.dll.a`);
+    const archive = path.join(sdk, "lib", "titan", titanLibrarySeries, "lib", `${family}.dll.a`);
     const result = run(dlltool, ["--identify-strict", "-I", archive]);
     if (result.error) throw result.error;
     assert.equal(result.status, 0, `cannot identify ${archive}: ${result.stderr || result.status}`);

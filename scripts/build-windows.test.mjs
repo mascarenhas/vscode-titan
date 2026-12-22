@@ -111,11 +111,13 @@ test("Windows OpenSSL runtime DLL resolution accepts exact OpenSSL 3/4 pairs and
   for (const name of ["libssl-4-x64.dll", "libcrypto-4-x64.dll", "libssl-3-x64.dll", "libcrypto-3-x64.dll"]) {
     await writeFile(path.join(root, "bin", name), "");
   }
-  const fakeRun = (ssl, crypto) => (_cmd, args) => ({
-    status: 0,
-    stdout: `${args[2].endsWith("libssl.dll.a") ? ssl : crypto}\r\n`,
-    stderr: ""
-  });
+  const libraries = path.join(root, "lib", "titan", "0.7", "lib");
+  const fakeRun = (ssl, crypto) => (_cmd, args) => {
+    const target = { [path.join(libraries, "libssl.dll.a")]: ssl, [path.join(libraries, "libcrypto.dll.a")]: crypto }[args[2]];
+    return target === undefined
+      ? { status: 1, stdout: "", stderr: `no such file: ${args[2]}` }
+      : { status: 0, stdout: `${target}\r\n`, stderr: "" };
+  };
   assert.deepEqual(
     await resolveWindowsRuntimeDlls(root, { dlltool: "llvm-dlltool.exe", run: fakeRun("libssl-4-x64.dll", "libcrypto-4-x64.dll") }),
     ["lua55.dll", "libuv-1.dll", "libllhttp-9.4.dll", "libsqlite3-0.dll", "libssl-4-x64.dll", "libcrypto-4-x64.dll"]

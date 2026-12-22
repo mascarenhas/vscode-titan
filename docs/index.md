@@ -1,6 +1,6 @@
 # Inside `vscode-titan`: Building a Language Server in Titan
 
-`vscode-titan` ships a VS Code extension and a standalone stdio language server for [Titan](https://github.com/mascarenhas/titan), written in Titan itself. The server totals roughly 29,600 lines of production Titan across 46 logical modules (71 `.titan` source files, including five multi-file folder modules), verified by roughly 25,600 lines of native `titan.test` suites alongside a thin TypeScript client in [`src/extension/`](../src/extension/extension.ts).
+`vscode-titan` ships a VS Code extension and a standalone stdio language server for [Titan](https://github.com/mascarenhas/titan), written in Titan itself. The server totals roughly 30,000 lines of production Titan across 46 logical modules (71 `.titan` source files, including five multi-file folder modules), verified by roughly 25,800 lines of native `titan.test` suites alongside a thin TypeScript client in [`src/extension/`](../src/extension/extension.ts).
 
 As a real systems application, the codebase exercises Titan's core abstractions together under production constraints: static nominal types across dynamic JSON boundaries, folder-module encapsulation, `const` value records and read-only array views, exhaustive tagged unions, structural `io` interfaces, cooperative `async` Tasks with deterministic cancellation, SQLite persistence, and C FFI. This guide walks through the server from its process boundary down to incremental storage and unsaved completion, pairing each architectural decision with the Titan code that implements it.
 

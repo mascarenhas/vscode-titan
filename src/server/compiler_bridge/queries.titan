@@ -21,7 +21,7 @@ record Queries
   -- Headers observed per Titan module during the current analysis.
   local observed: {string: {CHeaderDependency}}
   -- The last question about each module, and the last one with an answer.
-  local const asked: {string: Asked}
+  local asked: {string: Asked}
   local const answered: {string: Asked}
   -- Hashes each header at most once per analysis.
   local validation: HeaderValidation
@@ -61,6 +61,22 @@ end
 
 local const MISSING = "missing"
 
+-- A file that disappears after its stat counts as missing, like one that never
+-- was there.
+local function file_identity(path: string): string
+  return content_identity.hex_digest(fs.read_file(path))
+catch
+  if error is async.CancellationReason then raise end
+  return MISSING
+end
+
+local function header_text(path: string): string
+  return fs.read_file(path)
+catch
+  if error is async.CancellationReason then raise end
+  return ""
+end
+
 --- Observe one dependency now. A `file` that disappeared and a `search`
 -- candidate that appeared both change identity. Bytes are always hashed: an
 -- edit can keep size and mtime, and fs.Stat has no change time.
@@ -73,7 +89,7 @@ local function current_dependency(dependency: CHeaderDependency, validation: Hea
     end
     local identity? = validation.identities[dependency.path]
     if identity == nil then
-      identity = content_identity.hex_digest(fs.read_file(dependency.path))
+      identity = file_identity(dependency.path)
       validation.identities[dependency.path] = identity
     end
     return CHeaderDependency(dependency.kind, dependency.path, identity)
@@ -185,11 +201,71 @@ end
 --- Start collecting one analysis's per-module header observations.
 local function Queries:begin()
   self.observed = {}
+  self.asked = {}
   self.validation = header_validation()
 end
 
 local function Queries:headers(module: string): {CHeaderDependency}
   return self.observed[module] or {}
+end
+
+local const MAX_INCLUDED = 512
+
+local const INCLUDE = strings.compile_regex([[\n[ \t]*#[ \t]*include[ \t]*(["<])([^">\n]+)]])
+
+--- The headers a module includes, found from their text.
+local record Included
+  const roots: const {string}
+  const validation: HeaderValidation
+  const seen: {string: boolean}
+  const files: {CHeaderDependency}
+  const absent: {CHeaderDependency}
+end
+
+local function Included:add(spelling: string, quoted: boolean, origin: string)
+  const candidates: {string} = {}
+  if paths.is_absolute(spelling) then candidates[1] = spelling
+  else
+    if quoted then candidates[1] = paths.join(paths.dirname(origin), spelling) end
+    for index = 1, #self.roots do candidates[#candidates + 1] = paths.join(self.roots[index], spelling) end
+  end
+  for index = 1, #candidates do
+    const path = paths.normalize(candidates[index])
+    const metadata? = fs.stat(path)
+    const present = metadata ~= nil and metadata.kind == "file"
+    if not self.seen[path] then
+      self.seen[path] = true
+      const list = present and self.files or self.absent
+      const kind = present and CHeaderDependencyKind.file() or CHeaderDependencyKind.search()
+      list[#list + 1] = current_dependency(CHeaderDependency(kind, path, ""), self.validation)
+    end
+    if present then return end
+  end
+end
+
+--- The headers whose change can alter what checking a module said. Clang names
+-- none when it refuses a question, so those come from the text of the project's
+-- own headers. An include that is switched off only adds one more to watch.
+local function Queries:watched(module: string): {CHeaderDependency}
+  const asked? = self.asked[module]
+  if asked == nil or self.answered[module] == asked then return self:headers(module) end
+  const environment = asked.environment
+  const included = Included(environment.include_roots, self.validation, {}, {}, {})
+  for index = 1, #environment.headers do
+    const header = environment.headers[index]
+    if header.typedef_decl == nil then included:add(header.spelling, header.quoted, header.origin) end
+  end
+  local at = 1
+  while at <= #included.files and at <= MAX_INCLUDED do
+    const path = included.files[at].path
+    for found in INCLUDE:gmatch("\n" .. header_text(path)) do
+      included:add(found:group(2) or "", found:group(1) == "\"", path)
+    end
+    at = at + 1
+  end
+  self:record(module, included.files)
+  self:record(module, included.absent)
+  return self:headers(module)
 end
 
 --- Identify saved header dependencies again, in order.

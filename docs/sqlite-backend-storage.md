@@ -275,7 +275,7 @@ No compiler value is persisted. A syntax tree or checked module belongs to the p
 
 There are two kinds of dependency:
 
-- `file` (`0`): a header Clang read, identified by a digest of its bytes.
+- `file` (`0`): a header Clang read, or one it would have read when it refused a question, identified by a digest of its bytes.
 - `search` (`1`): a path the include search tried, identified by whether something is there. A header that appears earlier in the search path therefore invalidates the module even though no recorded file changed.
 
 `incoming` and `replace` write closures in 16-row packets, which stays under Titan's 200-argument variadic limit.

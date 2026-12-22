@@ -38,6 +38,19 @@ local function ModuleEntry:checked(): checker.CheckedModule?
   return nil
 end
 
+--- The modules this one names in its imports.
+local function ModuleEntry:imported(): {string}
+  const names: {string} = {}
+  if self.module then
+    const edges = edges_of(self.module.syntax)
+    for index = 1, #edges do names[index] = edges[index].name end
+  elseif self.provider then
+    const imports = self.provider.view.imports
+    for index = 1, #imports do names[index] = imports[index].name end
+  end
+  return names
+end
+
 local function ModuleEntry:public_view(): types.InterfaceSnapshot?
   if self.provider then return self.provider.view end
   const checked? = self:checked()
@@ -103,15 +116,18 @@ local function Compiler:entry(module: analysis.Module, name: string, project: bo
   end
   local location: ExternalLocation? = nil
   if not project then location = self:locate_externals({name})[1] end
-  return ModuleEntry(module, nil, manifest, self.queries:headers(name), location)
+  return ModuleEntry(module, nil, manifest, self.queries:watched(name), location)
 end
 
--- An external module's supplier can change without any project edit. Every
--- interface derived from it is then in doubt.
+-- An external module's supplier, or a C header it reads, can change without any
+-- project edit. Every interface derived from it is then in doubt.
 local function Compiler:externals_moved(): boolean
   const names: {string} = {}
   for name, entry in iteration.pairs(self.modules) do
-    if entry.location then names[#names + 1] = name end
+    if entry.location then
+      if not unchanged(entry.headers, self.queries.validation) then return true end
+      names[#names + 1] = name
+    end
   end
   if #names == 0 then return false end
   const current = self:locate_externals(names)
@@ -124,6 +140,12 @@ local function Compiler:externals_moved(): boolean
   return false
 end
 
+--- A problem found outside every checked module, and the project module it stops.
+local record Problem
+  const issue: diagnostic.Issue
+  const owner: string
+end
+
 --- One analysis over the complete project at its given bytes.
 local record Checking
   const compiler: Compiler
@@ -131,17 +153,40 @@ local record Checking
   const overlays: const {analysis.Overlay}
   const observer: Progress
   const open: {string: boolean}
-  -- Problems of no particular checked module.
-  const issues: {diagnostic.Issue}
+  const problems: {Problem}
+  -- Why an external module without an entry has none.
+  const causes: {string: const {diagnostic.Issue}}
+end
+
+local function Checking:report(issues: const {diagnostic.Issue}, owner: string)
+  for index = 1, #issues do self.problems[#self.problems + 1] = Problem(issues[index], owner) end
+end
+
+local function Checking:resolve(names: {string}): diagnostic.Result<|resolver.Graph|>
+  const compiler = self.compiler
+  const disk = resolver.filesystem()
+  return resolver.resolve(disk, compiler.source_roots as const {string}, compiler.pack.spec,
+    analysis.Request(names as const {string}, self.overlays), compiler.queries, Running(),
+    compiler:open_providers(disk), compiler.options, self.observer)
+end
+
+-- A graph lists the problems that belong to none of its modules first.
+local function unattributed(graph: resolver.Graph): const {diagnostic.Issue}
+  local attributed = 0
+  for index = 1, #graph.modules do attributed = attributed + #graph.modules[index].result.issues end
+  const all = graph:diagnostics()
+  const issues: {diagnostic.Issue} = {}
+  for index = 1, #all - attributed do issues[index] = all[index] end
+  return issues as const {diagnostic.Issue}
 end
 
 -- Resolve modules with everything they import, keeping what is already here.
+-- With several modules, a problem of none of them has no owner here: `project`
+-- resolves the importers left without an entry again, and `external_issues`
+-- asks about each broken external.
 local function Checking:load(names: {string})
   const compiler = self.compiler
-  const disk = resolver.filesystem()
-  case resolver.resolve(disk, compiler.source_roots as const {string}, compiler.pack.spec,
-                        analysis.Request(names as const {string}, self.overlays), compiler.queries, Running(),
-                        compiler:open_providers(disk), compiler.options, self.observer)
+  case self:resolve(names)
   when ok(graph) then
     for index = 1, #graph.modules do
       const module = graph.modules[index]
@@ -157,16 +202,66 @@ local function Checking:load(names: {string})
           compiler:locate_externals({binding.name})[1])
       end
     end
-    -- A graph lists its unattributed problems first.
-    local attributed = 0
-    for index = 1, #graph.modules do attributed = attributed + #graph.modules[index].result.issues end
-    const issues = graph:diagnostics()
-    for index = 1, #issues - attributed do self.issues[#self.issues + 1] = issues[index] end
+    if #names == 1 and not compiler.modules[names[1]] then self:report(unattributed(graph), names[1]) end
   when failed(issues) then
-    for index = 1, #issues do self.issues[#self.issues + 1] = issues[index] end
+    if #names == 1 then self:report(issues, names[1]) end
   when cancelled() then raise BridgeError(COMPILER_MODULE, "compiler request was cancelled")
   else raise BridgeError(COMPILER_MODULE, "unrecognized compiler result")
   end
+end
+
+-- What stops an external module from being used. One that is simply absent has
+-- nothing to add to its importer's own problem.
+local function Checking:external_issues(name: string): const {diagnostic.Issue}
+  const entry? = self.compiler.modules[name]
+  if entry then
+    if entry.module then return entry.module.result.issues end
+    return {}
+  end
+  const known? = self.causes[name]
+  if known then return known end
+  const causes: {diagnostic.Issue} = {}
+  local issues: const {diagnostic.Issue} = {}
+  case self:resolve({name})
+  when ok(graph) then issues = unattributed(graph)
+  when failed(reasons) then issues = reasons
+  else raise BridgeError(COMPILER_MODULE, "compiler request was cancelled")
+  end
+  for index = 1, #issues do
+    local absent = false
+    case issues[index].reason
+    when external(_, label) then absent = label == "MissingModule"
+    else
+    end
+    if not absent then causes[#causes + 1] = issues[index] end
+  end
+  self.causes[name] = causes as const {diagnostic.Issue}
+  return self.causes[name]
+end
+
+-- Every module that `roots` import, directly or through others. Without
+-- `through_projects`, another project module answers for its own imports.
+local function Checking:imported(roots: {string}, through_projects: boolean): {string}
+  const found: {string} = {}
+  const seen: {string: boolean} = {}
+  const follow = function (name: string)
+    const entry? = self.compiler.modules[name]
+    if entry == nil then return end
+    const names = entry:imported()
+    for index = 1, #names do
+      if not seen[names[index]] then
+        seen[names[index]] = true
+        found[#found + 1] = names[index]
+      end
+    end
+  end
+  for index = 1, #roots do follow(roots[index]) end
+  local at = 1
+  while at <= #found do
+    if through_projects or not self.projects[found[at]] then follow(found[at]) end
+    at = at + 1
+  end
+  return found
 end
 
 -- `filled` stands in for the file of the same path. The checker recognizes a
@@ -179,8 +274,8 @@ local function Checking:parse(module: ProjectModule, filled: source.SourceFile?)
     if filled and filled.canonical_path == path then file = filled end
     const tree?, problem? = parser.parse(file)
     if problem then
-      self.issues[#self.issues + 1] = diagnostic.Issue(diagnostic.Stage.parse(), diagnostic.Severity.error(),
-        diagnostic.Reason.located(problem))
+      self:report({diagnostic.Issue(diagnostic.Stage.parse(), diagnostic.Severity.error(),
+        diagnostic.Reason.located(problem))}, module.module_name)
     end
     if tree then trees[#trees + 1] = tree end
   end
@@ -188,7 +283,7 @@ local function Checking:parse(module: ProjectModule, filled: source.SourceFile?)
   case checker.assemble(module.module_name, trees as const {syntax.FileSyntax})
   when ok(tree) then return tree
   when failed(issues) then
-    for index = 1, #issues do self.issues[#self.issues + 1] = issues[index] end
+    self:report(issues, module.module_name)
     return nil
   else return nil
   end
