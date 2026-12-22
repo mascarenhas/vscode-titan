@@ -966,7 +966,7 @@ async function testSelectedProviderOverlap() {
   // its own copy to be told apart from the session SDK.
   await assertFarmedFile(sdk, provider);
   await replaceWithCopy(provider);
-  const project = path.join(base, "overlap");
+  const project = path.join(base, "overlap é");
   const projectSource = [
     'local paths = import "titan.path"',
     'local private_paths = import "titan.path.titan"',
@@ -1032,147 +1032,69 @@ async function testSelectedProviderOverlap() {
   }
 }
 
-async function testSelectedProviderAliasRetarget() {
+// binary_modules_root may be a link that is later moved. Each state must take
+// titan.json from where the link leads now, or from the SDK when that place has
+// no provider, both in a running worker and in one that starts from saved facts.
+async function testProviderAliasRetarget() {
   const base = await makeBase("sdk-alias");
   const sdk = path.join(base, "sdk");
   await farmSdk(sdkRoot(), sdk);
-  const sdkProviders = path.join(sdk, NATIVE_PACK);
-  const provider = path.join(sdk, STANDARD_PROVIDER);
+  const fallback = path.join(sdk, STANDARD_PROVIDER);
+  await assertFarmedFile(sdk, fallback);
+  await replaceWithCopy(fallback);
+  const own = path.join(base, "own");
   const empty = path.join(base, "empty");
+  await mkdir(own);
   await mkdir(empty);
+  const ownProvider = path.join(own, path.basename(STANDARD_PROVIDER));
+  await copyFile(fallback, ownProvider);
   const project = path.join(base, "project");
   const alias = path.join(project, "providers");
   const config = `${ROOT_CONFIG}compiler_root = ${luaString(sdk)}\n` +
     'binary_modules_root = "./providers"\n';
   const source = await writeRoot(project, SDK_SOURCE, config);
-  await linkDirectory(sdkProviders, alias);
-  const session = new Session(launch(project, "debug"));
-  try {
-    await session.initialize({
-      workspaceFolders: [{ uri: uri(project), name: "selected SDK alias" }],
-      initializationOptions: { trustedRoots: [base] }
-    });
-    session.notify("initialized", {});
-    await pollHover(session, source, SDK_SOURCE, "encoded", /string/, "initial selected SDK alias");
-    const running = rootEntry(await session.status(), project);
-    assert.deepEqual((await pullDiagnostics(session, uri(source))).items, []);
-    assert.ok(samePath(importedProvider(project, "titan.json"), provider));
-
-    await rm(alias);
-    await linkDirectory(empty, alias);
-    const rejected = await pullDiagnostics(session, uri(source));
-    assert.match(JSON.stringify(rejected.items), /module 'titan\.json' not found/);
-
-    await rm(alias);
-    await linkDirectory(sdkProviders, alias);
-    assert.deepEqual((await pullDiagnostics(session, uri(source))).items, []);
-    assert.ok(samePath(importedProvider(project, "titan.json"), provider));
-    await rm(alias);
-    assert.match(JSON.stringify((await pullDiagnostics(session, uri(source))).items),
-      /module 'titan\.json' not found/, "removing the alias retained a saved import");
-    await linkDirectory(sdkProviders, alias);
-    assert.deepEqual((await pullDiagnostics(session, uri(source))).items, []);
-    const recovered = rootEntry(await session.status(), project);
-    assert.equal(recovered.workerPid, running.workerPid);
-    assert.equal(recovered.generation, running.generation);
-    assert.equal(await readFile(path.join(project, "titan-config.lua"), "utf8"), config);
-    await session.shutdown();
-  } finally {
-    await session.abort();
-  }
-}
-
-async function testSelectedProviderAliasCatalog() {
-  const base = await makeBase("sdk-alias-catalog");
-  const sdk = path.join(base, "sdk");
-  await farmSdk(sdkRoot(), sdk);
-  const selected = path.join(sdk, NATIVE_PACK);
-  const empty = path.join(base, "empty");
-  await mkdir(empty);
-  const project = path.join(base, "project");
-  const alias = path.join(project, "providers");
-  const settings = `${ROOT_CONFIG}compiler_root = ${luaString(sdk)}\n` +
-    'binary_modules_root = "./providers"\n';
-  const source = await writeRoot(project, ROOT_A_SOURCE, settings);
-  await writeFile(path.join(project, "src", "helper.titan"), "function helper(): integer return 42 end\n");
-  const overlay = 'local candidate = import ""\n';
-  const position = endOfToken(overlay, 'import "');
 
   async function retarget(next) {
     await rm(alias, { force: true });
     if (next !== null) await linkDirectory(next, alias);
   }
-  async function assertCatalog(session, enabled, label) {
-    // Pull explicitly goes through a saved refresh. The source and tracked
-    // configuration are untouched and no external importer can cause work.
+  async function assertProvider(session, next, label) {
     assert.deepEqual((await pullDiagnostics(session, uri(source))).items, [], label);
-    const db = new DatabaseSync(path.join(project, ".titan-ls", "index.sqlite3"), { readOnly: true });
-    try {
-      assert.equal(db.prepare("SELECT count(*) AS total FROM external_observations").get().total, 0,
-        `${label}: the fixture must not have external fingerprints`);
-      const rows = db.prepare(
-        "SELECT module_name FROM completion_descriptors WHERE provenance='binary'"
-      ).all().map((row) => Buffer.from(row.module_name).toString("utf8"));
-      // The project imports nothing, so no provider module may be saved in
-      // either state; the import completion below shows the live catalog.
-      assert.deepEqual(rows, [], `${label}: unused SDK modules were saved`);
-    } finally {
-      db.close();
-    }
-    const items = await poll(`${label}: open-buffer catalog not published`, async () => {
-      const result = await session.result("textDocument/completion", {
-        textDocument: { uri: uri(source) }, position, context: { triggerKind: 1 }
-      });
-      const offered = result?.items ?? [];
-      return offered.some((item) => item.label === "helper") ? { accepted: offered } : { rejected: result };
-    });
-    assert.equal(items.some((item) => item.label === "titan.json"), enabled, label);
-    assert.equal(await readFile(path.join(project, "titan-config.lua"), "utf8"), settings, label);
+    const provider = importedProvider(project, "titan.json");
+    assert.ok(samePath(provider, next === own ? ownProvider : fallback), `${label}: titan.json came from ${provider}`);
+    await pollHover(session, source, SDK_SOURCE, "encoded", /string/, label);
+    assert.equal(await readFile(path.join(project, "titan-config.lua"), "utf8"), config, label);
   }
   async function withWorker(check) {
     const session = new Session(launch(project, "debug"));
     try {
       await session.initialize({
-        workspaceFolders: [{ uri: uri(project), name: "selected SDK catalog" }],
+        workspaceFolders: [{ uri: uri(project), name: "provider alias" }],
         initializationOptions: { trustedRoots: [base] }
       });
       session.notify("initialized", {});
-      const running = assertReady(await pollSettled(session, 1, "selected catalog worker"), project, "catalog root");
-      session.notify("textDocument/didOpen", {
-        textDocument: { uri: uri(source), languageId: "titan", version: 1, text: overlay }
-      });
-      await check(session, running);
+      await check(session, assertReady(await pollSettled(session, 1, "provider alias worker"), project, "alias root"));
       await session.shutdown();
-    } catch (error) {
-      throw new Error(`${error.message}\n${session.stderr().toString("utf8").slice(-15000)}`, { cause: error });
     } finally {
       await session.abort();
     }
   }
 
-  const states = [selected, empty, selected, null, selected];
-  await retarget(selected);
+  const states = [own, empty, own, null, own];
+  await retarget(states[0]);
   await withWorker(async (session, running) => {
-    for (let index = 0; index < states.length; index++) {
-      const next = states[index];
+    for (const [index, next] of states.entries()) {
       if (index > 0) await retarget(next);
-      await assertCatalog(session, next === selected, `live alias state ${index}`);
+      await assertProvider(session, next, `live alias state ${index}`);
       const current = rootEntry(await session.status(), project);
       assert.equal(current.workerPid, running.workerPid);
       assert.equal(current.generation, running.generation);
     }
   });
-
-  // Change the physical alias while stopped, leaving the previous selection
-  // and its descriptors in SQLite. Each new worker must reject those rows
-  // before answering requests; a successful preceding live refresh cannot
-  // conceal a bad warm identity.
-  for (let index = 1; index < states.length; index++) {
-    const next = states[index];
+  for (const [index, next] of states.entries()) {
+    if (index === 0) continue;
     await retarget(next);
-    await withWorker(async (session) => {
-      await assertCatalog(session, next === selected, `warm alias state ${index}`);
-    });
+    await withWorker((session) => assertProvider(session, next, `warm alias state ${index}`));
   }
 }
 
@@ -4106,8 +4028,7 @@ const groups = [
   ["sdk", async () => {
     await testSecondSdk();
     await testSelectedProviderOverlap();
-    if (process.platform === "win32") await testSelectedProviderAliasRetarget();
-    if (process.platform === "win32") await testSelectedProviderAliasCatalog();
+    await testProviderAliasRetarget();
   }, "second SDK"],
   ["sdk-errors", testRootScopedSdkErrors, "root-scoped SDK errors"],
   ["target-diagnostics", testConfigurationDiagnosticLocations, "configuration diagnostic selector locations"],
@@ -4151,6 +4072,7 @@ async function main() {
       `unknown group ${only}; known groups: ${[...groups, packagedBrowser].map(([name]) => name).join(", ")}`);
   }
   const symlinks = await symlinksUsable();
+  const failures = [];
   for (const [name, run, label] of selected) {
     if (only !== undefined && only !== name) continue;
     if (!symlinks && SYMLINK_GROUPS.has(name)) {
@@ -4158,9 +4080,16 @@ async function main() {
         "(this account has no usable symbolic links)");
       continue;
     }
-    await run();
-    console.log(`multi-root: ${label} passed`);
+    // Report every failing group in one run: a hosted runner is slow to ask again.
+    try {
+      await run();
+      console.log(`multi-root: ${label} passed`);
+    } catch (error) {
+      console.error(`multi-root: ${label} failed`, error);
+      failures.push(name);
+    }
   }
+  assert.deepEqual(failures, [], "multi-root groups failed");
 }
 
 try {

@@ -24,6 +24,13 @@ export function packageImagesForRuntimeDlls(selectedRuntimeDlls = runtimeDlls) {
   ].sort();
 }
 export const packageImages = packageImagesForRuntimeDlls();
+// Windows converts a program's command line to its code page, so a worker can
+// read a non-ASCII root or SDK path only from a UTF-8 program.
+export function validateCodePage(image, bytes) {
+  assert(/<activeCodePage [^>]*>UTF-8<\/activeCodePage>/.test(bytes.toString("latin1")),
+    `${image} does not declare the UTF-8 code page`);
+}
+
 // libuv 1.53 links Synchronization.lib; Windows resolves WaitOnAddress through
 // this documented API-set contract. Keep the core API-set allowance exact.
 const systemDlls = new Set(["advapi32.dll", "api-ms-win-core-synch-l1-2-0.dll",
@@ -135,6 +142,7 @@ export async function inspectPackage(filename, sdk, readobj, repository, { dllto
   const scratch = await mkdtemp(path.join(tmpdir(), "titan-vsix-pe-"));
   try {
     const report = [];
+    validateCodePage("bin/titan-language-server.exe", files.get("extension/bin/titan-language-server.exe"));
     for (const name of expectedPackageImages) {
       const bytes = files.get(`extension/${name}`), input = path.join(scratch, name);
       assert.equal(hash(bytes), hash(await readFile(path.join(repository, name))), `VSIX image differs from staged bytes: ${name}`);

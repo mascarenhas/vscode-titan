@@ -189,7 +189,7 @@ extra_ffi_cppflags = "-DPROJECT_FFI=1 -Ivendor/include"
 | `exclude` | `{}` | Files or subtrees removed from watching only; their modules remain indexed and refresh on the next change to another watched input (editing `exclude` alone preserves cached semantics) |
 | `source_module_roots` | `{ "./src" }` | Complete ordered compiler source search path determining logical module names (entries may not contain `;`; paths outside `include` resolve as external source without watching or navigation) |
 | `target` | `"native"` | Analysis target: `"native"` or `"browser"` (tracked `titan-config.lua` only) |
-| `binary_modules_root` | selected SDK provider directory | Compiled provider directory for the active target |
+| `binary_modules_root` | selected SDK provider directory | Compiled provider directory for the active target, searched before the SDK's own |
 | `extra_ffi_include_dirs` | `{}` | Additional C include directories for `foreign import` |
 | `extra_ffi_cppflags` | none | Shell-quoted `-I DIR`, `-D NAME[=VALUE]` and `-U NAME` words, with or without the space, for editor analysis only; the last word about a macro wins (pass matching `-I`/`-D` switches to `titanc`); any other word is a configuration error |
 | `compiler_root` | server's `TITAN_ROOT` | Installed Titan SDK prefix for this root; relative paths resolve from the root |

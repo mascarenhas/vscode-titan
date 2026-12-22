@@ -7,6 +7,7 @@ local completion_types = import "server.completion_types"
 local features = import "server.semantic_features"
 local source_text = import "server.source_text"
 local test_runtime = import "server.test_runtime"
+local test_links = import "server.test_links"
 local test_paths = import "server.test_paths"
 
 local function remove_tree(path: string)
@@ -458,6 +459,24 @@ function test_compiler_bridge_follows_an_external_source(_: test.Context)
     local changed = compiler:analyze_incremental({provider, consumer}, {"provider"}, nil)
     test.assert(#changed.diagnostics == 1 and changed.diagnostics[1].owner_module == "provider",
       "an edited external source kept its old interface")
+  end)
+end
+
+function test_compiler_bridge_resolves_imports_of_an_unsaved_file_under_a_link(_: test.Context)
+  with_compiler(function (root: string, compiler: bridge.Compiler)
+    fs.mkdir(root .. "/project")
+    fs.mkdir(root .. "/vendor")
+    test_links.directory(root .. "/project", root .. "/linked", "cannot link the project directory")
+    compiler:configure(bridge.CompilerConfiguration({root .. "/linked", root .. "/vendor"}, nil, nil, nil))
+    fs.write_file(root .. "/vendor/tool.titan", "function answer(): integer return 41 end\n")
+    -- The file exists only in the editor.
+    const filename = root .. "/linked/draft.titan"
+    const draft = module("draft", filename,
+      "local tool = import \"tool\"\nfunction result(): string return tool.answer() end\n")
+    const analysis = compiler:analyze_incremental({draft}, {"draft"}, nil)
+    test.assert(#analysis.diagnostics == 1 and analysis.diagnostics[1].location ~= nil and
+      analysis.diagnostics[1].location.filename == filename and analysis:find_module("tool") ~= nil,
+      "an unsaved file under a link lost its import, or its own path")
   end)
 end
 

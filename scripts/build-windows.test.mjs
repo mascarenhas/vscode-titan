@@ -80,7 +80,8 @@ test("Windows applications delegate source and native graphs to one compiler inv
   for (const testBuild of [false, true]) {
     const directory = path.resolve("build space", testBuild ? "tests" : "server");
     const sourceRoot = path.resolve("source space");
-    const args = windowsApplicationArguments({ sourceRoot, directory, test: testBuild });
+    const args = windowsApplicationArguments({ sourceRoot, directory, resource: "C:\\build é\\server.res", test: testBuild });
+    assert(args.includes("--ldflag=C:/build é/server.res"));
     assert.equal(args[args.indexOf("--tree") + 1], sourceRoot.replaceAll("\\", "/"));
     assert.equal(args[args.indexOf("--output") + 1], directory.replaceAll("\\", "/"));
     assert.equal(args[args.indexOf("--exe") + 1],

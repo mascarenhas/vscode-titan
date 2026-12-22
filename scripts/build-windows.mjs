@@ -67,13 +67,14 @@ export function nativeBuildDirectory(buildRoot, target) {
 // One titanc invocation owns the source graph, the C helper and the final
 // link. A Windows program or test is a single EXE; the titan and
 // titan-compiler DLL providers load from the selected SDK at run time.
-export function windowsApplicationArguments({ sourceRoot, directory, test = false,
+export function windowsApplicationArguments({ sourceRoot, directory, resource, test = false,
   entry = test ? "server.tests" : "titan_language_server",
   executable = test ? "server.tests.exe" : "titan-language-server.exe" }) {
   return ["--tree", forward(sourceRoot), "--output", forward(directory), "--source-first", "--incremental",
     "--exe", forward(path.join(directory, "bin", executable)),
     "-I", forward(path.join(repository, "src/server")),
     "--c-source", forward(path.join(repository, "src/server/compiler_io_clock.c")),
+    `--ldflag=${forward(resource)}`,
     ...(test ? ["--test", "--no-uv-bootstrap", "--ldflag=-Wl,--stack,8388608"] : []),
     entry];
 }
@@ -204,17 +205,24 @@ export async function buildWindows(target, {
     const test = target === "server-test-build";
     const directory = path.join(buildRoot, test ? "tests" : "server");
     await mkdir(directory, { recursive: true });
+    // Titan 0.7 links no manifest of its own. Without the UTF-8 code page a
+    // worker cannot read a non-ASCII root or SDK path from its command line.
+    const native = nativeBuildDirectory(buildRoot, target);
+    await mkdir(native, { recursive: true });
+    const resource = path.join(native, "titan-language-server.res");
+    run(path.join(path.dirname(clang), "llvm-rc.exe"), ["/FO", resource, "titan-language-server.rc"],
+      path.join(repository, "src/server"));
     if (test) {
       compile(windowsApplicationArguments({
         sourceRoot: `${path.join(repository, "src")};${path.join(repository, "test/fixtures")}`,
-        directory: routerFixtureDirectory, entry: "router_worker_fixture", executable: "router_worker_fixture.exe"
+        directory: routerFixtureDirectory, resource, entry: "router_worker_fixture", executable: "router_worker_fixture.exe"
       }), repository);
     }
     const selectedRuntimeDlls = await resolveWindowsRuntimeDlls(sdk, {
       dlltool: path.join(path.dirname(clang), "llvm-dlltool.exe")
     });
     const staleOpenSslDlls = windowsOpenSslDllPairs.flat().filter((name) => !selectedRuntimeDlls.includes(name));
-    compile(windowsApplicationArguments({ sourceRoot, directory, test }), repository);
+    compile(windowsApplicationArguments({ sourceRoot, directory, resource, test }), repository);
     // Each EXE loads the SDK's DLL providers, whose imports resolve from the
     // EXE's own directory: keep the selected runtime DLLs beside it.
     for (const destination of test ? [directory, routerFixtureDirectory] : [directory]) {

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { inspectPackage, validateImports, packageImages, packageImagesForRuntimeDlls } from "./inspect-windows-package.mjs";
+import { inspectPackage, validateCodePage, validateImports, packageImages, packageImagesForRuntimeDlls } from "./inspect-windows-package.mjs";
 import { runtimeDllsForOpenSsl } from "./build-windows.mjs";
 
 const pe = "Format: COFF-x86-64\nArch: x86_64\n";
@@ -33,6 +33,12 @@ test("unreviewed compiler runtimes and wrong architecture fail inspection", () =
   for (const library of ["lua-5.5.1.dll", "libc++.dll", "libgcc_s_seh-1.dll", "msys-2.0.dll", "libwinpthread-1.dll", "VCRUNTIME140.dll"])
     assert.throws(() => validateImports("server.dll", pe + `Import {\n Name: ${library}\n}\n`), /unreviewed runtime dependency/);
   assert.throws(() => validateImports("server.dll", "Format: COFF-i386\nArch: i386\n Name: KERNEL32.dll\n"), /wrong PE architecture/);
+});
+
+test("the packaged server must declare the UTF-8 code page", async () => {
+  const manifest = await readFile(new URL("../src/server/titan-language-server.manifest", import.meta.url));
+  validateCodePage("server.exe", Buffer.concat([Buffer.from("MZ\0\xff", "latin1"), manifest]));
+  assert.throws(() => validateCodePage("server.exe", Buffer.from("MZ\0<activeCodePage/>")), /UTF-8 code page/);
 });
 
 test("libuv permits the exact Windows synchronization API set and rejects unreviewed contracts", () => {
