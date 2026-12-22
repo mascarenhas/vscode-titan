@@ -119,6 +119,9 @@ test("the installed pack loads from a root holding only the selected files", { s
   await copyFile(path.join(sdk, nativeDirectory, "target.tpk"), path.join(pack, "target.tpk"));
   await assert.rejects(verifyBrowserPack(sdk, root), /does not load: .*cross-compilation/);
   await writeFile(path.join(pack, "target.tpk"), manifest);
-  await copyFile(path.join(sdk, nativeDirectory, "titan.a"), path.join(pack, "titan.a"));
+  const nativeArchive = existsSync(path.join(sdk, nativeDirectory, "titan.a"))
+    ? path.join(sdk, nativeDirectory, "titan.a")
+    : path.join(sdk, nativeDirectory, "lib", "titan-runtime.a");
+  await copyFile(nativeArchive, path.join(pack, "titan.a"));
   await assert.rejects(verifyBrowserPack(sdk, root), /does not load: .*cannot check imported module 'titan[.]browser'/s);
 });
