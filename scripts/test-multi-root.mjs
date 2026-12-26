@@ -1281,7 +1281,8 @@ async function testBrowserTarget() {
     assert.ok(JSON.stringify(renamed).includes(uri(active)), "rename did not address the active variant");
     assert.ok(!JSON.stringify(renamed).includes(uri(fallback)), "rename edited the inactive variant");
     const staged = path.join(base, "staged-diagnostic.titan");
-    const missingNet = (items) => items.some((entry) => /module 'titan[.]net' not found/.test(entry.message));
+    const missingNet = (items) => items.some((entry) =>
+      /module 'titan[.]net' (?:not found|is not available for target 'browser')/.test(entry.message));
     await writeFile(staged, 'local missing = import "net"\n');
     const addAt = publications.length;
     await rename(staged, absent);

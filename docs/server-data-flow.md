@@ -212,7 +212,7 @@ C headers also need Clang 23 on the machine: `TITAN_CLANG` if it is set, otherwi
 
 With `target = "browser"` in `titan-config.lua`, the SDK must also contain `lib/titan-browser/0.7/target.tpk` and `lib/titan-browser/0.7/titan.a`. The packaged VSIX ships both. The interfaces come from the archive's metadata, so browser code without C imports needs neither `wasi-sdk` nor Clang.
 
-A module that has no browser implementation, such as `net`, is reported as not found.
+A module that has no browser implementation, such as `net`, is reported as unavailable for target `'browser'` with its reason (or as not found on Titan 0.7.0).
 
 ## One production composition path
 
