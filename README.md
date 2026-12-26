@@ -21,7 +21,7 @@ bundle; on macOS the bundled standard-library provider also uses Homebrew's
 
 Download the prebuilt platform VSIX (and `SHA256SUMS`) for your system from the
 [latest GitHub Release](https://github.com/mascarenhas/vscode-titan/releases/latest)
-(version `0.2.0` bundles Titan `0.7.0` and ships `titan-linux-x64.vsix`,
+(version `0.2.1` bundles Titan `0.7.3` and ships `titan-linux-x64.vsix`,
 `titan-darwin-arm64.vsix`, `titan-win32-x64.vsix`, and `SHA256SUMS`), verify its
 checksum, install it, and open any trusted workspace folder containing `.titan`
 files:
