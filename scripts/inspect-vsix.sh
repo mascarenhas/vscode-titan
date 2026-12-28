@@ -48,7 +48,6 @@ for required in \
   extension/dist/notices/titan/LICENSES/openssl-LICENSE \
   extension/dist/notices/titan/LICENSES/lpeglabel-LICENSE \
   extension/dist/notices/titan/LICENSES/lua-LICENSE \
-  extension/dist/notices/lua/lpeglabel/LICENSE \
   extension/dist/notices/javascript/semver/LICENSE \
   extension/dist/notices/javascript/vscode-languageclient/License.txt \
   "$payload/lib/titan/0.7/target.tpk" \
@@ -61,9 +60,8 @@ for required in \
   "$payload/lib/titan-browser/0.7/target.tpk" \
   "$payload/lib/titan-browser/0.7/build-profile" \
   "$payload/lib/titan-browser/0.7/titan.a" \
-  "$payload/share/lua/5.5/relabel.lua" \
   "$payload/share/lua/5.5/titan-compiler/dts.lua" \
-  "$payload/lib/lua/5.5/lpeglabel.so"; do
+  "$payload/lib/lua/5.5/titan_dts_lpeglabel.so"; do
   if ! grep -Fxq "$required" <<<"$contents"; then
     echo "VSIX is missing $required" >&2
     exit 1
@@ -94,7 +92,7 @@ fi
 
 expected_native_modules=$(
   printf '%s\n' \
-    "$payload/lib/lua/5.5/lpeglabel.so" \
+    "$payload/lib/lua/5.5/titan_dts_lpeglabel.so" \
     "$payload/lib/titan/0.7/titan-compiler.so" \
     "$payload/lib/titan/0.7/titan.so" |
     LC_ALL=C sort
@@ -119,7 +117,7 @@ unexpected_titan_payload=$(
     grep -Ev '^extension/dist/titan/lib/titan(/0[.]7)?/?$|^extension/dist/titan/lib/titan/0[.]7/(target[.]tpk|build-profile|titan[.]so|titan-compiler[.]so|include(/.*)?)$' |
     grep -Ev '^extension/dist/titan/libexec/titan(/0[.]7)?/?$|^extension/dist/titan/libexec/titan/0[.]7/query$' |
     grep -Ev '^extension/dist/titan/lib/titan-browser(/0[.]7)?/?$|^extension/dist/titan/lib/titan-browser/0[.]7/(target[.]tpk|build-profile|titan[.]a|include(/.*)?|sysroot/?|sysroot/include(/.*)?)$' |
-    grep -Ev '^extension/dist/titan/(share|lib)/lua(/5[.]5)?/?$|^extension/dist/titan/share/lua/5[.]5/(relabel[.]lua|titan-compiler/?|titan-compiler/dts[.]lua|titan-compiler/dts(/.*)?)$|^extension/dist/titan/lib/lua/5[.]5/lpeglabel[.]so$' \
+    grep -Ev '^extension/dist/titan/(share|lib)/lua(/5[.]5)?/?$|^extension/dist/titan/share/lua/5[.]5/(titan-compiler/?|titan-compiler/dts[.]lua)$|^extension/dist/titan/lib/lua/5[.]5/titan_dts_lpeglabel[.]so$' \
     || true
 )
 if [[ -n "$unexpected_titan_payload" ]]; then
@@ -302,7 +300,7 @@ for module in \
   lib/titan/0.7/titan.so \
   lib/titan/0.7/titan-compiler.so \
   libexec/titan/0.7/query \
-  lib/lua/5.5/lpeglabel.so; do
+  lib/lua/5.5/titan_dts_lpeglabel.so; do
   inspect_native_module "$extract_root/extension/dist/titan/$module"
 done
 

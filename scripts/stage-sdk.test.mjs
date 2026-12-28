@@ -25,9 +25,8 @@ async function fakeSdk(context, { browser = true } = {}) {
   for (const name of ["target.tpk", "build-profile", `titan.${library}`, `titan-compiler.${library}`,
     "include/runtime/titan.h", "include/lua/lua.h", "include/deps/uv.h"]) await put(`lib/titan/0.7/${name}`);
   await chmod(await put(`libexec/titan/0.7/query${executable}`), 0o755);
-  for (const name of ["relabel.lua", "titan-compiler/dts.lua", "titan-compiler/dts/parser.lua",
-    "titan-compiler/dts/lexer.lua"]) await put(`share/lua/5.5/${name}`);
-  await put(`lib/lua/5.5/lpeglabel.${library}`);
+  await put("share/lua/5.5/titan-compiler/dts.lua");
+  await put(`lib/lua/5.5/titan_dts_lpeglabel.${library}`);
   if (browser) {
     for (const name of ["target.tpk", "build-profile", "titan.a", "include/lua/lua.h",
       "sysroot/include/wasm32-wasip1/stdio.h"]) await put(`${browserDirectory}/${name}`);
@@ -54,7 +53,7 @@ test("Windows selects DLL providers and the query executable", () => {
   assert.ok(windows.includes("lib/titan/0.7/titan.dll"));
   assert.ok(windows.includes("lib/titan/0.7/titan-compiler.dll"));
   assert.ok(windows.includes("libexec/titan/0.7/query.exe"));
-  assert.ok(windows.includes("lib/lua/5.5/lpeglabel.dll"));
+  assert.ok(windows.includes("lib/lua/5.5/titan_dts_lpeglabel.dll"));
   const linux = sdkSelections("linux").flatMap((selection) =>
     selection.members.map((member) => `${selection.relative}/${member}`));
   assert.ok(linux.includes("lib/titan/0.7/titan-compiler.so"));
@@ -115,8 +114,8 @@ test("required members must be nonempty regular files or real directories", asyn
   await writeFile(compiler, "");
   await assert.rejects(stageSdk({ sdk, destination }), /must be a nonempty regular file, found file/);
   await put(`lib/titan/0.7/titan-compiler.${library}`);
-  await rm(path.join(sdk, "share/lua/5.5/titan-compiler/dts"), { recursive: true });
-  await put("share/lua/5.5/titan-compiler/dts", "not a directory\n");
+  await rm(path.join(sdk, "lib/titan/0.7/include"), { recursive: true });
+  await put("lib/titan/0.7/include", "not a directory\n");
   await assert.rejects(stageSdk({ sdk, destination }), /must be a real directory, found file/);
 });
 
@@ -161,7 +160,7 @@ test("the payload CLI follows an absolute script symlink", async (context) => {
   }
   const accepted = spawnSync(process.execPath, [alias, "--check-payload", sdk, destination], { encoding: "utf8" });
   assert.equal(accepted.status, 0, accepted.stderr);
-  await writeFile(path.join(destination, "share/lua/5.5/relabel.lua"), "changed\n");
+  await writeFile(path.join(destination, "share/lua/5.5/titan-compiler/dts.lua"), "changed\n");
   const rejected = spawnSync(process.execPath, [alias, "--check-payload", sdk, destination], { encoding: "utf8" });
   assert.notEqual(rejected.status, 0);
   assert.match(rejected.stderr, /does not exactly match selected inputs/);

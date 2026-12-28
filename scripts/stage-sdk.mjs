@@ -21,9 +21,10 @@ export function sdkSelections(platform = process.platform) {
     { description: "C query worker", relative: libexecDirectory, members: [`query${executable}`] },
     { description: "browser target pack", relative: browserDirectory, optional: true,
       members: [...browserFiles, ...browserTrees.map((tree) => `${tree}/`)] },
-    { description: "TypeScript bindings Lua modules", relative: "share/lua/5.5",
-      members: ["relabel.lua", "titan-compiler/dts.lua", "titan-compiler/dts/"] },
-    { description: "LPegLabel Lua module", relative: "lib/lua/5.5", members: [`lpeglabel.${library}`] }
+    { description: "TypeScript bindings Lua module", relative: "share/lua/5.5",
+      members: ["titan-compiler/dts.lua"] },
+    { description: "TypeScript bindings LPegLabel module", relative: "lib/lua/5.5",
+      members: [`titan_dts_lpeglabel.${library}`] }
   ];
 }
 

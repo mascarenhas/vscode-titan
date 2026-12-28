@@ -218,7 +218,7 @@ Publication stores the rendered Markdown beside each occurrence, so a saved hove
 
 ## TypeScript bindings
 
-The bindings generator is the one part of the compiler that is still Lua. It ships with the browser SDK as `titan-compiler.dts`, together with `lpeglabel` and `relabel`. [`lua_paths.titan`](../src/server/lua_paths.titan) points the embedded Lua state at `share/lua/5.5` and `lib/lua/5.5` of the selected SDK, and `Compiler:dts_module` loads the generator on first use.
+The bindings generator is the one part of the compiler that is still Lua. Since Titan `0.7.4`, it ships with the browser SDK as the self-contained `share/lua/5.5/titan-compiler/dts.lua` bundle together with Titan's vendored `lib/lua/5.5/titan_dts_lpeglabel.{so,dll}` module (zero external Lua rocks). [`lua_paths.titan`](../src/server/lua_paths.titan) points the embedded Lua state at `share/lua/5.5` and `lib/lua/5.5` of the selected SDK, and `Compiler:dts_module` loads the generator on first use.
 
 - If the module is absent, `Compiler:has_dts` is false and browser analysis continues without generated bindings.
 - If it is present but broken, the error is reported. A damaged SDK should not look like one without bindings.

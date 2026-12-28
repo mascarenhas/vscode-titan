@@ -21,7 +21,7 @@ bundle; on macOS the bundled standard-library provider also uses Homebrew's
 
 Download the prebuilt platform VSIX (and `SHA256SUMS`) for your system from the
 [latest GitHub Release](https://github.com/mascarenhas/vscode-titan/releases/latest)
-(version `0.2.1` bundles Titan `0.7.3` and ships `titan-linux-x64.vsix`,
+(version `0.2.2` bundles Titan `0.7.4` and ships `titan-linux-x64.vsix`,
 `titan-darwin-arm64.vsix`, `titan-win32-x64.vsix`, and `SHA256SUMS`), verify its
 checksum, install it, and open any trusted workspace folder containing `.titan`
 files:
@@ -107,7 +107,8 @@ Building from source requires:
 - LLVM/Clang 23 and LLD, which build the Titan SDK, link the server, and
   analyze C headers;
 - Node.js 26+ to install the Titan source rocks, and `wasi-sdk` 34 with
-  Binaryen `version_133` to install `titan-browser`;
+  Binaryen `version_134.a` (auto-fetched by `titan-browser` `>= 0.7.4` if absent)
+  to install `titan-browser`;
 - GNU Make 4.2 or newer (on macOS, install Homebrew `make` and place its
   `libexec/gnubin` directory first on `PATH`; see
   [SDK selection](docs/native-build.md#sdk-selection));

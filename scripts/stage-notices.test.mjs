@@ -9,15 +9,14 @@ import { stageLuaNotices, stageTitanNotices } from "./stage-notices.mjs";
 import { installedRocks } from "./fixtures/bundled-rocks.mjs";
 
 for (const platform of ["win32", "linux"]) {
-  test(`${platform} Lua notices come from the installed LPegLabel rock only`, async (context) => {
+  test(`${platform} Lua notices stage zero external rocks when Titan vendors LPegLabel`, async (context) => {
     const fixture = await installedRocks(context, platform);
     const destination = await mkdtemp(path.join(tmpdir(), "titan-rock-notices-"));
     context.after(() => rm(destination, { recursive: true, force: true }));
     const versions = await stageLuaNotices({ sdk: fixture.sdk, destination,
       platform, manifestReader: fixture.manifestReader });
-    assert.deepEqual(versions, [{ name: "LPegLabel", version: "1.6.2-1", notice: "lua/lpeglabel/LICENSE" }]);
-    assert.deepEqual(await readdir(path.join(destination, "lua")), ["lpeglabel"]);
-    assert.match(await readFile(path.join(destination, "lua/lpeglabel/LICENSE"), "utf8"), /Sérgio Medeiros/);
+    assert.deepEqual(versions, []);
+    assert.deepEqual(await readdir(destination), []);
   });
 }
 

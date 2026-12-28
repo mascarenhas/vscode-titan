@@ -2,12 +2,13 @@
 set -euo pipefail
 
 # Provision a Titan 0.7 native + browser SDK from LuaRocks (titan + titan-browser)
-# together with pinned wasi-sdk 34.0, Binaryen version_133, and Node 26. The
+# together with pinned wasi-sdk 34.0, Binaryen version_134.a, and Node 26. The
 # source rocks build with the host's LLVM/Clang 23 and LLD. Set
 # TITAN_ROCK_SOURCE and TITAN_BROWSER_ROCK_SOURCE to local .src.rock files to
 # install a release candidate instead of the published pair.
 TITAN_WASI_SDK_VERSION="34.0"
-TITAN_BINARYEN_VERSION="133"
+TITAN_BINARYEN_VERSION="134.a"
+TITAN_BINARYEN_MAJOR="${TITAN_BINARYEN_VERSION%%.*}"
 LUA_RELEASE=${LUA_RELEASE:-v5.5.1-1}
 LUAROCKS_VERSION=${LUAROCKS_VERSION:-3.13.0}
 TITAN_LUAROCKS_MANIFEST_URL=${TITAN_LUAROCKS_MANIFEST_URL:-https://luarocks.org/manifest-5.5.json}
@@ -55,31 +56,31 @@ resolve_browser_tools_spec() {
       WASI_SDK_ASSET="wasi-sdk-${TITAN_WASI_SDK_VERSION}-x86_64-linux.tar.gz"
       WASI_SDK_SHA256="b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4"
       BINARYEN_ASSET="binaryen-version_${TITAN_BINARYEN_VERSION}-x86_64-linux.tar.gz"
-      BINARYEN_SHA256="2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
+      BINARYEN_SHA256="1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
       ;;
     Linux:aarch64|Linux:arm64)
       WASI_SDK_ASSET="wasi-sdk-${TITAN_WASI_SDK_VERSION}-arm64-linux.tar.gz"
       WASI_SDK_SHA256="f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971"
       BINARYEN_ASSET="binaryen-version_${TITAN_BINARYEN_VERSION}-aarch64-linux.tar.gz"
-      BINARYEN_SHA256="89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8"
+      BINARYEN_SHA256="9dee1c7735f4aaff2a18bd62b6087147f49dff66e709de436ffa7560a208c4df"
       ;;
     macOS:arm64)
       WASI_SDK_ASSET="wasi-sdk-${TITAN_WASI_SDK_VERSION}-arm64-macos.tar.gz"
       WASI_SDK_SHA256="9c59398106b417f8f14913380fdf0097a8cc0ff4af9eb3ce0065a859e88d49e9"
       BINARYEN_ASSET="binaryen-version_${TITAN_BINARYEN_VERSION}-arm64-macos.tar.gz"
-      BINARYEN_SHA256="ad66da82ac13f163e424b1643f16c6dfcccc98b5966296b43e52d3cab04f84a8"
+      BINARYEN_SHA256="59b85a599916ea2956cf2cd83d7daf26911b3aa695c2102bb1daf39b818d732c"
       ;;
     macOS:x86_64)
       WASI_SDK_ASSET="wasi-sdk-${TITAN_WASI_SDK_VERSION}-x86_64-macos.tar.gz"
       WASI_SDK_SHA256="87d27fa8adc68dee59bfbf2e22a6d34ef717c34d6bf1d8af2a56fc929d9ce0eb"
       BINARYEN_ASSET="binaryen-version_${TITAN_BINARYEN_VERSION}-x86_64-macos.tar.gz"
-      BINARYEN_SHA256="13a9b90be775c6389ce3d1f879cb8627bea56708ba8c122983941d53a8199b95"
+      BINARYEN_SHA256="d79456af91d338282f04bce729445c84da569442b91fb1f0eab2c94175ed99ac"
       ;;
     Windows:x86_64)
       WASI_SDK_ASSET="wasi-sdk-${TITAN_WASI_SDK_VERSION}-x86_64-windows.tar.gz"
       WASI_SDK_SHA256="cccb5c323a9b34f0349a9b09e8804a0a7632c68c3310f4b5f437ed57d7e71d8f"
       BINARYEN_ASSET="binaryen-version_${TITAN_BINARYEN_VERSION}-x86_64-windows.tar.gz"
-      BINARYEN_SHA256="17a2cbeac6b5693c5fbafab3838d3c65fd9c1eb38b05f5baec6c657e8c84995b"
+      BINARYEN_SHA256="ef0abc38c2ff255e767709ee8796597bfb728f3eb5715eed9041b6398ac7ed16"
       ;;
     *)
       echo "unsupported runner OS/architecture for browser tools: $RUNNER_OS/$arch" >&2
@@ -280,8 +281,7 @@ verify_browser_tools() {
   test "$(head -n 1 "$wasi_dir/VERSION" | tr -d '\r')" = "$TITAN_WASI_SDK_VERSION"
   "$wasi_dir/bin/clang$exe" --version | head -n 1
   test -x "$binaryen_dir/bin/wasm-opt$exe"
-  test "$("$binaryen_dir/bin/wasm-opt$exe" --version | tr -d '\r')" = \
-    "wasm-opt version $TITAN_BINARYEN_VERSION (version_$TITAN_BINARYEN_VERSION)"
+  [[ "$("$binaryen_dir/bin/wasm-opt$exe" --version | tr -d '\r')" =~ ^wasm-opt\ version\ ${TITAN_BINARYEN_MAJOR}([[:space:]]|$) ]]
 
   if [[ -z "${TITAN_NODE:-}" ]]; then
     echo "TITAN_NODE must point to a Node 26+ runtime with unflagged JSPI" >&2
@@ -320,8 +320,7 @@ provision_browser_tools() {
   fi
 
   if [[ ! -x "$binaryen_dir/bin/wasm-opt$exe" ]] ||
-     [[ "$("$binaryen_dir/bin/wasm-opt$exe" --version 2>/dev/null | tr -d '\r')" != \
-        "wasm-opt version $TITAN_BINARYEN_VERSION (version_$TITAN_BINARYEN_VERSION)" ]]; then
+     ! [[ "$("$binaryen_dir/bin/wasm-opt$exe" --version 2>/dev/null | tr -d '\r')" =~ ^wasm-opt\ version\ ${TITAN_BINARYEN_MAJOR}([[:space:]]|$) ]]; then
     archive="$temp_dir/$BINARYEN_ASSET"
     curl -fsSL --retry 3 -o "$archive" \
       "https://github.com/WebAssembly/binaryen/releases/download/version_${TITAN_BINARYEN_VERSION}/$BINARYEN_ASSET"
@@ -480,13 +479,15 @@ LUA
 
 install_components() {
   local luarocks=$1 components name version
-  # Install the VSIX's exact bundled Lua rock versions before resolving the
-  # titan-browser rock's dependency ranges.
+  # Install any bundled external Lua rocks before resolving titan-browser.
+  # Since Titan 0.7.4 there are none (bundledLuaRocks() is empty).
   components=$(node --input-type=module -e '
     import { bundledLuaRocks } from "./scripts/bundled-rocks.mjs";
     for (const rock of bundledLuaRocks()) console.log(`${rock.directory ?? rock.rockName} ${rock.version}`);
   ' | tr -d '\r')
-  test -n "$components"
+  if [[ -z "$components" ]]; then
+    return 0
+  fi
   while read -r name version; do
     clean_luarocks_env "$luarocks" --lua-version=5.5 --tree="$TITAN_PREFIX" install "$name" "$version"
   done <<< "$components"
@@ -551,7 +552,7 @@ verify_sdk() {
   done
   test -d "$library/include"
   test -s "$prefix_shell/lib/lua/5.5/titan.$suffix"
-  test -s "$prefix_shell/lib/lua/5.5/lpeglabel.$suffix"
+  test -s "$prefix_shell/lib/lua/5.5/titan_dts_lpeglabel.$suffix"
   test -s "$prefix_shell/share/lua/5.5/titan-compiler/dts.lua"
   test "$(tr -d '\r' < "$library/build-profile")" = "$TITAN_BUILD_PROFILE"
 

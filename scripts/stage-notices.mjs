@@ -129,12 +129,14 @@ export async function stageNotices() {
       "same notices; it supplies type metadata and headers, not a wasi-sdk toolchain.",
       "The C query worker links the host's LLVM/Clang libraries, which are not bundled.",
       "",
-      "## Bundled Lua components",
-      "",
-      ...luaVersions.map(
-        (entry) => `- ${entry.name} ${entry.version} — \`${entry.notice.split(path.sep).join("/")}\``
-      ),
-      "",
+      ...(luaVersions.length > 0 ? [
+        "## Bundled Lua components",
+        "",
+        ...luaVersions.map(
+          (entry) => `- ${entry.name} ${entry.version} — \`${entry.notice.split(path.sep).join("/")}\``
+        ),
+        ""
+      ] : []),
       "## Bundled JavaScript packages",
       "",
       ...javaScriptVersions.map((entry) => `- ${entry}`),
