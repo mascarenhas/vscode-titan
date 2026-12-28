@@ -20,7 +20,7 @@ export function packageImagesForRuntimeDlls(selectedRuntimeDlls = runtimeDlls) {
   return [
     ...selectedRuntimeDlls.map((name) => `bin/${name}`), "bin/titan-language-server.exe",
     "dist/titan/lib/titan/0.7/titan.dll", "dist/titan/lib/titan/0.7/titan-compiler.dll",
-    queryWorker, "dist/titan/lib/lua/5.5/lpeglabel.dll"
+    queryWorker, "dist/titan/lib/lua/5.5/titan_dts_lpeglabel.dll"
   ].sort();
 }
 export const packageImages = packageImagesForRuntimeDlls();

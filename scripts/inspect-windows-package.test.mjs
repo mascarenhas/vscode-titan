@@ -13,7 +13,7 @@ test("delivered images use the controlled Lua/native DLLs and Windows APIs", () 
   assert.equal(packageImages.length, 11);
   for (const image of ["bin/titan-language-server.exe", "dist/titan/lib/titan/0.7/titan.dll",
     "dist/titan/lib/titan/0.7/titan-compiler.dll", "dist/titan/libexec/titan/0.7/query.exe",
-    "dist/titan/lib/lua/5.5/lpeglabel.dll"]) assert(packageImages.includes(image), image);
+    "dist/titan/lib/lua/5.5/titan_dts_lpeglabel.dll"]) assert(packageImages.includes(image), image);
   // A Windows program is one EXE: no per-application DLL, no luv or lfs.
   assert(!packageImages.some((image) => /titan_language_server[.]dll|luv[.]dll|lfs[.]dll|0[.]6/.test(image)));
   assert(packageImages.includes("bin/lua55.dll"));
@@ -63,7 +63,7 @@ test("only the query worker may import the host's LLVM/Clang libraries", () => {
   for (const image of ["dist/titan/lib/titan/0.7/titan-compiler.dll", "bin/titan-language-server.exe"]) {
     assert.throws(() => validateImports(image, pe + host), /unreviewed runtime dependency libclang-cpp[.]dll/);
   }
-  assert.deepEqual(validateImports("dist/titan/lib/lua/5.5/lpeglabel.dll", pe + "Import {\n Name: lua55.dll\n}\n"),
+  assert.deepEqual(validateImports("dist/titan/lib/lua/5.5/titan_dts_lpeglabel.dll", pe + "Import {\n Name: lua55.dll\n}\n"),
     ["lua55.dll"]);
 });
 

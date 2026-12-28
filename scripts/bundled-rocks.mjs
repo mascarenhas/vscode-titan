@@ -4,18 +4,12 @@ import { spawnSync } from "node:child_process";
 import { lstat, readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 
-// The only Lua rock the extension ships: LPegLabel backs Titan's TypeScript
-// bindings generator (titan-compiler.dts), which the language server runs
-// through its embedded Lua.
-export function bundledLuaRocks(platform = process.platform) {
-  const suffix = platform === "win32" ? "dll" : "so";
-  return [
-    { name: "LPegLabel", rockName: "LPegLabel", directory: "lpeglabel", version: "1.6.2-1",
-      payloads: [[`lib/lua/5.5/lpeglabel.${suffix}`, `lib/lpeglabel.${suffix}`],
-        ["share/lua/5.5/relabel.lua", "lua/relabel.lua"]],
-      license: "doc/LICENSE", notice: "lua/lpeglabel/LICENSE",
-      markers: ["The MIT License (MIT)", "Sérgio Medeiros"] }
-  ];
+// Since Titan 0.7.4, neither `titan` nor `titan-browser` depends on external
+// Lua rocks: `titan-browser` ships the bundled `titan-compiler/dts.lua` module
+// and vendored `titan_dts_lpeglabel.{so,dll}` directly, covered by Titan's own
+// `LICENSES/lpeglabel-LICENSE` notice.
+export function bundledLuaRocks(_platform = process.platform) {
+  return [];
 }
 
 export function rockDirectory(sdk, component) {

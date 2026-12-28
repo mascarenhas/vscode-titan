@@ -4,11 +4,10 @@ import path from "node:path";
 import { bundledLuaRocks, parseManifestOutput, readRockManifest, titanRockNotices, verifyBundledLuaRocks } from "./bundled-rocks.mjs";
 import { installedRocks } from "./fixtures/bundled-rocks.mjs";
 
-test("the extension bundles only LPegLabel among Lua rocks", () => {
-  assert.deepEqual(bundledLuaRocks("linux").map((component) => component.name), ["LPegLabel"]);
-  assert.deepEqual(bundledLuaRocks("win32")[0].payloads,
-    [["lib/lua/5.5/lpeglabel.dll", "lib/lpeglabel.dll"], ["share/lua/5.5/relabel.lua", "lua/relabel.lua"]]);
-  assert.deepEqual(bundledLuaRocks("darwin")[0].payloads[0], ["lib/lua/5.5/lpeglabel.so", "lib/lpeglabel.so"]);
+test("the extension bundles no external Lua rocks since Titan 0.7.4", () => {
+  assert.deepEqual(bundledLuaRocks("linux"), []);
+  assert.deepEqual(bundledLuaRocks("win32"), []);
+  assert.deepEqual(bundledLuaRocks("darwin"), []);
 });
 
 test("manifest decoding rejects unsafe ownership paths and invalid checksums", () => {
@@ -35,28 +34,12 @@ test("LuaRocks manifest loading uses selected Lua, text data and native argv", (
     /broken manifest/);
 });
 
-test("ordinary manifests verify the deployed LPegLabel module and license bytes", async (context) => {
+test("verifyBundledLuaRocks succeeds with zero external Lua rocks", async (context) => {
   const fixture = await installedRocks(context);
-  const [rock] = await verifyBundledLuaRocks(fixture.sdk, { platform: "win32", manifestReader: fixture.manifestReader });
-  assert.match(rock.license, /Sérgio Medeiros/);
-  await fixture.put(path.join(fixture.sdk, "lib/lua/5.5/lpeglabel.dll"), "modified native module");
-  await assert.rejects(verifyBundledLuaRocks(fixture.sdk, { platform: "win32", manifestReader: fixture.manifestReader }),
-    /manifest checksum mismatch.*lpeglabel.dll/);
-});
-
-test("missing manifest ownership, altered licenses and unreviewed versions fail closed", async (context) => {
-  const fixture = await installedRocks(context);
-  const directory = path.join(fixture.sdk, "lib/luarocks/rocks-5.5/lpeglabel/1.6.2-1");
-  const manifest = fixture.manifests.get(path.join(directory, "rock_manifest"));
-  const checksum = manifest.get("lua/relabel.lua");
-  manifest.delete("lua/relabel.lua");
-  const verify = () => verifyBundledLuaRocks(fixture.sdk, { platform: "win32", manifestReader: fixture.manifestReader });
-  await assert.rejects(verify(), /manifest does not own lua\/relabel.lua/);
-  manifest.set("lua/relabel.lua", checksum);
-  await fixture.put(path.join(directory, "doc/LICENSE"), "changed license");
-  await assert.rejects(verify(), /manifest checksum mismatch.*LICENSE/);
-  await fixture.put(path.join(directory, "lpeglabel-1.6.2-1.rockspec"), 'package = "LPegLabel"\nversion = "1.9.0-1"\n');
-  await assert.rejects(verify(), /version mismatch/);
+  assert.deepEqual(
+    await verifyBundledLuaRocks(fixture.sdk, { platform: "win32", manifestReader: fixture.manifestReader }),
+    []
+  );
 });
 
 test("Titan notices come from exactly one installed titan rock and its manifest", async (context) => {

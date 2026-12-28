@@ -20,7 +20,7 @@ The SDK is the `titan` LuaRocks rock (plus `titan-browser` for browser analysis)
 | `lib/titan/0.7/include/` | Lua, runtime and dependency headers for C imports |
 | `libexec/titan/0.7/query` | Clang C-header query worker the compiler runs for `foreign import` |
 | `lib/titan-browser/0.7/` | Browser target pack from `titan-browser` (see [The browser target pack](#the-browser-target-pack)) |
-| `share/lua/5.5/titan-compiler/dts*`, `lib/lua/5.5/lpeglabel.so` | TypeScript bindings generator and its LPegLabel dependency, the only compiler code loaded through Lua |
+| `share/lua/5.5/titan-compiler/dts.lua`, `lib/lua/5.5/titan_dts_lpeglabel.so` | Self-contained TypeScript bindings generator and Titan's vendored LPegLabel module (zero external Lua rocks) |
 | `lib/luarocks/rocks-5.5/titan/<version>/` | Titan's `LICENSE`, `THIRD_PARTY_NOTICES.md` and `LICENSES/` |
 
 The SDK stays read-only during consumer builds. Titan `0.7` compiles through LLVM, so the host needs LLVM/Clang 23 and LLD: `titanc` and the server's C-header analysis find `clang` through `TITAN_CLANG` or `PATH`, and `titanc` finds `ld.lld` and `llvm-ar` through `TITAN_LLD`, `TITAN_AR` or `PATH`. Neither the build nor the server needs OpenSSL flags: the standard-library provider owns OpenSSL, and on Linux and macOS it links the host's OpenSSL 3.
@@ -123,15 +123,15 @@ Top-level `make -j` would overlap `package` (which stages `dist/` and temporaril
 - `lib/titan/0.7/{target.tpk,build-profile,titan.so,titan-compiler.so,include/}` (`.dll` providers on Windows);
 - `libexec/titan/0.7/query` (`query.exe` on Windows);
 - `lib/titan-browser/0.7/{target.tpk,build-profile,titan.a,include/,sysroot/include/}` when the browser pack is installed, never a partial pack;
-- `share/lua/5.5/{relabel.lua,titan-compiler/dts.lua,titan-compiler/dts/}` and `lib/lua/5.5/lpeglabel.so`.
+- `share/lua/5.5/titan-compiler/dts.lua` and `lib/lua/5.5/titan_dts_lpeglabel.so` (`.dll` on Windows).
 
 Every selected member must be a regular file or a real directory in the SDK; links and unrelated installed files are never staged. The extension launches the server with `TITAN_ROOT` and `TITAN_PATH_0_7` naming this payload. No compiler driver, LLVM worker, static archive besides the browser `titan.a`, Lua interpreter or `wasi-sdk` tool is staged. The query worker links the host's LLVM/Clang 23 shared libraries, which the VSIX does not bundle.
 
-[`scripts/stage-notices.mjs`](../scripts/stage-notices.mjs) stages Titan's notices from the installed `titan` rock and the LPegLabel license, both verified against their LuaRocks `rock_manifest` checksums ([`scripts/bundled-rocks.mjs`](../scripts/bundled-rocks.mjs)). [`scripts/inspect-vsix.sh`](../scripts/inspect-vsix.sh) and [`scripts/inspect-server.sh`](../scripts/inspect-server.sh) validate the package contents against the selected SDK, the browser pack, the notices, target architecture (`readelf -h` on Linux, `lipo -archs` on macOS), offline extracted-server execution, and native linkage: the server links no Lua, Titan, libuv, llhttp, SQLite or OpenSSL library and exports the Lua C API; `titan.so` may link only the host OpenSSL; the query worker may link only the host LLVM/Clang libraries; and `TITAN_MAX_GLIBC_VERSION` applies when set.
+[`scripts/stage-notices.mjs`](../scripts/stage-notices.mjs) stages Titan's notices (including Titan's vendored `LICENSES/lpeglabel-LICENSE`) from the installed `titan` rock, verified against its LuaRocks `rock_manifest` checksums ([`scripts/bundled-rocks.mjs`](../scripts/bundled-rocks.mjs)). [`scripts/inspect-vsix.sh`](../scripts/inspect-vsix.sh) and [`scripts/inspect-server.sh`](../scripts/inspect-server.sh) validate the package contents against the selected SDK, the browser pack, the notices, target architecture (`readelf -h` on Linux, `lipo -archs` on macOS), offline extracted-server execution, and native linkage: the server links no Lua, Titan, libuv, llhttp, SQLite or OpenSSL library and exports the Lua C API; `titan.so` may link only the host OpenSSL; the query worker may link only the host LLVM/Clang libraries; and `TITAN_MAX_GLIBC_VERSION` applies when set.
 
 ### The browser target pack
 
-The `titan-browser` rock installs the browser target pack beside the native SDK; installing it needs `wasi-sdk` 34 (`WASI_SDK_PATH`), Binaryen `version_133` (`BINARYEN_ROOT`), and Node.js 26+ (`TITAN_NODE`):
+The `titan-browser` rock installs the browser target pack beside the native SDK; installing it needs `wasi-sdk` 34 (`WASI_SDK_PATH`), Binaryen `version_134.a` (`BINARYEN_ROOT`; auto-fetched by `titan-browser` `>= 0.7.4` if absent), and Node.js 26+ (`TITAN_NODE`):
 
 ```sh
 luarocks install titan
@@ -170,13 +170,12 @@ all CI and release workflows without downloading Titan releases directly from
 `mascarenhas/titan`. It queries LuaRocks `manifest-5.5` for the latest matching
 `0.7.x` `titan` and `titan-browser` pair (or installs local release-candidate
 source rocks named by `TITAN_ROCK_SOURCE` and `TITAN_BROWSER_ROCK_SOURCE`),
-provisions checksum-verified `wasi-sdk` 34.0 and Binaryen `version_133` plus
+provisions checksum-verified `wasi-sdk` 34.0 and Binaryen `version_134.a` plus
 Node.js 26 (`TITAN_NODE`), and on a cache miss bootstraps Lua `v5.5.1-1` and
 LuaRocks `3.13.0` (on Windows, building `lua55.dll` with the UTF-8 manifest and
-configuring standalone `luarocks.exe` to match Titan's `Makefile.win`),
-installs the pinned LPegLabel rock (`bundledLuaRocks` in
-[`scripts/bundled-rocks.mjs`](../scripts/bundled-rocks.mjs)), and runs
-`luarocks install titan` and `luarocks install titan-browser`. The source rocks
+configuring standalone `luarocks.exe` to match Titan's `Makefile.win`), and runs
+`luarocks install titan` and `luarocks install titan-browser` (with zero external
+Lua rock dependencies since Titan `0.7.4`). The source rocks
 build Titan's LLVM and Clang query workers against the host's LLVM 23. Both
 `TITAN_BUILD_PROFILE=validation` (PR/push CI) and
 `TITAN_BUILD_PROFILE=production` (release builds) are supported across `x86_64`
@@ -223,7 +222,7 @@ node scripts/build-windows.mjs package --sdk $sdk --clang $clang
 
 Each compiler invocation launches `bin/titanc.exe` directly without a shell (`windowsCompilerCommand`), under `compilerEnvironment`, which removes ambient Lua paths, Titan provider paths, `TITAN_PREFIX`, `TITAN_TARGET` and `TITAN_TARGET_PACK` from the child only. `titanc` runs once per target with `--tree`, `--output`, `--source-first`, `--incremental`, `--exe` and the clock helper as `--c-source`. The driver also compiles [`titan-language-server.rc`](../src/server/titan-language-server.rc) with `llvm-rc.exe` and links it through `--ldflag`: its manifest selects the UTF-8 code page, without which a program receives non-ASCII command-line paths in the machine's legacy code page. `server-test-build` adds `--test --no-uv-bootstrap --ldflag=-Wl,--stack,8388608` (an 8 MiB stack reserve for deep JSON round-trip tests). Titan owns module discovery, certification, scheduling, and output locks; `build.lock` protects the driver's copying and packaging steps. As on Unix, the SDK's pack profile owns the build profile. `server-test-run` uses `runtimeEnvironment`, the Windows equivalent of `RUNTIME_ENV` with `lib/lua/5.5/?.dll`.
 
-A Windows program is a single EXE with every application module linked in. The Windows application ships `bin/titan-language-server.exe` (renameable within `bin`) beside `lua55.dll` and the runtime DLLs `libuv-1.dll`, `libllhttp-9.4.dll`, `libsqlite3-0.dll` and the SDK's matched OpenSSL pair (`libssl-4-x64.dll` and `libcrypto-4-x64.dll`, or `libssl-3-x64.dll` and `libcrypto-3-x64.dll`, identified via `llvm-dlltool --identify-strict`); the driver copies them into each EXE's directory because the SDK's `titan.dll` and `titan-compiler.dll` resolve their imports there. The providers themselves ship in `dist/titan/lib/titan/0.7` with `query.exe` and `lpeglabel.dll`, exactly as `stage-sdk.mjs` selects them.
+A Windows program is a single EXE with every application module linked in. The Windows application ships `bin/titan-language-server.exe` (renameable within `bin`) beside `lua55.dll` and the runtime DLLs `libuv-1.dll`, `libllhttp-9.4.dll`, `libsqlite3-0.dll` and the SDK's matched OpenSSL pair (`libssl-4-x64.dll` and `libcrypto-4-x64.dll`, or `libssl-3-x64.dll` and `libcrypto-3-x64.dll`, identified via `llvm-dlltool --identify-strict`); the driver copies them into each EXE's directory because the SDK's `titan.dll` and `titan-compiler.dll` resolve their imports there. The providers themselves ship in `dist/titan/lib/titan/0.7` with `query.exe` and `titan_dts_lpeglabel.dll`, exactly as `stage-sdk.mjs` selects them.
 
 ### Windows packaging
 
